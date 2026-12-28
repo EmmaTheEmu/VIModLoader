@@ -14,6 +14,8 @@ struct ManagePaths {
     const char* off;
     const char* usb;
     int drives;
+    const char* saves;
+    const char* aside;
 };
 
 int manage_start(const struct ManageHooks* hooks, const struct ManagePaths* paths);

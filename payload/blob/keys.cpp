@@ -7,6 +7,7 @@
 #include "pad.h"
 #include "padgate.h"
 #include "pckeys.h"
+#include "pcwords.h"
 #include "spaced.h"
 #include "tick.h"
 #include "touchmouse.h"
@@ -62,6 +63,7 @@ void new_keys() {
         ui::notify(line);
     }
 }
+constexpr uint32_t kCtrl = 0x11;
 constexpr uint32_t kMouseButtons = kPadL2 | kPadR2;
 void pc_keys(bool muted, bool mouse) {
     if (!g_handler && !g_polled) return;
@@ -88,22 +90,35 @@ const volatile uint8_t* g_touch;
 bool (*g_mouse_wanted)();
 void (*g_mouse_moved)(const HostMouse&);
 uint32_t g_held;
+void tell_typed(uint32_t vk, bool up) { if (g_handler) g_handler(vk, 1, 0, 0, 0, up, up); }
+uint32_t g_shortcut;
+uint32_t shortcut_frame(uint32_t held) {
+    g_shortcut &= held;
+    if (!touchmouse_awake() || !(held & kPadL2)) return 0;
+    const uint32_t shown = pcword_shortcuts(), mine = (shown & kPcUndo ? kPadL1 : 0u) | (shown & kPcRedo ? kPadR1 : 0u), fresh = held & ~g_held & mine;
+    g_shortcut |= fresh;
+    return fresh & kPadL1 ? 'Z' : fresh ? 'Y' : 0;
+}
 void mouse_frame(bool on) {
     if (!on) {
+        typing_combo(0, &tell_typed), g_shortcut = 0;
         if (touchmouse_awake()) g_mouse_moved({0, 0, 0, false, false, false, false, true, false});
         touchmouse_forget();
         return;
     }
-    const uint32_t held = pad_raw() | padgate_hidden(), fresh = held & ~g_held & ~(kPadPanel | (touchmouse_awake() ? kMouseButtons : 0));
+    const uint32_t held = pad_raw() | padgate_hidden();
+    typing_combo(shortcut_frame(held), &tell_typed);
+    const uint32_t fresh = held & ~g_held & ~(kPadPanel | g_shortcut | (touchmouse_awake() ? kMouseButtons : 0));
     const Touch t = touch_read(g_touch);
     g_held = held;
-    if (!touchmouse_wake(t, (held & kPadPanel) != 0)) return;
-    padgate_hide(kPadPanel | kMouseButtons);
-    pad_take(kPadPanel | kMouseButtons);
-    const Mouse m = touchmouse_frame(t, (held & kPadPanel) != 0, fresh != 0, tick_ms());
+    const bool chord = pckeys_chord();
+    if (!touchmouse_wake(t, (held & kPadPanel) != 0, chord)) return;
+    padgate_hide(kPadPanel | kMouseButtons | g_shortcut);
+    pad_take(kPadPanel | kMouseButtons | g_shortcut);
+    const Mouse m = touchmouse_frame(t, (held & kPadPanel) != 0, chord || fresh, tick_ms());
     const bool leaves = fresh && !m.touched;
     const uint32_t mine = leaves ? 0 : held;
-    g_mouse_moved({m.dx, m.dy, m.wheel, m.left, m.right || (mine & kPadR2), m.touched, fresh != 0, false, (mine & kPadL2) != 0});
+    g_mouse_moved({m.dx, m.dy, m.wheel, m.left, m.right || (mine & kPadR2), m.touched, fresh != 0, false, (mine & kPadL2) && !typing_down(kCtrl)});
     if (leaves) touchmouse_forget();
 }
 
@@ -112,7 +127,7 @@ void write_frame(uint32_t fresh, bool menu) {
     const bool panel = g_panel_long && !g_panel_was;
     g_panel_was = g_panel_long, g_panel_long = false;
     if (menu) return;
-    g_writing = typing_frame({fresh, keys_mod_has_input(), panel}, [](uint32_t vk, bool up) { if (g_handler) g_handler(vk, 1, 0, 0, 0, up, up); });
+    g_writing = typing_frame({fresh, keys_mod_has_input(), panel}, &tell_typed);
     if (!g_writing) return;
     padgate_hide(~0u);
     pad_take(~0u);

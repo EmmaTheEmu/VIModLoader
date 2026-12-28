@@ -5,8 +5,6 @@ namespace vp {
 namespace pe {
 namespace {
 
-void* SetupDiGetClassDevsW(const void*, const wchar_t*, void*, uint32_t) { return reinterpret_cast<void*>(~uint64_t{0}); }
-
 constexpr uint32_t kKeyNotFound = 2, kKeyDenied = 5;
 uint32_t RegOpenKeyExA(void*, const char*, uint32_t, uint32_t, void** out) { return *out = nullptr, kKeyNotFound; }
 uint32_t RegCreateKeyExA(void*, const char*, uint32_t, char*, uint32_t, uint32_t, void*, void** out, uint32_t*) { return *out = nullptr, kKeyDenied; }
@@ -27,7 +25,7 @@ int ProcessPrng(uint8_t* out, uint64_t n) {
 }
 
 const Row kRows[] = {
-    VP_ROW(ProcessPrng), VP_ROW(SetupDiGetClassDevsW), VP_ROW(RegOpenKeyExA), VP_ROW(RegCreateKeyExA),
+    VP_ROW(ProcessPrng), VP_ROW(RegOpenKeyExA), VP_ROW(RegCreateKeyExA),
     VP_ROW(RegQueryValueExA), VP_ROW(RegSetValueExA),
 };
 const Table kTable = table_of(kRows);

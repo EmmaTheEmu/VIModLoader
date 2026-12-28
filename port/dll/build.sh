@@ -14,8 +14,8 @@ DLL_ROOM=$(python3 "$VP/tools/dllroom.py" "$OUT/dll/mods" "$OUT/dll/plugins" "$O
 port_cc "$VP/port/dll/loose_files.cpp" p_loose_files -I"$VP/host/core"
 port_cc "$VP/port/dll/originals.cpp" p_originals -I"$VP/host/core"
 port_cc "$VP/port/dll/sheet_search.cpp" p_sheet_search -I"$VP/host/core"
-for k in 400:selawk 600:selawksb 700:selawkb; do
-  printf '    .section .lrodata.letters,"al",@progbits\n    .globl vp_letters_%s\n    .hidden vp_letters_%s\n    .balign 16\nvp_letters_%s:\n    .incbin "%s"\n' ${k%%:*} ${k%%:*} ${k%%:*} "$VP/ref/selawik/${k#*:}.ttf"
+for k in 400:selawik/selawk 600:selawik/selawksb 700:selawik/selawkb narrow:barlowcondensed/BarlowCondensed-SemiBold poster:anton/Anton-Regular; do
+  printf '    .section .lrodata.letters,"al",@progbits\n    .globl vp_letters_%s\n    .hidden vp_letters_%s\n    .balign 16\nvp_letters_%s:\n    .incbin "%s"\n' ${k%%:*} ${k%%:*} ${k%%:*} "$VP/ref/${k#*:}.ttf"
 done > "$OUT/letters.S"
 $CLANG --target=x86_64-unknown-freebsd -c "$OUT/letters.S" -o "$P/p_letters.o"
 

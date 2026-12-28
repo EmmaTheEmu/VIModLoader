@@ -24,6 +24,7 @@ bool g_offered;
 char g_piece[kChunk + 1];
 size_t g_at;
 uint32_t g_vk, g_with;
+bool g_combo;
 
 size_t utf8_of(const uint16_t* text, size_t* at, char* out) {
     uint32_t c = text[*at];
@@ -93,6 +94,10 @@ void open_keyboard() {
 
 }
 
+void typing_combo(uint32_t vk, TypeKey key) {
+    if (g_combo) g_combo = false, release(key);
+    if (vk && g_step == Step::Idle && !g_vk) g_combo = true, press(key, vk, kCtrl);
+}
 void typing_set(const Keyboard& keyboard) { g_keyboard = keyboard; }
 
 bool typing_frame(const TypingInput& in, TypeKey key) {
@@ -155,7 +160,7 @@ void typing_reset() {
     g_step = Step::Idle;
     __atomic_store_n(&g_front, false, __ATOMIC_RELEASE);
     g_wait = 0, g_at = 0, g_vk = g_with = 0;
-    g_answered = g_wanted = g_offered = false;
+    g_answered = g_wanted = g_offered = g_combo = false;
     g_piece[0] = 0;
 }
 

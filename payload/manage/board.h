@@ -3,7 +3,7 @@
 
 namespace manage {
 
-enum class Verb { Look, On, Off, Install, Delete, Stop };
+enum class Verb { Look, On, Off, Install, Delete, Reset, Stop };
 struct Order { Verb verb = Verb::Look; uint32_t id = 0; bool replace = false; };
 const char* verb_name(Verb v);
 bool read_order(const char* text, size_t size, Order* out);

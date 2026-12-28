@@ -28,6 +28,24 @@ private:
     uint32_t us_ = kLeast, best_ = 0;
 };
 
+class FrameShare {
+public:
+    void frame(uint32_t id, uint64_t now) {
+        if (id == id_ && now - began_ < kStopped) return;
+        id_ = id, began_ = now, used_ = 0;
+    }
+    uint32_t us(uint32_t turn, bool paints) const {
+        const uint32_t left = turn > used_ ? turn - used_ : 0;
+        return paints ? turn : left < kLeast ? kLeast : left;
+    }
+    void worked(uint64_t us) { used_ += static_cast<uint32_t>(us); }
+
+private:
+    static constexpr uint32_t kLeast = 2000, kStopped = 100000;
+    uint32_t id_ = 0, used_ = 0;
+    uint64_t began_ = 0;
+};
+
 struct Nap {
     static constexpr uint32_t kMost = 33;
     static constexpr int kInAFrame = 2;

@@ -15,7 +15,7 @@ struct Mouse {
     bool touched;
 };
 Mouse touchmouse_frame(const Touch& t, bool click, bool combo, uint32_t ms);
-bool touchmouse_wake(const Touch& t, bool click);
+bool touchmouse_wake(const Touch& t, bool click, bool chord = false);
 bool touchmouse_awake();
 void touchmouse_forget();
 

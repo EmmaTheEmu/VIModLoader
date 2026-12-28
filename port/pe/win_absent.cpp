@@ -16,6 +16,7 @@ uint64_t bad_pointer() { return set_error(kErrNotSupported), kBadHandle; }
 uint64_t nothing() { return 0; }
 uint32_t one() { return 1; }
 uint32_t GetProcessIdOfThread(void*) { return process_id(); }
+uint32_t no_data() { return set_error(kErrBadHandle), ~0u; }
 
 int GetProcessTimes(void*, uint64_t* made, uint64_t* ended, uint64_t* kernel, uint64_t* user) {
     static const uint64_t start = vfs_now();
@@ -66,16 +67,17 @@ const Row kRows[] = {
     VP_ROW(GetProcessTimes), VP_ROW(GetTempPathW), VP_ROW_AS("GetTempPath2W", GetTempPathW), VP_ROW(GetFileAttributesA), VP_ROW(SetFileAttributesW),
     VP_ROW(RemoveDirectoryW), VP_ROW(ReplaceFileW), VP_ROW(GetSystemDirectoryA), VP_ROW(FormatMessageA),
     VP_ROW_AS("AreFileApisANSI", one), VP_ROW(GetProcessIdOfThread), VP_ROW_AS("LocalFree", nothing), VP_ROW_AS("SetStdHandle", fine),
-    VP_ROW_AS("SetEnvironmentVariableW", fine), VP_ROW_AS("SetEnvironmentVariableA", fine), VP_ROW_AS("SetHandleInformation", fine), VP_ROW_AS("RtlAddFunctionTable", fine), VP_ROW_AS("RtlDeleteFunctionTable", fine),
+    VP_ROW_AS("SetHandleInformation", fine), VP_ROW_AS("RtlAddFunctionTable", fine), VP_ROW_AS("RtlDeleteFunctionTable", fine),
     VP_ROW_AS("CreateProcessW", refused), VP_ROW_AS("OpenProcess", refused), VP_ROW_AS("OpenThread", refused), VP_ROW_AS("GetThreadContext", bad_handle), VP_ROW_AS("SetThreadContext", bad_handle),
     VP_ROW_AS("Thread32First", no_more), VP_ROW_AS("Thread32Next", no_more),
     VP_ROW_AS("QueryFullProcessImageNameA", bad_handle), VP_ROW_AS("DeleteFiber", nothing), VP_ROW_AS("SHFileOperationW", one),
     VP_ROW_AS("CreateNamedPipeW", bad_pointer), VP_ROW_AS("ConnectNamedPipe", bad_handle), VP_ROW_AS("DisconnectNamedPipe", bad_handle), VP_ROW_AS("CreatePipe", refused),
     VP_ROW_AS("DeviceIoControl", unsupported), VP_ROW_AS("GetOverlappedResult", bad_handle), VP_ROW_AS("CancelIoEx", bad_handle), VP_ROW_AS("ReadDirectoryChangesW", unsupported),
     VP_ROW_AS("ReadConsoleW", bad_handle), VP_ROW_AS("WriteConsoleW", bad_handle), VP_ROW_AS("CreateHardLinkW", unsupported), VP_ROW_AS("CreateSymbolicLinkW", unsupported),
-    VP_ROW_AS("GetShortPathNameW", unsupported), VP_ROW_AS("GetEnvironmentVariableA", unsupported),
+    VP_ROW_AS("GetShortPathNameW", unsupported), VP_ROW_AS("K32GetMappedFileNameW", unsupported),
     VP_ROW_AS("GetWindow", nothing), VP_ROW_AS("GetClassNameA", bad_handle), VP_ROW_AS("GetClipboardSequenceNumber", nothing), VP_ROW_AS("GetOpenClipboardWindow", nothing),
-    VP_ROW_AS("GetCursorInfo", refused), VP_ROW_AS("GetRawInputDeviceList", nothing), VP_ROW_AS("GetRawInputDeviceInfoW", bad_handle),
+    VP_ROW_AS("GetCursorInfo", refused), VP_ROW_AS("PrintWindow", unsupported), VP_ROW_AS("GetRawInputDeviceList", nothing), VP_ROW_AS("GetRawInputDeviceInfoW", bad_handle),
+    VP_ROW_AS("GetRawInputData", no_data), VP_ROW_AS("GetClassLongPtrW", nothing), VP_ROW_AS("CreateRectRgn", nothing), VP_ROW_AS("CombineRgn", nothing), VP_ROW_AS("EqualRgn", nothing),
 };
 const Table kTable = table_of(kRows);
 

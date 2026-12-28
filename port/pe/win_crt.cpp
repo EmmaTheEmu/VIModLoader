@@ -46,6 +46,8 @@ double fmod_d(double a, double b) { return ::fmod(a, b); }
 double pow_d(double a, double b) { return ::pow(a, b); }
 float hypot_f(float a, float b) { return ::hypotf(a, b); }
 double hypot_d(double a, double b) { return ::hypot(a, b); }
+float exp2_f(float v) { return static_cast<float>(::exp(static_cast<double>(v) * 0.6931471805599453)); }
+float log2_f(float v) { return static_cast<float>(::log(static_cast<double>(v)) * 1.4426950408889634); }
 void type_info_destroy_list(void*) {}
 
 const Row kRows[] = {
@@ -59,7 +61,7 @@ const Row kRows[] = {
     VP_ROW_AS("sinf", sinf), VP_ROW_AS("cosf", cosf), VP_ROW_AS("tanf", tanf), VP_ROW_AS("asinf", asinf),
     VP_ROW_AS("acosf", acosf), VP_ROW_AS("atanf", atanf), VP_ROW_AS("atan2f", atan2f), VP_ROW_AS("fmodf", fmodf),
     VP_ROW_AS("_hypotf", hypot_f), VP_ROW_AS("hypotf", hypot_f), VP_ROW_AS("_hypot", hypot_d), VP_ROW_AS("hypot", hypot_d),
-    VP_ROW_AS("expf", expf), VP_ROW_AS("logf", ::logf), VP_ROW_AS("powf", powf), VP_ROW_AS("sin", sin_d), VP_ROW_AS("cos", cos_d),
+    VP_ROW_AS("expf", expf), VP_ROW_AS("logf", ::logf), VP_ROW_AS("powf", powf), VP_ROW_AS("exp2f", exp2_f), VP_ROW_AS("log2f", log2_f), VP_ROW_AS("sin", sin_d), VP_ROW_AS("cos", cos_d),
     VP_ROW_AS("tan", tan_d), VP_ROW_AS("atan2", atan2_d), VP_ROW_AS("fmod", fmod_d), VP_ROW_AS("exp", exp_d), VP_ROW_AS("log", log_d),
     VP_ROW_AS("pow", pow_d), VP_ROW_AS("ceilf", ceil_f), VP_ROW_AS("floorf", floor_f), VP_ROW_AS("truncf", trunc_f),
     VP_ROW_AS("roundf", round_f), VP_ROW_AS("ceil", ceil_d), VP_ROW_AS("floor", floor_d), VP_ROW_AS("trunc", trunc_d),

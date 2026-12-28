@@ -118,4 +118,34 @@ PcWord pcword_at(const char* s, size_t at, bool symbols) {
     return {nullptr, 0};
 }
 
+const char* pcword_exact(const char* s, bool symbols) {
+    constexpr uint32_t kTab = 0x09;
+    for (const Word& w : kWords) {
+        if (strcmp(s, w.pc)) continue;
+        const int slot = keyask_slot(w.vk);
+        if (slot >= 0) return w.vk == 0x26 ? "Touch+D-pad" : pckey(slot).shown;
+        if (w.vk == kTab) return "R1";
+        return symbols ? w.symbol : w.word;
+    }
+    return nullptr;
+}
+
+namespace {
+uint32_t g_undo_seen;
+}
+const char* pcword_shortcut(const char* s) {
+    constexpr const char* kHeld[] = {"Ctrl", "Strg", "Control"};
+    for (const char* held : kHeld) {
+        if (!starts(s, held)) continue;
+        const char* p = s + strlen(held);
+        const char* const from = p;
+        while (*p == ' ' || *p == '+') p++;
+        if (p == from || !*p || p[1]) continue;
+        if (*p == 'Z') return g_undo_seen |= kPcUndo, "L2+L1";
+        if (*p == 'Y') return g_undo_seen |= kPcRedo, "L2+R1";
+    }
+    return nullptr;
+}
+uint32_t pcword_shortcuts() { return g_undo_seen; }
+
 }

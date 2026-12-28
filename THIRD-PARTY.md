@@ -13,6 +13,8 @@ VIModLoader's own code is under the GPL-3.0 ([LICENSE](LICENSE)). It is built wi
 | [stb_image, stb_truetype](https://github.com/nothings/stb), Sean Barrett | downloaded by `dependencies.sh`, compiled in | MIT or public domain |
 | [minimp3](https://github.com/lieff/minimp3), lieff | `host/core/minimp3` | CC0 1.0 |
 | [Selawik](https://github.com/microsoft/Selawik), Microsoft | `game/common/host_font.h` (drawn from it) and downloaded by `dependencies.sh` | SIL OFL 1.1 |
+| [Anton](https://github.com/googlefonts/AntonFont), The Anton Project Authors | downloaded by `dependencies.sh`, built into the loader | SIL OFL 1.1 |
+| [Barlow](https://github.com/jpt/barlow), The Barlow Project Authors | downloaded by `dependencies.sh`, built into the loader | SIL OFL 1.1 |
 | [Gajraj One](https://github.com/googlefonts/gajrajone), The Gajrajone Project Authors | `payload/screen/fonts` | SIL OFL 1.1, [OFL.txt](payload/screen/fonts/OFL.txt) |
 
 Learned from, no code copied: [OpenLeonidaMenu](https://github.com/jamesst20/OpenLeonidaMenu) (entering through data on firmware 14.42) and psstats (how a home-screen tile is registered), both MIT.

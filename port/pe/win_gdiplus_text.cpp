@@ -6,18 +6,17 @@
 #include "host_api.h"
 #include "win.h"
 
-extern "C" const uint8_t vp_letters_400[], vp_letters_600[], vp_letters_700[];
+extern "C" const uint8_t vp_letters_400[], vp_letters_600[], vp_letters_700[], vp_letters_narrow[], vp_letters_poster[];
 
 namespace vp {
 namespace pe {
 namespace gdip {
 namespace {
 
-constexpr float kNarrow = 0.78f;
 constexpr float kMargin = 1.f / 6;
 
-struct Family : Thing { uint16_t weight; bool narrow, mono, poster; };
-struct Font : Thing { web::Style style; float narrow; };
+struct Family : Thing { uint16_t weight; bool mono; web::Cut cut; };
+struct Font : Thing { web::Style style; };
 struct Format : Thing { int align = 0, line_align = 0, flags = 0, trimming = 1; };
 
 void letters_ready() {
@@ -25,6 +24,7 @@ void letters_ready() {
     if (done) return;
     done = true;
     web::font_add(400, vp_letters_400), web::font_add(600, vp_letters_600), web::font_add(700, vp_letters_700);
+    web::font_add(600, vp_letters_narrow, web::Cut::Narrow), web::font_add(400, vp_letters_poster, web::Cut::Poster);
 }
 bool has(const wchar_t* name, const char* what) {
     for (; *name; name++) {
@@ -42,9 +42,9 @@ int GdipCreateFontFamilyFromName(const wchar_t* name, void*, void** out) {
     letters_ready();
     Family* const f = new Family;
     f->weight = has(name, "semibold") || has(name, "demi") ? 600 : has(name, "bold") || has(name, "black") ? 700 : 400;
-    f->poster = has(name, "impact") || has(name, "haettenschweiler") || has(name, "anton") || has(name, "bebas") || has(name, "league gothic");
-    if (f->poster) f->weight = 700;
-    f->narrow = f->poster || has(name, "condensed") || has(name, "narrow"), f->mono = has(name, "consol") || has(name, "mono") || has(name, "courier");
+    const bool poster = has(name, "impact") || has(name, "haettenschweiler") || has(name, "anton") || has(name, "bebas") || has(name, "league gothic");
+    f->cut = poster ? web::Cut::Poster : has(name, "condensed") || has(name, "narrow") ? web::Cut::Narrow : web::Cut::Plain;
+    f->mono = has(name, "consol") || has(name, "mono") || has(name, "courier");
     return give(f, Is::Family, out);
 }
 int GdipDeleteFontFamily(void* p) { return drop<Family>(p, Is::Family); }
@@ -54,8 +54,7 @@ int GdipCreateFont(void* family, float size, int style, int unit, void** out) {
     if (!f || !(size > 0)) return kBadParameter;
     Font* const n = new Font;
     n->style.font = unit == kPoint ? size * 96 / 72 : size;
-    n->style.weight = style & kBold ? 700 : f->weight, n->style.italic = (style & kItalic) != 0, n->style.mono = f->mono, n->style.poster = f->poster;
-    n->narrow = f->narrow ? kNarrow : 1.f;
+    n->style.weight = style & kBold ? 700 : f->weight, n->style.italic = (style & kItalic) != 0, n->style.mono = f->mono, n->style.cut = f->mono ? web::Cut::Plain : f->cut;
     return give(n, Is::Font, out);
 }
 int GdipDeleteFont(void* p) { return drop<Font>(p, Is::Font); }
@@ -77,7 +76,9 @@ uint32_t next(const Text& t, int* i) {
     if (c - 0xd800 < 0x400 && *i < t.n && static_cast<uint16_t>(t.s[*i]) - 0xdc00u < 0x400) return 0x10000 + ((c - 0xd800) << 10) + (static_cast<uint16_t>(t.s[(*i)++]) - 0xdc00);
     return c;
 }
-float width_of(uint32_t c, const Font& f) { return web::char_width(c, f.style) * f.narrow; }
+float width_of(uint32_t c, const Font& f) { return web::char_width(c, f.style); }
+float up_of(const Font& f) { return f.style.font * web::font_rise(f.style.cut).up; }
+float high_of(const Font& f) { return f.style.font * (web::font_rise(f.style.cut).up + web::font_rise(f.style.cut).down); }
 struct Line { int from, to; float width; bool dots; };
 constexpr int kLines = 64;
 constexpr uint32_t kDots = 0x2026;
@@ -125,7 +126,7 @@ struct Shown {
     wchar_t room[kMost * 2];
     Text t;
     bool changed = false;
-    explicit Shown(const Text& from) : t(from) {
+    explicit Shown(const Text& from, bool key = false) : t(from) {
         bool any = false;
         for (int i = 0; i < from.n && !any; i++) any = (from.s[i] >= 'A' && from.s[i] <= 'Z') || (from.s[i] >= 0x2190 && from.s[i] <= 0x2193);
         if (!any || from.n > kMost) return;
@@ -139,7 +140,7 @@ struct Shown {
             else plain[n++] = static_cast<char>(0xe0 | c >> 12), plain[n++] = static_cast<char>(0x80 | (c >> 6 & 63)), plain[n++] = static_cast<char>(0x80 | (c & 63));
         }
         plain[n] = 0;
-        const char* const to = host_button_names(plain, named, sizeof named, true);
+        const char* const to = key ? host_key_name(plain, named, sizeof named, true) : host_button_names(plain, named, sizeof named, true);
         if (to == plain) return;
         int size = 0;
         for (const uint8_t* p = reinterpret_cast<const uint8_t*>(to); *p;) {
@@ -187,7 +188,7 @@ void draw_key(Graphics& g, const Text& name, const Font& f, const RectF& box, co
     if (!n)
         for (; word[n]; n++) letters[n] = static_cast<uint8_t>(word[n]);
     web::Style small = f.style;
-    small.font = 13 * u, small.weight = 700;
+    small.font = 13 * u, small.weight = 700, small.cut = web::Cut::Plain;
     float wide = 0;
     for (int i = 0; i < n; i++) wide += web::char_width(letters[i], small);
     const float squeeze = wide > 28 * u ? 28 * u / wide : 1;
@@ -200,16 +201,39 @@ void draw_key(Graphics& g, const Text& name, const Font& f, const RectF& box, co
     }
 }
 
+constexpr int kKeyLetters = 12;
+float light(uint32_t c) { return (.3f * static_cast<float>(c >> 16 & 255) + .59f * static_cast<float>(c >> 8 & 255) + .11f * static_cast<float>(c & 255)) / 255; }
+float line_width(const Text& t, const Font& f) {
+    float wide = 0;
+    for (int i = 0; i < t.n;) wide += width_of(next(t, &i), f);
+    return wide;
+}
+bool on_a_key(const Graphics& g, const Text& t, const Font& f, const RectF& box, uint32_t color) {
+    const Patch& k = g.last;
+    if (!t.n || t.n > kKeyLetters || k.color >> 24 < 240 || color >> 24 < 200 || fabsf(light(k.color) - light(color)) < .4f) return false;
+    const web::Matrix m = g.device();
+    const float size = f.style.font * fabsf(m.d), wide = line_width(t, f) * fabsf(m.a), w = k.x1 - k.x0, h = k.y1 - k.y0;
+    if (h < size || h > 2.6f * size || w < wide || w > wide + 1.7f * size) return false;
+    const web::Pt mid = m.at(box.x + box.w / 2, box.y + box.h / 2);
+    return fabsf(mid.x - (k.x0 + k.x1) / 2) <= size / 2 && fabsf(mid.y - (k.y0 + k.y1) / 2) <= size / 2;
+}
+
 int GdipDrawString(void* h, const wchar_t* s, int n, void* font, const RectF* box, void* format, void* brush) {
     Graphics* const g = as<Graphics>(h, Is::Graphics);
-    const Font* const f = as<Font>(font, Is::Font);
+    const Font* f = as<Font>(font, Is::Font);
     const Brush* const b = as<Brush>(brush, Is::Brush);
     const Format* const given = as<Format>(format, Is::Format);
     if (!g || !f || !b || !s || !box) return kBadParameter;
     const Format& how = given ? *given : kPlain;
     const Text mine = text_from(s, n);
-    const Shown shown(mine);
+    const bool key = on_a_key(*g, mine, *f, *box, b->color);
+    const Shown shown(mine, key);
     const Text& t = shown.t;
+    Font smaller = *f;
+    if (key && shown.changed && box->w > 0) {
+        const float wide = line_width(t, *f) + 2.2f * f->style.font * kMargin;
+        if (wide > box->w) smaller.style.font *= fmaxf(box->w / wide, .6f), f = &smaller;
+    }
     const float margin = f->style.font * kMargin, room = box->w > 0 ? box->w - 2 * margin : 0;
     if (shown.changed && mine.n <= 3 && box->w > 0 && t.n > 6 && t.s[0] == 'T' && t.s[5] == '+') {
         float wide = 0;
@@ -222,7 +246,7 @@ int GdipDrawString(void* h, const wchar_t* s, int n, void* font, const RectF* bo
     }
     Line lines[kLines];
     const int count = lines_of(t, *f, how, box->w > 0 && room <= 0 ? 0.01f : room, lines);
-    const float high = f->style.font * (web::kFontUp + web::kFontDown), up = f->style.font * web::kFontUp;
+    const float high = high_of(*f), up = up_of(*f);
     const float spare = box->h - high * static_cast<float>(count);
     float y = box->y + (how.line_align == 1 ? spare / 2 : how.line_align == 2 ? spare : 0);
 
@@ -243,10 +267,10 @@ int GdipDrawString(void* h, const wchar_t* s, int n, void* font, const RectF* bo
             if (upright) {
                 const web::Pt at = m.at(x, y + up);
                 const float line = floorf(at.y + 0.5f);
-                if (const web::Mask* const letter = web::glyph(c, f->style, m.a * f->narrow, m.d, at.x)) paint(*g, *letter, static_cast<int>(floorf(at.x)), static_cast<int>(line), ink, false, from, to);
+                if (const web::Mask* const letter = web::glyph(c, f->style, m.a, m.d, at.x)) paint(*g, *letter, static_cast<int>(floorf(at.x)), static_cast<int>(line), ink, false, from, to);
             } else {
                 web::Path p;
-                web::glyph_path(c, f->style, m.then({f->narrow, 0, 0, 1, x, y + up}), &p);
+                web::glyph_path(c, f->style, m.then({1, 0, 0, 1, x, y + up}), &p);
                 fill(*g, p, ink, false);
             }
             x += width_of(c, *f);
@@ -267,7 +291,7 @@ int GdipMeasureString(void* h, const wchar_t* s, int n, void* font, const RectF*
     const int count = lines_of(t, *f, how, box->w > 0 ? fmaxf(box->w - 2 * margin, 0.01f) : 0, lines);
     float wide = 0;
     for (int i = 0; i < count; i++) wide = fmaxf(wide, lines[i].width);
-    const float w = count ? wide + 2 * margin : 0, high = f->style.font * (web::kFontUp + web::kFontDown) * static_cast<float>(count);
+    const float w = count ? wide + 2 * margin : 0, high = high_of(*f) * static_cast<float>(count);
     *out = {box->x + (how.align == 1 ? (box->w - w) / 2 : how.align == 2 ? box->w - w : 0), box->y + (how.line_align == 1 ? (box->h - high) / 2 : how.line_align == 2 ? box->h - high : 0), w, high};
     if (fitted) {
         const int fit = count ? lines[count - 1].to : 0, all = text_from(s, n).n;

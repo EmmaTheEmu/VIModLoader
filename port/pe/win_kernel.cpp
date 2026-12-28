@@ -106,8 +106,11 @@ void* GetStdHandle(uint32_t) { return nullptr; }
 int GetConsoleMode(void*, uint32_t*) { return answer(false, kErrBadHandle); }
 uint32_t GetConsoleOutputCP() { return CP_UTF8; }
 void OutputDebugStringA(const char* s) { host_log(s); }
+void OutputDebugStringW(const wchar_t* s) {
+    char plain[512];
+    if (s && WideCharToMultiByte(CP_UTF8, 0, s, -1, plain, sizeof plain, nullptr, nullptr) > 0) host_log(plain);
+}
 
-uint32_t GetEnvironmentVariableW(const wchar_t*, wchar_t*, uint32_t) { return set_error(kErrEnvNotFound), 0; }
 wchar_t g_no_environment[2];
 wchar_t* GetEnvironmentStringsW() { return g_no_environment; }
 int FreeEnvironmentStringsW(wchar_t*) { return 1; }
@@ -149,7 +152,7 @@ const Row kRows[] = {
     VP_ROW_AS("DecodePointer", same_pointer), VP_ROW(GetStartupInfoW), VP_ROW(GetCommandLineA), VP_ROW(GetCommandLineW),
     VP_ROW(IsProcessorFeaturePresent), VP_ROW(IsDebuggerPresent),
     VP_ROW(SetUnhandledExceptionFilter), VP_ROW(GetStdHandle), VP_ROW(GetConsoleMode), VP_ROW(GetConsoleOutputCP),
-    VP_ROW(OutputDebugStringA), VP_ROW(GetEnvironmentVariableW), VP_ROW(GetEnvironmentStringsW),
+    VP_ROW(OutputDebugStringA), VP_ROW(OutputDebugStringW), VP_ROW(GetEnvironmentStringsW),
     VP_ROW(FreeEnvironmentStringsW), VP_ROW(lstrcpyW), VP_ROW(lstrlenW), VP_ROW(CompareStringOrdinal), VP_ROW(FormatMessageW),
     VP_ROW(WideCharToMultiByte), VP_ROW(MultiByteToWideChar),
 };

@@ -154,7 +154,7 @@ var T = {
   lost: 'No response', lostWhy: 'Wait a moment in case it comes back. If nothing changes, close the browser and open VIModLoader again.',
   lostReady: 'If the console already told you it has finished, you can open the game.',
   yourMods: 'Your mods', toUsb: 'Install mods', fromUsb: 'Install from USB', installing: 'Installing', back: 'Back', cancel: 'Cancel', home: 'My mods',
-  looking: 'Looking at your mods', on: 'On', off: 'Off: the game won’t load it', turnOn: 'Turn on', turnOff: 'Turn off', erase: 'Delete', install: 'Install', again: 'Replace',
+  looking: 'Looking at your mods', on: 'On', off: 'Off: the game won’t load it', turnOn: 'Turn on', turnOff: 'Turn off', erase: 'Delete', reset: 'Reset', install: 'Install', again: 'Replace',
   lacking: function (n) { return n === 1 ? 'One mod is missing something it needs' : n + ' mods are missing something they need'; },
   status: function (n, free) { return n + ' on · ' + free + ' free'; },
   kinds: { code: 'Mod', models: 'Models', zip: 'Compressed', other: 'Other' }, looseName: 'Loose models',
@@ -165,6 +165,8 @@ var T = {
   live: 'Used from the USB drive while it is connected', haveOn: 'You already have it', haveOff: 'You already have it, turned off', haveZip: 'Already installed: this .zip is no longer needed',
   eraseAsk: function (name) { return 'Delete ' + name + '?'; }, eraseWhy: 'It will be deleted from the console and this can’t be undone.',
   eraseOff: 'If you just want to stop using it, turn it off: you can turn it back on whenever you like.',
+  eraseReset: 'If it stopped working, “Reset” clears its settings and progress and keeps the mod.',
+  resetDone: function (name) { return name + ' will start from scratch.'; },
   againAsk: function (name) { return 'You already have ' + name; }, againWhy: 'If you replace it, the one you have now will be deleted and this can’t be undone.',
   installed: function (name) { return name + ' is installed.'; }, erased: function (name) { return name + ' was deleted.'; },
   thenModels: 'Its models will be prepared next: it starts by itself in a few seconds.',
@@ -342,8 +344,9 @@ function install(m) {
   question(T.againAsk(shortName(clean(m.target) || nameOf(m))), T.againWhy, [[T.cancel, goHome], [T.again, function () { send('replace'); }]]);
 }
 function erase(m) {
-  var remove = [T.erase, function () { goHome(); order('delete', m); }], keep = [T.cancel, goHome], canOff = m.on && m.kind !== 'zip';
-  question(T.eraseAsk(shortName(nameOf(m))), T.eraseWhy + (canOff ? ' ' + T.eraseOff : ''), canOff ? [[T.turnOff, function () { goHome(); order('off', m); }], remove, keep] : [keep, remove]);
+  var remove = [T.erase, function () { goHome(); order('delete', m); }], keep = [T.cancel, goHome], canOff = m.on && m.kind !== 'zip', all = canOff ? [[T.turnOff, function () { goHome(); order('off', m); }], remove, keep] : [keep, remove];
+  if (m.saved) all.splice(1, 0, [T.reset, function () { goHome(); order('reset', m); }]);
+  question(T.eraseAsk(shortName(nameOf(m))), T.eraseWhy + (canOff ? ' ' + T.eraseOff : '') + (m.saved ? ' ' + T.eraseReset : ''), all);
 }
 function question(title, text, buttons) {
   var box = $('askButtons');
@@ -419,10 +422,11 @@ function empty(id, text) {
 }
 function note(id, text, name) { say(id, text); $(id).className = 'soft' + (name ? ' ' + name : ''); }
 
+function about(m) { return T.kinds[m.kind] + (m.version ? ' · v' + m.version : '') + ' · ' + bytes(m.size); }
 function showMod(row, m) {
   var waiting = mine && mine.id === m.id, can = !mods.busy, zip = m.kind === 'zip', main = row.childNodes[1];
   var on = waiting && mine.verb === 'on' ? 1 : waiting && mine.verb === 'off' ? 0 : m.on, done = zip && m.have;
-  showRow(row, m, m.why && !done, done ? T.haveZip : m.why ? because(m.why, m.what) : (zip ? '' : (on ? T.on : T.off) + ' · ') + T.kinds[m.kind] + ' · ' + bytes(m.size), zip || !on);
+  showRow(row, m, m.why && !done, done ? T.haveZip : m.why ? because(m.why, m.what) : (zip ? '' : (on ? T.on : T.off) + ' · ') + about(m), zip || !on);
   if (zip || m.why === 'zip_inside') {
     main.style.display = done || (m.why !== 'zip' && m.why !== 'zip_inside') ? 'none' : '';
     showButton(main, T.install, 'switch main', can, nameOf(m));
@@ -434,7 +438,7 @@ function showMod(row, m) {
 }
 function pressMod(m) { if (m.kind === 'zip' || m.why === 'zip_inside') install(m); else order(m.on ? 'off' : 'on', m); }
 function showDrive(row, m) {
-  var text = m.why ? because(m.why, m.what) : m.live ? T.live : m.have === 'on' ? T.haveOn : m.have === 'off' ? T.haveOff : T.kinds[m.kind] + ' · ' + bytes(m.size);
+  var text = m.why ? because(m.why, m.what) : m.live ? T.live : m.have === 'on' ? T.haveOn : m.have === 'off' ? T.haveOff : about(m);
   showRow(row, m, m.why, text, m.why);
   row.childNodes[1].style.display = m.why ? 'none' : '';
   showButton(row.childNodes[1], T.install, m.have ? 'switch' : 'switch main', !mods.busy, nameOf(m));
@@ -480,6 +484,7 @@ function settle() {
   mine = null;
   if (op.stage === 'failed' && op.why !== 'stopped') { trouble(because(op.why, op.what)); return; }
   if (op.stage === 'done' && job.verb === 'delete') flash = { text: T.erased(shortName(job.name)), until: Date.now() + FLASH_MS };
+  if (op.stage === 'done' && job.verb === 'reset') flash = { text: T.resetDone(shortName(job.name)), until: Date.now() + FLASH_MS };
   if (op.stage === 'done' && (job.verb === 'install' || job.verb === 'replace')) flash = { text: T.installed(shortName(job.name)) + (job.models ? ' ' + T.thenModels : ''), until: Date.now() + FLASH_MS };
   if (wanted === 'work') goHome();
 }

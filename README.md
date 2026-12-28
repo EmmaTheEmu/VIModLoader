@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/logo/logo.png" width="360" alt="VIModLoader"></p>
 
 <p align="center">Runs PC mods for GTA VI on PS5, <b>as they are</b>.<br>
-<a href="release/VImodloader-beta-0.34.elf">Download beta 0.34</a> · <a href="README.es.md">Español</a> · <a href="#buttons">Buttons</a> · <a href="../../issues/new?template=log.yml">Send your log</a> · <a href="#your-feedback-matters">Give feedback</a> · <a href="https://ko-fi.com/flashierpeak">Ko-fi</a></p>
+<a href="release/VImodloader-beta-0.35.elf">Download beta 0.35</a> · <a href="README.es.md">Español</a> · <a href="#buttons">Buttons</a> · <a href="../../issues/new?template=log.yml">Send your log</a> · <a href="#your-feedback-matters">Give feedback</a> · <a href="https://ko-fi.com/flashierpeak">Ko-fi</a></p>
 
 **The goal of this project is to run every PC mod for GTA VI on PS5**, using the original `.asi` and `.dll` files, without rewriting or recompiling them. We are not there yet: this is a beta, and not all mods work. The ones we support today are [listed below](#supported-mods).
 
@@ -11,7 +11,24 @@
 > - The console can shut down (kernel panic), mostly when you send the loader. It has started again normally every time so far, but you do this at your own risk.
 > - Single player only. Do not go online with mods.
 
-## What's new in beta 0.34
+## What's new in beta 0.35
+
+**Works with the latest Homestead, 0.5.3.** With beta 0.34 and older, Homestead 0.4.0 and newer never opened its menu. Now the menu opens and moves smoothly, and you can use its wheel with the touchpad.
+
+**Works together with [OpenLeonidaMenu](https://github.com/jamesst20/OpenLeonidaMenu).** Before, if it got into the game first, our mods did not load. Tested with its version 0.5.1 (not yet with 0.6) and [kstuff-ng-p2k 1.06.2](https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/tag/v1.06-p2k.2), on firmware 14.42. **Give kstuff a few seconds to load** before sending anything else: see [how to load both](#with-openleonidamenu).
+
+Also new:
+- Menus that fill the screen cost the game much less time per frame. This helps every mod.
+- Mods made with VISE 1.2.0 can run their scripts. Tested only with our own test plugin: tell us how yours goes.
+- **The mods page shows the version of each mod**, when the mod says it.
+- Mods that need a lot of memory, such as Homestead with its photos, now also use other free memory of the game. Before, running out of it closed the game.
+- Homestead now shows PlayStation buttons everywhere, also while decorating.
+- **Lua mods made for ViceHook** now find their `scripts` folder: see [any other mod](#any-other-mod). Tested only with our own test script.
+- Many more Windows functions, for mods that did not start without them.
+- New **Reset** button in the mods page, inside **Delete**. It clears the settings and progress of a mod and keeps the mod. The old files are moved to `/data/viceport/saves-old`.
+- If the game closes early twice in a row, VIModLoader tells you.
+
+From beta 0.34:
 
 **Fixes «This version of the game is not supported»**, the error beta 0.33 gave on some consoles with firmware **14.40** and **14.42**, with game versions **01.002.001** and **01.003.001**. If you got it, update.
 
@@ -24,10 +41,10 @@ Also new: clearer **Turn on** / **Turn off** buttons on the mods page, and a not
 
 | Game version | Firmware | Status |
 |---|---|---|
-| 01.003.001 | 14.42 | our main console, tested up to beta 0.33 |
+| 01.003.001 | 14.42 | our main console, tested with beta 0.35 |
 | 01.003.001 | 14.40 | a user got Kerosene running |
 | 01.002.001 | 14.42 | a user reports that beta 0.34 works |
-| 01.002.001 | 13.42 | worked with earlier versions; not tried since 0.33 |
+| 01.002.001 | 13.42 | our second console, tested with an earlier build of 0.35 |
 
 With any other game version the game opens without mods. Other firmwares have not been tried.
 
@@ -35,9 +52,9 @@ With any other game version the game opens without mods. Other firmwares have no
 
 1. **Close the game** and restart the console if another version of the loader is running.
 2. **Copy your mods** to `/data/GTAVI-MODS`, or to a `GTAVI-MODS` folder at the root of a USB drive. Copy the mod itself, not the zip or the whole download: see [which files to copy](#which-files-to-copy).
-3. **Send [`VImodloader-beta-0.34.elf`](release/VImodloader-beta-0.34.elf)** to port 9021, with your payload sender or from a computer:
+3. **Send [`VImodloader-beta-0.35.elf`](release/VImodloader-beta-0.35.elf)** to port 9021, with your payload sender or from a computer:
    ```sh
-   nc -w 5 YOUR_PS5_IP 9021 < VImodloader-beta-0.34.elf
+   nc -w 5 YOUR_PS5_IP 9021 < VImodloader-beta-0.35.elf
    ```
 4. **Wait for the notice** «Mods ready. You can open the game now.» if you use vehicle models. They are converted once: 534 models take about 70 seconds.
 5. **Open the game.** A notice lists the mods that are in. To open each one, see [buttons](#buttons).
@@ -45,6 +62,20 @@ With any other game version the game opens without mods. Other firmwares have no
 The mods page opens in the console's browser when you send the loader. There you can turn mods on and off, install them and remove them, with the game closed.
 
 The loader also adds a **VIModLoader shortcut** to that page in the console's Media section. It can take a few seconds to show up, and it only opens while the loader is running: it does not start it. If you delete it, the loader puts it back the next time you send it.
+
+### With OpenLeonidaMenu
+
+It is a separate loader, so you send it too, as its own payload. On firmware 14.xx **it needs kstuff; VIModLoader does not.** With the game closed:
+
+1. Load **kstuff** and **wait a few seconds** until it has finished loading. We use [kstuff-ng-p2k 1.06.2](https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/tag/v1.06-p2k.2) (`v1.06-p2k.2`).
+2. Send **VIModLoader**.
+3. Send **OpenLeonidaMenu**.
+4. **Open the game within 5 minutes** and enter story mode. OpenLeonidaMenu stops waiting after that: if it does, send it again.
+
+OpenLeonidaMenu also ends when you close the game: **send it again each time you reopen it.** VIModLoader stays and gets in by itself.
+
+> [!WARNING]
+> With the original kstuff-NG 1.06, our console shut down twice when opening the game, once without our loader even running. With the p2k version above it has not happened so far, but we have only tried it a few times. Save first.
 
 ### Which files to copy
 
@@ -75,7 +106,7 @@ If the menu opens but the Kerosene logo at the top is missing, you forgot the `K
 
 #### Homestead
 
-*Tested: 0.3.1.* Download `Homestead-<version>.zip` from [its releases](https://git.gtahub.st/seven/homestead/releases). Not the one that says `pengvin`, and not the installer.
+*Tested: 0.3.1 and 0.5.3.* Download `Homestead-<version>.zip` from [its releases](https://git.gtahub.st/seven/homestead/releases). Not the one that says `pengvin`, and not the installer.
 
 | Inside the zip | Inside `/data/GTAVI-MODS` |
 |---|---|
@@ -143,6 +174,7 @@ Extract it and look for the `.asi` or `.dll` file with the mod's name:
 
 - **There is a folder with the same name next to it:** copy both to `/data/GTAVI-MODS`, like Kerosene.
 - **It has `plugins`, `scripts` or `packages` folders:** create a folder with the mod's name and put them inside, whole, like SuperGTA. It probably needs [VISE](#vise) too.
+- **It is a Lua mod for ViceHook** (`.lua` or `.luau` files): copy its `scripts` folder to `/data/GTAVI-MODS`, and `ViceLua.asi`, from [ViceHook](https://github.com/0x000NULL/vicehook), next to it.
 - **It only has an installer**, with no `.asi` or `.dll` inside: look for a manual download on the mod's page.
 
 #### How it looks with everything
@@ -181,7 +213,7 @@ Tested on a real console with the original files. **No mod is included**: get ea
 | Mod | What works | Known gaps |
 |---|---|---|
 | **Kerosene** | menu, vehicles, people, weapons, spooner | not every option has been checked |
-| **Homestead** | buying and furnishing houses, travel, garage, workshop, its row in Settings | sleeping and gym are off; no «For Sale» signs, phone app or own sound |
+| **Homestead** | buying and furnishing houses, travel, garage, workshop | sleeping and gym are off, so the beds in your homes do not work yet; no «For Sale» signs, phone app or own sound |
 | **Fight Club VI** | full nights, with crowd and fights | lower frame rate; no cash prizes |
 | **SuperGTA** (needs VISE) | flying, laser, punches | |
 | **VI Emotes** (needs VISE) | emotes, alone and in a group | |
@@ -198,7 +230,7 @@ How to open each supported mod with the PS5 controller, once you are in the game
 | Mod | How to open it |
 |---|---|
 | **Kerosene** | **R1 + D-pad left** |
-| **Homestead** | Hold **L3 + R3** for a second or two, on foot. Also **touchpad + Options**, or its row in the pause menu's Settings |
+| **Homestead** | On foot, **touchpad + Options** (the H key): press the touchpad in, keep it pressed and press Options. In 0.3.1 you can also hold **L3 + R3**, or use its row in Settings. **Since 0.4.0 that row is gone:** the author removed it |
 | **SuperGTA** | **R1 + D-pad up**. The first time, its menu opens by itself |
 | **VI Emotes** | Hold **D-pad left**, on foot |
 | **Fight Club VI** | No button. After 10 PM in the game, go to one of its three places on the map and talk to Abel out front |
@@ -221,6 +253,7 @@ L3 and R3 mean pressing the sticks in.
 | Move the pointer | slide a finger on the touchpad |
 | Click, scroll | press the touchpad, slide two fingers |
 | Edit your home | hold L3 + R3 inside a home you own |
+| Undo, redo while decorating | L2 + L1, L2 + R1 |
 
 **SuperGTA** (choose **Powers** in its menu first)
 
@@ -260,7 +293,7 @@ If a mod asks for a key that the controller does not have, **press and hold the 
 | F4 | D-pad left | F9 | L1 | Home | R3 |
 | F5 | △ | F10 | R1 | H | Options |
 
-Other keys get a free button by themselves, and a notice tells you which one, for example «K = Touch+R3». Shortcuts with Ctrl, Alt or Shift do not work yet.
+Other keys get a free button by themselves, and a notice tells you which one, for example «K = Touch+R3». Shortcuts with Ctrl, Alt or Shift do not work yet, except undo and redo in menus with a pointer: L2 + L1 and L2 + R1.
 
 ## Your feedback matters
 
@@ -281,7 +314,7 @@ VIModLoader is free and will stay free. If you enjoy it and want to help, you ca
 - **«This version of the game is not supported»** on 14.40 or 14.42: this was a fault in beta 0.33. Use 0.34 or newer. If you still get it, [send us your log](../../issues/new?template=log.yml).
 - Read `/data/GTAVI-MODS/VIModLoader.log`, and attach it when you report a problem, with your firmware, game version and mods. The log is still in Spanish.
 - To find the mod at fault, turn off all but one.
-- What mods save is in `/data/viceport/saves`.
+- If a mod stopped working, try **Reset** on the VIModLoader page, inside **Delete**. What mods save is in `/data/viceport/saves`.
 - To change the loader, **restart the console** first. Replacing one that is running has shut the console down a few times.
 
 ## Build it yourself

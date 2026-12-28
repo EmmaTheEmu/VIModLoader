@@ -59,6 +59,7 @@ uint64_t clock_fine_us();
 bool thread_yield(uint32_t ms);
 void thread_breathe();
 uint32_t thread_turn_us();
+void thread_paints();
 bool thread_pause(bool (*ready)(void*), void* user, uint32_t ms);
 bool thread_visit(uint32_t wait_ms, void (*work)(void*), void* user);
 bool thread_wait(bool (*ready)(void*), void* user, uint32_t ms);

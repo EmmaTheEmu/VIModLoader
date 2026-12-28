@@ -17,6 +17,7 @@ constexpr uint32_t kHoldMs = 300;
 constexpr int kTapFrames = 3;
 constexpr int kNotch = 60;
 constexpr int kWheelStep = 120;
+constexpr int kChordTravel = 200;
 constexpr int kWakeTravel = 120;
 
 enum class Click { Idle, Pending, Down, Tap, Spent };
@@ -38,6 +39,7 @@ Filter g_filter;
 uint32_t g_last_ms;
 bool g_awake;
 bool g_two;
+Finger g_pressed_at = kNoTouch.finger[0];
 
 int size(int v) { return v < 0 ? -v : v; }
 bool moved_by(const Finger& f, int* dx, int* dy) {
@@ -55,6 +57,12 @@ float gain(float speed) {
     float s = speed / kFastSpeed;
     s = s < 1 ? s : 1;
     return kSlowGain + (kFastGain - kSlowGain) * s * s * (3 - 2 * s);
+}
+bool slid_away(const Touch& t) {
+    for (const Finger& f : t.finger)
+        if (f.id != kNoFinger && f.id == g_pressed_at.id) return size(f.x - g_pressed_at.x) + size(f.y - g_pressed_at.y) >= kChordTravel;
+    g_pressed_at = t.finger[t.finger[0].id == kNoFinger];
+    return false;
 }
 bool outside(float x, float y) { return x > kStill || x < -kStill || y > kStill || y < -kStill; }
 
@@ -110,15 +118,16 @@ Touch touch_read(const volatile uint8_t* at) {
 }
 
 bool touchmouse_awake() { return g_awake; }
-bool touchmouse_wake(const Touch& t, bool click) {
+bool touchmouse_wake(const Touch& t, bool click, bool chord) {
     if (g_awake) return true;
+    if (!click || !chord) g_pressed_at = kNoTouch.finger[0];
     int far = 0;
     for (const Finger& f : t.finger) {
         int x, y;
         if (moved_by(f, &x, &y) && size(x) + size(y) > far) far = size(x) + size(y);
     }
     g_travel = t.count && !click ? g_travel + far : 0;
-    if (g_travel >= kWakeTravel) g_awake = true, g_travel = 0;
+    if (g_travel >= kWakeTravel || (click && chord && slid_away(t))) g_awake = true, g_travel = 0;
     else g_before = t;
     return g_awake;
 }
@@ -182,7 +191,7 @@ void touchmouse_forget() {
     g_before = kNoTouch;
     g_click = Click::Idle, g_moved = g_tap_left = g_wheel = 0, g_two = false;
     g_filter = Filter{}, g_last_ms = 0;
-    g_awake = false, g_travel = 0;
+    g_awake = false, g_travel = 0, g_pressed_at = kNoTouch.finger[0];
 }
 
 }

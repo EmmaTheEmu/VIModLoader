@@ -32,3 +32,16 @@ if [ -e "$VP/ref/selawik" ]; then echo "already there: ref/selawik"; else
     unzip -qj "$WORK/s.zip" '*selawk.ttf' '*selawksb.ttf' '*selawkb.ttf' -d "$WORK/selawik"
     mv "$WORK/selawik" "$VP/ref/selawik"; echo "downloaded: ref/selawik"
 fi
+FONTS=https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl
+if [ -e "$VP/ref/anton" ]; then echo "already there: ref/anton"; else
+    mkdir "$WORK/anton"
+    file "$WORK/anton/Anton-Regular.ttf" $FONTS/anton/Anton-Regular.ttf a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab
+    file "$WORK/anton/OFL.txt" $FONTS/anton/OFL.txt ee67e6ee22790b7929f1a3769ca2801d565c64b5a9096942c1adf5596de9c9e4
+    mv "$WORK/anton" "$VP/ref/anton"; echo "downloaded: ref/anton"
+fi
+if [ -e "$VP/ref/barlowcondensed" ]; then echo "already there: ref/barlowcondensed"; else
+    mkdir "$WORK/barlow"
+    file "$WORK/barlow/BarlowCondensed-SemiBold.ttf" $FONTS/barlowcondensed/BarlowCondensed-SemiBold.ttf 7b619d14bc2327509a9ef32b0890f709626f7ecc9ff61191c2a4314c5499d2d9
+    file "$WORK/barlow/OFL.txt" $FONTS/barlowcondensed/OFL.txt 186d750eb496a4c17a76385f82be6aea2ac1cf2de074a811d63786cf374ea73f
+    mv "$WORK/barlow" "$VP/ref/barlowcondensed"; echo "downloaded: ref/barlowcondensed"
+fi

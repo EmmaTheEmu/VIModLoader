@@ -4,10 +4,12 @@
 
 namespace web {
 
-bool font_add(int weight, const uint8_t* ttf);
+bool font_add(int weight, const uint8_t* ttf, Cut cut = Cut::Plain);
 float char_width(uint32_t c, const Style& s);
 float text_width(const std::string& s, const Style& st);
 constexpr float kFontUp = 2210.f / 2048, kFontDown = 514.f / 2048;
+struct Rise { float up, down; };
+Rise font_rise(Cut cut);
 float line_height(const Style& s);
 inline float half(float v) { return __builtin_floorf(v * 2 + 0.5f) / 2; }
 inline float font_up(const Style& s) { return half(s.font * kFontUp); }

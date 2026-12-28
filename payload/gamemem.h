@@ -55,15 +55,16 @@ extern intptr_t KERNEL_ADDRESS_DMAP_BASE;
 #define PTE_WRITE 2ull
 #define PTE_USER 4ull
 #define PTE_FRAME 0xffffffffff000ull
+static int g_tables_of, g_proven;
+static void mem_new_game(void) { g_tables_of = g_proven = 0; }
 static uint64_t page_tables(int pid) {
-    static int known;
     static uint64_t tables;
-    if (known == pid) return tables;
+    if (g_tables_of == pid) return tables;
     const intptr_t proc = kernel_get_proc(pid);
     uint64_t space = 0;
     if (!proc || kernel_copyout(proc + (intptr_t)KERNEL_OFFSET_PROC_P_VMSPACE, &space, 8) || !space ||
         kernel_copyout((intptr_t)(space + (uint64_t)KERNEL_OFFSET_VMSPACE_VM_PMAP + PMAP_TOP), &tables, 8) || !tables) return 0;
-    known = pid;
+    g_tables_of = pid;
     return tables;
 }
 static uint64_t g_page_marks;
@@ -133,7 +134,6 @@ static const char* same_chunk(int pid, uint64_t at, uint64_t physical, uint8_t* 
     return "no coincide";
 }
 
-static int g_proven;
 static uint64_t physical_page_mode(int pid, uint64_t page, int mode) {
     static uint8_t seen[CHECK_CHUNK], real[CHECK_CHUNK];
     uint64_t first = 0;

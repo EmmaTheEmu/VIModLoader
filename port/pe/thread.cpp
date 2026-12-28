@@ -44,6 +44,8 @@ constexpr int kSkipsAFrame = 8;
 
 uint64_t g_entered;
 Turn g_turn;
+FrameShare g_share;
+Thread* g_painter;
 
 struct HookTeb {
     uint64_t fs0;
@@ -376,7 +378,14 @@ void thread_exit(uint32_t code) {
     __builtin_longjmp(g_back[slot_of(me)], 1);
 }
 
-uint32_t thread_turn_us() { return g_turn.us(window_in_charge(), input_waiting()); }
+uint32_t thread_turn_us() {
+    const bool in_charge = window_in_charge();
+    const uint32_t turn = g_turn.us(in_charge, input_waiting());
+    if (!in_charge || !g_painter) return turn;
+    g_share.frame(host_ms(), real_us());
+    return g_share.us(turn, thread_now() == g_painter);
+}
+void thread_paints() { g_painter = thread_now(); }
 void thread_breathe() {
     if (visiting() || thread_now() == thread_game() || real_us() - g_entered <= thread_turn_us()) return;
     const uint64_t from = g_entered;
@@ -443,6 +452,7 @@ bool thread_yield(uint32_t ms) {
     if (visiting()) visit_ends(false);
     Thread* const me = thread_now();
     tell_long_turn();
+    if (me != g_painter && me != thread_game()) g_share.frame(host_ms(), real_us()), g_share.worked(real_us() - g_entered);
     return back_from(me, host_wait(ms));
 }
 

@@ -12,11 +12,13 @@ struct Unit {
     Kind kind = Kind::Other;
     std::vector<std::string> modules;
     uint64_t size = 0;
+    std::string version;
     Why why = nullptr;
     std::string what;
     std::string zip;
     std::string target;
     bool on = false, live = false;
+    bool saved = false;
     std::string home;
     uint32_t id = 0;
 };

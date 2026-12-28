@@ -13,3 +13,6 @@
 #define VP_SLOT_sceAudioOutOutput 175400448ull
 #define VP_SLOT_scePthreadCreate 175401552ull
 #define VP_SLOT_scePthreadSetprio 175401592ull
+#define VP_HEAP_0 239124928ull
+#define VP_HEAP_1 241755408ull
+#define VP_HEAP_2 241760144ull

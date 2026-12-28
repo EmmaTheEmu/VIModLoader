@@ -17,13 +17,14 @@
 #include "../screen/screen_serve.h"
 #include "board.h"
 #include "install.h"
+#include "saved.h"
 
 namespace {
 using namespace manage;
 using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 
-constexpr ManagePaths kConsole = {"/data/GTAVI-MODS", "/data/GTAVI-MODS-apagados", "/mnt/usb%d", 8};
+constexpr ManagePaths kConsole = {"/data/GTAVI-MODS", "/data/GTAVI-MODS-apagados", "/mnt/usb%d", 8, "/data/viceport/saves", "/data/viceport/saves-old"};
 constexpr milliseconds kTurn{50}, kLookEvery{2000}, kPatience{3000};
 constexpr size_t kStack = 1 << 20;
 constexpr uint64_t kSpare = uint64_t{1} << 30;
@@ -31,7 +32,7 @@ constexpr uint64_t kSpare = uint64_t{1} << 30;
 struct State {
     ManageHooks hooks = {};
     Folders folders;
-    std::string usb;
+    std::string usb, saves, aside;
     int drives = 0;
 
     std::mutex lock;
@@ -70,7 +71,7 @@ unsigned drives_now() {
     return bits;
 }
 uint64_t stamp_now() {
-    uint64_t sum = 0;
+    uint64_t sum = change_time(g->saves);
     for (const std::string& root : {g->folders.mods, g->folders.off, g->folders.mods + "/mods", g->folders.off + "/mods"}) {
         sum = sum * 31 + change_time(root);
         for (const std::string& name : names_in(root)) if (!rules_is_log(name)) sum = sum * 31 + change_time(root + "/" + name) + std::hash<std::string>()(name);
@@ -95,7 +96,8 @@ void look_at_mods() {
     mark_needs(&off, used);
     for (Unit& u : all) u.on = true;
     for (Unit& u : off) all.push_back(std::move(u));
-    for (Unit& u : all) u.id = id_of(u);
+    const std::vector<std::string> saved = names_in(g->saves);
+    for (Unit& u : all) u.id = id_of(u), u.saved = u.kind != Kind::Archive && !saved_by(u, saved).empty();
     g->mods = std::move(all);
 }
 void look_at_usb() {
@@ -196,6 +198,7 @@ Why obey(const Order& order, std::string* what) {
         const unsigned n = free_number(g->folders);
         return with_mods(false, [&] { return throw_away({u}, g->folders, n); });
     }
+    if (order.verb == Verb::Reset) return with_mods(false, [&] { return set_aside(u, g->saves, g->aside); });
     if (u.kind == Kind::Archive || u.on == (order.verb == Verb::On)) return u.kind == Kind::Archive ? "gone" : nullptr;
     return with_mods(false, [&] { return switch_unit(u, g->folders); });
 }
@@ -296,7 +299,7 @@ int manage_start(const ManageHooks* hooks, const ManagePaths* paths) {
     const ManagePaths& p = paths ? *paths : kConsole;
     try {
         g.reset(new State);
-        g->hooks = *hooks, g->folders = {p.mods, p.off}, g->usb = p.usb, g->drives = p.drives;
+        g->hooks = *hooks, g->folders = {p.mods, p.off}, g->usb = p.usb, g->drives = p.drives, g->saves = p.saves, g->aside = p.aside;
         if (!make_folders(p.mods) || !make_folders(p.off)) { g.reset(); return -1; }
         const ScreenApp app = {nullptr, answer, changes, hooks->say};
         if (screen_serve(&app)) { g.reset(); return -1; }

@@ -28,7 +28,7 @@ body:
     id: loader
     attributes:
       label: VIModLoader version
-      placeholder: beta 0.34
+      placeholder: beta 0.35
     validations:
       required: true
   - type: textarea

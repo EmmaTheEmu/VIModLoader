@@ -211,9 +211,10 @@ VISE_CALL int draw_canvas(void*, uint32_t id, float x, float y, float w, float h
     return c && c->filled ? picture(c->image, x, y, w, h, a) : 0;
 }
 VISE_CALL void destroy_canvas(void*, uint32_t id) { if (Canvas* const c = canvas(id)) c->used = false; }
+VISE_CALL int no_backdrop(void*, uint32_t, float, float, float, float, float, float, float, float) { return 0; }
 
 const vise_draw_api_v1 kDraw = {sizeof(vise_draw_api_v1), nullptr, 0, 0, draw_rect, draw_outline, draw_line, text_scaled, measure_scaled, text_px, measure_px,
-                                draw_gradient, push_clip, pop_clip, create_canvas, update_canvas, draw_canvas, destroy_canvas};
+                                draw_gradient, push_clip, pop_clip, create_canvas, update_canvas, draw_canvas, destroy_canvas, no_backdrop};
 
 size_t length(const char* s) { return s ? strlen(s) : 0; }
 float font_px(uint32_t font) { return font >= 1 && font <= static_cast<uint32_t>(g_font_count) ? g_fonts[font - 1] : kDefaultPx; }

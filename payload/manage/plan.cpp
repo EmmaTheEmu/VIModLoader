@@ -33,15 +33,30 @@ std::string common_folder(const std::vector<Leaf>& leaves) {
     return common;
 }
 
+bool is_mods(const std::string& name) { return !strcasecmp(name.c_str(), "mods") || !strcasecmp(name.c_str(), "asi"); }
+bool script_home(const std::string& name, std::string* home) {
+    std::string folder = folder_of(name);
+    if (!strcasecmp(base_of(name).c_str(), "main.lua")) folder = folder_of(folder);
+    else if (!rules_ends(name.c_str(), ".luau")) return false;
+    if (strcasecmp(base_of(folder).c_str(), "scripts")) return false;
+    *home = folder_of(folder);
+    if (!strcasecmp(base_of(folder_of(*home)).c_str(), "packages")) *home = folder_of(folder_of(*home));
+    return true;
+}
+
 struct Anchor { std::string folder; bool inside; Why why; };
 Anchor find_anchor(const std::vector<Leaf>& leaves) {
-    std::set<std::string> inside, loose;
+    std::set<std::string> inside, loose, scripts;
+    std::string home;
     for (const Leaf& l : leaves) {
-        if (l.folder || is_junk(l.name) || !rules_is_code(l.name.c_str())) continue;
+        if (l.folder || is_junk(l.name)) continue;
+        if (script_home(l.name, &home)) scripts.insert(home);
+        if (!rules_is_code(l.name.c_str())) continue;
         const std::string folder = folder_of(l.name);
-        if (!strcasecmp(base_of(folder).c_str(), "mods")) inside.insert(folder_of(folder));
+        if (is_mods(base_of(folder))) inside.insert(folder_of(folder));
         else loose.insert(folder);
     }
+    if (inside.empty() && loose.empty()) inside = scripts;
     const std::set<std::string>& from = inside.empty() ? loose : inside;
     if (from.empty()) return {{}, false, "none"};
     const auto least = std::min_element(from.begin(), from.end(), [](const std::string& a, const std::string& b) { return depth_of(a) < depth_of(b); });
@@ -87,7 +102,7 @@ bool plan_place(const Plan& p, const std::string& name, std::string* to) {
     if (is_junk(name) || !below(name, p.strip)) return false;
     *to = p.strip.empty() ? name : name.substr(p.strip.size() + 1);
     const size_t first = to->find('/');
-    if (p.put.empty() && first != std::string::npos && !strcasecmp(to->substr(0, first).c_str(), "mods")) *to = "mods" + to->substr(first);
+    if (p.put.empty() && first != std::string::npos && is_mods(to->substr(0, first))) *to = "mods" + to->substr(first);
     *to = p.put + *to;
     return true;
 }
@@ -104,13 +119,12 @@ Plan plan_of(const std::vector<Leaf>& leaves, const std::string& fallback) {
         count_up(leaves, &p);
         return p;
     }
-    const std::string code = a.inside ? "mods" : "";
     p.strip = a.folder, p.put = a.inside ? "" : "mods/";
     std::string real = a.folder;
     for (const Leaf& l : leaves) {
         const std::string folder = folder_of(l.name);
         if (l.folder || is_junk(l.name) || !rules_is_code(l.name.c_str())) continue;
-        const bool mine = a.inside ? folder_of(folder) == a.folder && !strcasecmp(base_of(folder).c_str(), code.c_str()) && !folder.empty() : folder == a.folder;
+        const bool mine = a.inside ? folder_of(folder) == a.folder && is_mods(base_of(folder)) : folder == a.folder;
         if (mine) real = folder, p.modules.push_back(lower(base_of(l.name)));
     }
     p.name = best_name(p, leaves, real, fallback);

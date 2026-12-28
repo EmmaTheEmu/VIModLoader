@@ -8,17 +8,19 @@ namespace vp {
 namespace pe {
 namespace gdip {
 
-enum Status : int { kOk = 0, kError = 1, kBadParameter = 2, kNoMemory = 3, kNoFile = 10, kNoFamily = 14 };
+enum Status : int { kOk = 0, kError = 1, kBadParameter = 2, kNoMemory = 3, kNotImplemented = 6, kNoFile = 10, kNoFamily = 14 };
 enum class Is : uint32_t { Graphics = 0x5647'5001, Image, Path, Pen, Brush, Font, Family, Format, Attributes };
 
 struct Thing { Is is; };
 struct Brush : Thing { uint32_t color; };
+struct Patch { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; uint32_t color = 0; };
 struct Graphics : Thing {
     Bits to;
     web::Matrix world;
     float shift = 0.5f;
     bool clipped = false;
     web::Mask clip;
+    Patch last;
     web::Matrix device() const { return web::Matrix{1, 0, 0, 1, shift, shift}.then(world); }
 };
 bool readable(const void* p);

@@ -244,22 +244,32 @@ int GdipSetClipPath(void* h, void* path, int mode) {
     return kOk;
 }
 
+void remember(Graphics* g, const web::Path& p, uint32_t color) {
+    if (p.pts.empty()) return;
+    Patch a{p.pts[0].x, p.pts[0].y, p.pts[0].x, p.pts[0].y, color};
+    for (const web::Pt& q : p.pts) a.x0 = fminf(a.x0, q.x), a.y0 = fminf(a.y0, q.y), a.x1 = fmaxf(a.x1, q.x), a.y1 = fmaxf(a.y1, q.y);
+    g->last = a;
+}
 int GdipFillPath(void* h, void* brush, void* path) {
-    const Graphics* const g = as<Graphics>(h, Is::Graphics);
+    Graphics* const g = as<Graphics>(h, Is::Graphics);
     const Brush* const b = as<Brush>(brush, Is::Brush);
     const Shape* const s = as<Shape>(path, Is::Path);
     if (!g || !b || !s) return kBadParameter;
-    fill(*g, placed(s->path, g->device()), {multiplied(b->color), nullptr, nullptr}, s->odd);
+    const web::Path there = placed(s->path, g->device());
+    remember(g, there, b->color);
+    fill(*g, there, {multiplied(b->color), nullptr, nullptr}, s->odd);
     return kOk;
 }
 int GdipFillRectangle(void* h, void* brush, float x, float y, float w, float height) {
-    const Graphics* const g = as<Graphics>(h, Is::Graphics);
+    Graphics* const g = as<Graphics>(h, Is::Graphics);
     const Brush* const b = as<Brush>(brush, Is::Brush);
     if (!g || !b) return kBadParameter;
     const web::Pt corners[4] = {{x, y}, {x + w, y}, {x + w, y + height}, {x, y + height}};
     web::Path p;
     p.piece(corners, 4);
-    fill(*g, placed(p, g->device()), {multiplied(b->color), nullptr, nullptr}, false);
+    const web::Path there = placed(p, g->device());
+    remember(g, there, b->color);
+    fill(*g, there, {multiplied(b->color), nullptr, nullptr}, false);
     return kOk;
 }
 int GdipGraphicsClear(void* h, uint32_t color) {
@@ -331,6 +341,7 @@ int GdipLoadImageFromFile(const wchar_t* name, void** out) {
     }
     return give(i, Is::Image, out);
 }
+int GdipSaveImageToFile(void*, const wchar_t*, const void*, const void*) { return kNotImplemented; }
 int GdipDisposeImage(void* p) { return drop<Image>(p, Is::Image); }
 int GdipGetImageWidth(void* p, uint32_t* out) { const Image* const i = as<Image>(p, Is::Image); return i && out ? *out = static_cast<uint32_t>(i->bits.w), kOk : kBadParameter; }
 int GdipGetImageHeight(void* p, uint32_t* out) { const Image* const i = as<Image>(p, Is::Image); return i && out ? *out = static_cast<uint32_t>(i->bits.h), kOk : kBadParameter; }
@@ -490,7 +501,7 @@ const Row kRows[] = {
     VP_ROW_AS("GdipSetSmoothingMode", quality), VP_ROW_AS("GdipSetInterpolationMode", quality), VP_ROW_AS("GdipSetTextRenderingHint", quality),
     VP_ROW_AS("GdipSetCompositingQuality", quality), VP_ROW(GdipResetWorldTransform), VP_ROW(GdipTranslateWorldTransform), VP_ROW(GdipScaleWorldTransform),
     VP_ROW(GdipRotateWorldTransform), VP_ROW(GdipResetClip), VP_ROW(GdipSetClipPath), VP_ROW(GdipFillPath), VP_ROW(GdipFillRectangle), VP_ROW(GdipGraphicsClear),
-    VP_ROW(GdipDrawPath), VP_ROW(GdipDrawLine), VP_ROW(GdipCreateBitmapFromScan0), VP_ROW(GdipLoadImageFromFile), VP_ROW(GdipDisposeImage),
+    VP_ROW(GdipDrawPath), VP_ROW(GdipDrawLine), VP_ROW(GdipCreateBitmapFromScan0), VP_ROW(GdipLoadImageFromFile), VP_ROW(GdipDisposeImage), VP_ROW(GdipSaveImageToFile),
     VP_ROW(GdipGetImageWidth), VP_ROW(GdipGetImageHeight), VP_ROW(GdipCreateImageAttributes), VP_ROW(GdipDisposeImageAttributes),
     VP_ROW(GdipSetImageAttributesWrapMode), VP_ROW(GdipDrawImageRect), VP_ROW(GdipDrawImageRectRect),
 };

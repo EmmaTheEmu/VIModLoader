@@ -1,13 +1,13 @@
 #include <stdlib.h>
 
 #include "host_api.h"
-#include "win.h"
+#include "win_crt.h"
 
 namespace vp {
 namespace pe {
 namespace {
 
-struct Head { uint64_t size; void* raw; };
+using Head = CrtHead;
 void* take(uint64_t n, uint64_t align) {
     if (align < 16) align = 16;
     if (n > ~0ull - align - sizeof(Head)) return nullptr;
@@ -110,6 +110,7 @@ float c_remainderf(float a, float b) {
 struct Sink {
     char* out;
     uint64_t cap, n;
+    bool wide = false;
     void put(char c) { if (n < cap && out) out[n] = c; n++; }
     void put(const char* s, uint64_t size) { for (uint64_t i = 0; i < size; i++) put(s[i]); }
     void pad(char c, int64_t count) { for (; count > 0; count--) put(c); }
@@ -132,10 +133,10 @@ void print(Sink* to, const char* f, const uint64_t* arg) {
             else for (; *f >= '0' && *f <= '9'; f++) precise = precise * 10 + *f - '0';
         }
         int size = 4;
-        bool wide = false;
+        bool wide = false, narrow = false;
         for (;; f++) {
             if (*f == 'l') { if (wide) size = 8; wide = true; }
-            else if (*f == 'h') size = size == 2 ? 1 : 2;
+            else if (*f == 'h') size = size == 2 ? 1 : 2, narrow = true;
             else if (*f == 'z' || *f == 'j' || *f == 't') size = 8;
             else if (*f == 'I') { if (f[1] == '6' && f[2] == '4') f += 2, size = 8; else if (f[1] == '3' && f[2] == '2') f += 2; else size = 8; }
             else if (*f == 'w') wide = true;
@@ -146,9 +147,14 @@ void print(Sink* to, const char* f, const uint64_t* arg) {
         char text[400];
         int wrote = 0;
         switch (*f) {
-        case 'c': text[0] = static_cast<char>(v), wrote = 1; break;
+        case 'c': case 'C': {
+            const wchar_t one = static_cast<wchar_t>(v);
+            if (!narrow && (wide || (*f == 'C') != to->wide) && one >= 0x80) wrote = WideCharToMultiByte(CP_UTF8, 0, &one, 1, text, sizeof text, nullptr, nullptr);
+            else text[0] = static_cast<char>(v), wrote = 1;
+            break;
+        }
         case 's': case 'S': {
-            if (*f == 'S' || wide) {
+            if (!narrow && (wide || (*f == 'S') != to->wide)) {
                 const wchar_t* const w = v ? reinterpret_cast<const wchar_t*>(v) : L"(null)";
                 char part[8];
                 uint64_t total = 0, units = 0;
@@ -228,25 +234,13 @@ int c_vsnprintf_s(uint64_t, char* out, uint64_t cap, uint64_t most, const char* 
     return n >= 0 && static_cast<uint64_t>(n) < room ? n : -1;
 }
 
-uint64_t g_streams[3][8];
-void* c_stream(uint32_t i) { return i < 3 ? g_streams[i] : nullptr; }
-uint64_t c_fwrite(const void* p, uint64_t size, uint64_t n, void*) {
-    if (size == 1 && n && n < 240) {
-        char line[240];
-        memcpy(line, p, n), line[n] = '\0';
-        if (line[n - 1] == '\n') line[n - 1] = '\0';
-        if (line[0]) logf("[pe] dice: %s", line);
-    }
-    return n;
-}
-int c_vfprintf(uint64_t, void*, const char* format, void* locale, const uint64_t* args) {
+void say(const char* p, uint64_t n) {
+    if (!n || n >= 240) return;
     char line[240];
-    const int n = c_vsprintf(2, line, sizeof line, format, locale, args);
-    if (n > 0) c_fwrite(line, 1, strlen(line), nullptr);
-    return n;
+    memcpy(line, p, n), line[n] = '\0';
+    if (line[n - 1] == '\n') line[n - 1] = '\0';
+    if (line[0]) logf("[pe] dice: %s", line);
 }
-int c_fputc(int c, void*) { return c; }
-int c_fflush(void*) { return 0; }
 
 int c_vsscanf(uint64_t, const char* s, uint64_t size, const char* f, void*, const uint64_t* arg) {
     if (!s || !f) return -1;
@@ -330,8 +324,7 @@ const Row kRows[] = {
     VP_ROW_AS("_wcsnicmp", c_wcsnicmp), VP_ROW_AS("_wcsicmp", c_wcsicmp), VP_ROW_AS("atoi", c_atoi), VP_ROW_AS("atof", c_atof),
     VP_ROW_AS("rand", c_rand), VP_ROW_AS("srand", c_srand), VP_ROW_AS("remainderf", c_remainderf),
     VP_ROW_AS("__stdio_common_vsprintf", c_vsprintf), VP_ROW_AS("__stdio_common_vsprintf_s", c_vsprintf_s), VP_ROW_AS("__stdio_common_vsnprintf_s", c_vsnprintf_s),
-    VP_ROW_AS("__stdio_common_vfprintf", c_vfprintf), VP_ROW_AS("__stdio_common_vsscanf", c_vsscanf), VP_ROW_AS("__acrt_iob_func", c_stream),
-    VP_ROW_AS("fwrite", c_fwrite), VP_ROW_AS("fputc", c_fputc), VP_ROW_AS("fflush", c_fflush),
+    VP_ROW_AS("__stdio_common_vsscanf", c_vsscanf),
     VP_ROW_AS("abort", c_abort), VP_ROW_AS("_exit", c_exit), VP_ROW_AS("exit", c_exit),
 };
 const Table kTable = table_of(kRows);
@@ -339,6 +332,14 @@ const Table kTable = table_of(kRows);
 }
 
 const Table* stdio_table() { return &kTable; }
+void* crt_malloc(uint64_t n) { return c_malloc(n); }
+void crt_say(const char* text, uint64_t n) { say(text, n); }
+uint64_t crt_print(char* out, uint64_t cap, const char* format, const uint64_t* args, bool wide) {
+    Sink to = {out, cap, 0, wide};
+    print(&to, format, args);
+    if (out && cap) out[to.n < cap ? to.n : cap - 1] = '\0';
+    return to.n;
+}
 
 }
 }

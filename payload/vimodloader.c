@@ -1,4 +1,4 @@
-#define VIMODLOADER "beta 0.34"
+#define VIMODLOADER "beta 0.35"
 #define MODS_FOLDER "GTAVI-MODS"
 #define MODS_HOME "/data/" MODS_FOLDER
 #define MODS_OFF MODS_HOME "-apagados"

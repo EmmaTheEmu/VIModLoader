@@ -1,14 +1,14 @@
     .text
-    .globl malloc
-    .hidden malloc
-    .type malloc, @function
-malloc:
+    .globl game_malloc
+    .hidden game_malloc
+    .type game_malloc, @function
+game_malloc:
     movabsq $0xa746ac0, %r11
     jmpq *(%r11)
-    .globl free
-    .hidden free
-    .type free, @function
-free:
+    .globl game_free
+    .hidden game_free
+    .type game_free, @function
+game_free:
     movabsq $0xa746500, %r11
     jmpq *(%r11)
     .globl memcpy

@@ -15,3 +15,7 @@ char* strncpy(char*, const char*, size_t);
 #ifdef __cplusplus
 }
 #endif
+#define memcpy(d, s, n) __builtin_memcpy(d, s, n)
+#define memset(d, c, n) __builtin_memset(d, c, n)
+#define memmove(d, s, n) __builtin_memmove(d, s, n)
+#define memcmp(a, b, n) __builtin_memcmp(a, b, n)

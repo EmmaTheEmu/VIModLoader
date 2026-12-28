@@ -10,15 +10,15 @@ namespace {
 
 constexpr struct { const char* word; Verb verb; bool replace; } kWords[] = {
     {"look", Verb::Look, false}, {"on", Verb::On, false}, {"off", Verb::Off, false}, {"install", Verb::Install, false},
-    {"replace", Verb::Install, true}, {"delete", Verb::Delete, false}, {"stop", Verb::Stop, false}};
+    {"replace", Verb::Install, true}, {"delete", Verb::Delete, false}, {"reset", Verb::Reset, false}, {"stop", Verb::Stop, false}};
 
 const char* kind_name(Kind k) { return k == Kind::Code ? "code" : k == Kind::Models ? "models" : k == Kind::Archive ? "zip" : "other"; }
 
 std::string row_json(const Row& r) {
     const Unit& u = r.unit;
     const std::string file = u.kind == Kind::Archive ? u.pieces[0] : "";
-    return "{\"id\":" + std::to_string(u.id) + ",\"name\":" + quoted(u.name) + ",\"kind\":\"" + kind_name(u.kind) + "\",\"size\":" + std::to_string(u.size) +
-           ",\"on\":" + (u.on ? "1" : "0") + ",\"live\":" + (u.live ? "1" : "0") + ",\"unzip\":" + (u.zip.empty() ? "0" : "1") +
+    return "{\"id\":" + std::to_string(u.id) + ",\"name\":" + quoted(u.name) + ",\"kind\":\"" + kind_name(u.kind) + "\",\"size\":" + std::to_string(u.size) + ",\"version\":" + quoted(u.version) +
+           ",\"on\":" + (u.on ? "1" : "0") + ",\"live\":" + (u.live ? "1" : "0") + ",\"unzip\":" + (u.zip.empty() ? "0" : "1") + ",\"saved\":" + (u.saved ? "1" : "0") +
            ",\"have\":" + quoted(r.have) + ",\"target\":" + quoted(u.target) + ",\"why\":" + quoted(u.why ? u.why : "") + ",\"what\":" + quoted(u.what) + "}";
 }
 std::string rows_json(const std::vector<Row>& rows) {

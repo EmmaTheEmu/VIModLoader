@@ -26,6 +26,7 @@ struct HostMouse { float dx, dy; int wheel; bool left, right, touched, pad, off,
 void host_set_mouse(bool (*wanted)(), void (*moved)(const HostMouse&));
 void host_set_window(bool (*in_front)());
 const char* host_button_names(const char* s, char* out, size_t room, bool symbols);
+const char* host_key_name(const char* s, char* out, size_t room, bool symbols = false);
 bool host_mod_has_pad();
 void host_rect(float x, float y, float w, float h, uint32_t rgba);
 void host_text(const char* s, float x, float y, float size, uint32_t rgba, int align);

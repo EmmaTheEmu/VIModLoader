@@ -105,6 +105,14 @@ static uint64_t g_born;
 static int settled(void) { return now_ms() - g_born >= SETTLE_MS; }
 static void tell_time(const char* what) { printf("tiempo: %s, a los %llu ms de abrirse el juego\n", what, (unsigned long long)(now_ms() - g_born)); }
 
+#define TELL_WAIT_MS 3000
+static void tell_waiting(void) {
+    static uint64_t last;
+    if (now_ms() - last < TELL_WAIT_MS) return;
+    last = now_ms();
+    tell_time("el juego sigue abierto, los mods aun no han empezado");
+}
+
 static uint64_t g_log_seen;
 
 static void sync_files(int pid) {
@@ -282,7 +290,8 @@ static void wait_and_serve(int pid) {
 
 static uint64_t real_pad_read(int pid) {
     uint64_t v = 0;
-    if (mem_read(pid, g_game->slot_pad, &v, 8) || !pad_next_ok(v, NEAR_GAME, g_game->ped, g_game->slot_pad)) {
+    const int bad = mem_read(pid, g_game->slot_pad, &v, 8), near_tool = !bad && g_only_data && v < NEAR_GAME && other_tool(pid, v);
+    if (bad || (!near_tool && !pad_next_ok(v, NEAR_GAME, g_game->ped, g_game->slot_pad))) {
         printf("casilla del mando rara (0x%llx): los botones no se filtran\n", (unsigned long long)v);
         return 0;
     }
@@ -376,9 +385,10 @@ static int start_host(int pid, uint64_t base, const struct Data* data, const str
             if (h->frame_hook && g_only_data) printf("logo de la pausa: %s\n", logo_on(pid, base) ? "no pude, se queda el del juego" : "puesto por datos");
             if (h->frame_hook && g_only_data) printf("filas de los mods en los menus: %s\n", menu_on(pid, base) ? "no pude, no se sabra cuando se eligen" : "se sabra cuando se eligen");
         }
-        if (mods == WAITING) print_log(pid);
+        if (mods == WAITING) print_log(pid), tell_waiting();
         if (mods == WAITING && settled()) {
             mods = GONE;
+            tell_time("arrancan los mods");
             warn_models(pid);
             if (let_mods_start(pid, base, h->frame_hook != 0)) { printf("no pude arrancar los mods\n"); break; }
         }
@@ -564,8 +574,10 @@ static int install(int pid) {
     const int frame_hook = vp_mode_has_frame_hook(mode);
     if (g_only_data && mode != VP_MODE_LOOK && !data_ready(pid)) {
         printf("las casillas de los guiones no tienen lo que se espera: el juego se esta abriendo, o hay otro programa en ellas\n");
+        g_slots_taken = 1;
         return RETRY;
     }
+    g_slots_taken = 0;
     if (!g_only_data && !has_prologue(pid, g_game->ped, kPrologue)) {
         printf("el prologo de PLAYER_PED_ID no es el esperado\n");
         return RETRY;
@@ -711,6 +723,37 @@ static int hook_present(int pid) {
     return mem_read(pid, g_game->ped, &b, 1) || b == 0xe9;
 }
 
+static void tell_taken(void) {
+#ifdef MODS_FOLDER
+    if (g_slots_taken) notice("VIModLoader: could not load your mods. Something else is already using the game's scripts.\nClose the game and open it again with VIModLoader already running.");
+#endif
+}
+
+#ifdef MODS_FOLDER
+#define STARTS_PATH "/data/viceport/arranques"
+#define STARTS_GOOD_MS 90000
+#define STARTS_TELL 2
+static int g_starts = -1;
+static void starts_write(int n) {
+    FILE* const f = fopen(STARTS_PATH, "w");
+    if (!f) return;
+    fprintf(f, "%d\n", n), fflush(f), fsync(fileno(f)), fclose(f);
+}
+static void starts_begin(void) {
+    static uint64_t counted;
+    int n = 0;
+    if (counted == g_born) return;
+    counted = g_born;
+    FILE* const f = fopen(STARTS_PATH, "r");
+    if (f) { if (fscanf(f, "%d", &n) != 1 || n < 0) n = 0; fclose(f); }
+    if (n >= STARTS_TELL) {
+        printf("las ultimas %d veces el juego no llego a durar\n", n);
+        notice("VIModLoader: the game closed early the last %d times.\nClose it, open VIModLoader and turn off or reset your mods.", n);
+    }
+    starts_write(g_starts = n + 1);
+}
+static void starts_good(void) { if (g_starts > 0) starts_write(g_starts = 0); }
+#endif
 #define STRANGE_LIMIT 30
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -754,7 +797,7 @@ int main(void) {
         const int pid = find_game();
         const int fresh = pid != seen;
         seen = pid, entering = 0;
-        if (fresh) g_born = now_ms();
+        if (fresh) g_born = now_ms(), mem_new_game();
 #ifdef MODS_FOLDER
         page_turn(g_door, pid >= 0);
 #endif
@@ -774,6 +817,9 @@ int main(void) {
             drain_logs(pid);
             sync_files(pid);
             print_counters(pid);
+#ifdef MODS_FOLDER
+            if (now_ms() - g_born >= STARTS_GOOD_MS) starts_good();
+#endif
             if (!hook_present(pid)) { printf("hook perdido, reinstalo\n"); done = -1; }
             continue;
         }
@@ -787,10 +833,17 @@ int main(void) {
         }
         if (!can_enter(pid)) { entering = 1; continue; }
         base_glob = 0;
+#ifdef MODS_FOLDER
+        starts_begin();
+#endif
         const int st = install(pid);
         if (st == INSTALLED) done = pid;
         else if (st == GIVE_UP) gave_up = pid;
-        else if (++strange == STRANGE_LIMIT) { printf("no reconozco este juego: lo dejo\n"); gave_up = pid; }
+        else if (++strange == STRANGE_LIMIT) {
+            printf("%s: lo dejo\n", g_slots_taken ? "las casillas de los guiones siguen ocupadas" : "no reconozco este juego");
+            gave_up = pid;
+            if (find_game() == pid) tell_taken();
+        }
         if (done == pid || (gave_up == pid && strange < STRANGE_LIMIT && find_game() == pid)) announce(st, INSTALLED);
     }
 }

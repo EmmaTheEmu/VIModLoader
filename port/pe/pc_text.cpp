@@ -31,7 +31,8 @@ bool unboxed(const char* s, char* out, size_t room) {
     const char* const open = strstr(s, "<b>");
     const char* const close = open ? strstr(open, "</b>") : nullptr;
     if (!close) return false;
-    char key[4] = {};
+    char key[24] = {};
+    const char* at = nullptr;
     bool drawing = false, after_font = false;
     for (const char* p = open + 3; p < close;) {
         if (*p == '<') {
@@ -52,20 +53,26 @@ bool unboxed(const char* s, char* out, size_t room) {
         if (!only_drawing) {
             const size_t n = static_cast<size_t>(end - p);
             if (*key || !after_font || n >= sizeof key || strncmp(end, "</font>", 7) != 0) return false;
-            memcpy(key, p, n);
+            memcpy(key, p, n), at = p;
         }
         p = end;
     }
     if (!drawing || !*key) return false;
     char named[32];
-    const char* const to = host_button_names(key, named, sizeof named, false);
-    if (to == key || strlen(to) <= strlen(key) + 1) return false;
+    const char* const to = host_key_name(key, named, sizeof named);
+    if (!strcmp(to, key)) return false;
+    const bool same_box = strlen(to) <= strlen(key) + 1;
     size_t n = 0;
     const auto put = [&](const char* from, size_t len) {
         if (n + len >= room) return false;
         memcpy(out + n, from, len), n += len;
         return true;
     };
+    if (same_box) {
+        const char* const rest = at + strlen(key);
+        if (!put(s, static_cast<size_t>(at - s)) || !put(to, strlen(to)) || !put(rest, strlen(rest))) return false;
+        return out[n] = 0, true;
+    }
     bool fits = put(s, static_cast<size_t>(open - s)) && put("<b>", 3);
     for (const char* c = to; fits && *c; c++) fits = *c == '+' ? put(" + ", 3) : put(c, 1);
     if (!fits || !put(close, strlen(close))) return false;

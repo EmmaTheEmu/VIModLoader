@@ -63,6 +63,8 @@ void drop(Grid* g, const Grid* keep, const Grid* and_keep = nullptr) {
     *g = {};
 }
 
+enum Plan : uint8_t { kNothing, kWhole, kHalf };
+
 struct Source {
     const uint32_t* px;
     int w, h, stride, rw, rh;
@@ -118,22 +120,41 @@ struct Source {
         for (int c = 0; c < 4; c++) p |= (sum[c] + n / 2) / n << (8 * c);
         return p;
     }
+    struct Sum {
+        uint64_t v[4] = {1, 2, 3, 4};
+        void add(const uint32_t* p, int left) {
+            for (; left >= 8; left -= 8, p += 8) {
+                uint64_t in[4];
+                memcpy(in, p, sizeof in);
+                for (int i = 0; i < 4; i++) v[i] = stir(v[i], in[i]);
+            }
+            for (int i = 0; i < left; i++) v[i % 4] = stir(v[i % 4], p[i]);
+        }
+        uint64_t all() const { return stir(stir(stir(v[0], v[1]), v[2]), v[3]) | 1; }
+    };
     uint64_t look(int x0, int y0, int side) const {
         if (rw != w) return 0;
         const int x1 = x0 + side < w ? x0 + side : w, y1 = y0 + side < h ? y0 + side : h;
         x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
-        uint64_t sum[4] = {1, 2, 3, 4};
+        Sum sum;
+        for (int y = y0; y < y1; y++) sum.add(px + static_cast<int64_t>(y) * stride + x0, x1 - x0);
+        return sum.all();
+    }
+    static constexpr int kMostAcross = 72;
+    void looks(int row, int cols, const uint8_t* plan, uint64_t* out, void (*breathe)()) const {
+        constexpr int kBetween = 8;
+        Sum sums[kMostAcross];
+        const int from = row * kTileInner - 1, y0 = from < 0 ? 0 : from, y1 = from + kTileSide < h ? from + kTileSide : h;
         for (int y = y0; y < y1; y++) {
-            const uint32_t* p = px + static_cast<int64_t>(y) * stride + x0;
-            int left = x1 - x0;
-            for (; left >= 8; left -= 8, p += 8) {
-                uint64_t v[4];
-                memcpy(v, p, sizeof v);
-                for (int i = 0; i < 4; i++) sum[i] = stir(sum[i], v[i]);
+            if (breathe && (y - y0) % kBetween == 0) breathe();
+            const uint32_t* const line = px + static_cast<int64_t>(y) * stride;
+            for (int c = 0; c < cols; c++) {
+                if (plan[c] != kWhole) continue;
+                const int left = c * kTileInner - 1, x0 = left < 0 ? 0 : left, x1 = left + kTileSide < w ? left + kTileSide : w;
+                sums[c].add(line + x0, x1 - x0);
             }
-            for (int i = 0; i < left; i++) sum[i % 4] = stir(sum[i % 4], p[i]);
         }
-        return stir(stir(stir(sum[0], sum[1]), sum[2]), sum[3]) | 1;
+        for (int c = 0; c < cols; c++) out[c] = plan[c] == kWhole ? sums[c].all() : 0;
     }
     static uint64_t stir(uint64_t h, uint64_t v) {
         constexpr uint64_t kMix = 18397679294719823053ull;
@@ -161,11 +182,10 @@ uint32_t mark_of(const uint32_t p[16]) {
     return static_cast<uint32_t>(h) | 1;
 }
 
-Tile* build(const Source& s, int col, int row, int step, Tile* old, void (*breathe)()) {
+Tile* build(const Source& s, int col, int row, int step, uint64_t whole, Tile* old, void (*breathe)()) {
     constexpr int kBetween = 4;
     if (old && old->step != step) old = nullptr;
     if (breathe) breathe();
-    const uint64_t whole = s.look(col * kTileInner - step, row * kTileInner - step, kTileSide * step);
     if (old && whole && old->whole == whole) return g_stats.same++, old;
     Tile* t = old;
     for (int b = 0; b < kBlocksInTile; b++) {
@@ -195,8 +215,6 @@ int tiles_of_others(const Surface* me) {
         if (s.used && &s != me) n += s.next.cells ? s.next.count : s.shown.count;
     return n;
 }
-
-enum Plan : uint8_t { kNothing, kWhole, kHalf };
 
 bool halve(const Source& s, const Grid* last, int room, Grid* g, uint8_t plan[kMostCells], void (*breathe)()) {
     uint64_t detail[kMostCells / 2];
@@ -400,15 +418,20 @@ bool surface_put(int id, const uint32_t* px, int w, int h, int stride, void (*br
     const Grid& last = s->next.cells ? s->next : s->shown;
     const bool alike = last.cells && last.w == g.w && last.h == g.h;
     bool ok = true;
+    uint64_t whole[Source::kMostAcross];
+    const bool by_lines = from.rw == from.w && g.cols <= Source::kMostAcross;
     for (int i = 0; ok && i < g.cols * g.rows; i++) {
+        const int col = i % g.cols, row = i / g.cols, step = plan[i] == kHalf ? 2 : 1;
+        if (by_lines && !col) from.looks(row, g.cols, plan + i, whole, breathe);
         if (plan[i] == kNothing) continue;
-        g.cells[i] = build(from, i % g.cols, i / g.cols, plan[i] == kHalf ? 2 : 1, alike ? last.cells[i] : nullptr, breathe);
+        const uint64_t sum = by_lines && step == 1 ? whole[col] : from.look(col * kTileInner - step, row * kTileInner - step, kTileSide * step);
+        g.cells[i] = build(from, col, row, step, sum, alike ? last.cells[i] : nullptr, breathe);
         ok = g.cells[i] != nullptr;
     }
     if (ok && s->shown.cells && without_slot(g, 0, g.all()) > sheet_free(false)) {
         const int across = rough_cols(g), n = rough_for(g);
         g.rough = n;
-        for (int i = 0; i < n; i++) g.cells[g.cols * g.rows + i] = build(from, i % across * kRough, i / across * kRough, kRough, nullptr, breathe);
+        for (int i = 0; i < n; i++) g.cells[g.cols * g.rows + i] = build(from, i % across * kRough, i / across * kRough, kRough, 0, nullptr, breathe);
     }
     s->busy = false;
     if (!ok) g_stats.no_memory++;

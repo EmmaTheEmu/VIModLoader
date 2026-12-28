@@ -59,6 +59,8 @@ struct Change { Atom what; float seconds, delay; };
 
 struct Vars { mutable int refs = 0; std::unordered_map<Atom, std::string> of; };
 
+enum class Cut : uint8_t { Plain, Narrow, Poster };
+
 struct Style {
     mutable int refs = 0;
     Ref<const Vars> vars;
@@ -67,7 +69,7 @@ struct Style {
     float line = -1;
     bool line_times = false;
     uint16_t weight = 400;
-    bool poster = false;
+    Cut cut = Cut::Plain;
     bool italic = false, mono = false, hidden = false, tabular = false;
     Align text_align = Align::Start;
     Case text_case = Case::None;

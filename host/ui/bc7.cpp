@@ -27,12 +27,18 @@ using Pixels = uint32_t __attribute__((ext_vector_type(16)));
 using Color = float __attribute__((ext_vector_type(4)));
 using Levels = int __attribute__((ext_vector_type(4)));
 
-float total(Row v) {
-    const auto half = v.lo + v.hi;
-    const auto part = half.lo + half.hi;
-    return part.x + part.y + part.z + part.w;
-}
 float total(Color v) { return v.x + v.y + v.z + v.w; }
+Color quarter(Row v) {
+    const auto half = v.lo + v.hi;
+    return half.lo + half.hi;
+}
+Color totals(Row r, Row g, Row b, Row a) {
+    const Color p = quarter(r), q = quarter(g), s = quarter(b), t = quarter(a);
+    const Color low = __builtin_shufflevector(p, q, 0, 4, 1, 5) + __builtin_shufflevector(p, q, 2, 6, 3, 7);
+    const Color high = __builtin_shufflevector(s, t, 0, 4, 1, 5) + __builtin_shufflevector(s, t, 2, 6, 3, 7);
+    return __builtin_shufflevector(low, high, 0, 1, 4, 5) + __builtin_shufflevector(low, high, 2, 3, 6, 7);
+}
+float total(Row v) { return total(quarter(v)); }
 float least_of(Row v) {
     const auto half = __builtin_elementwise_min(v.lo, v.hi);
     const auto part = __builtin_elementwise_min(half.lo, half.hi);
@@ -41,32 +47,33 @@ float least_of(Row v) {
 }
 float most_of(Row v) { return -least_of(-v); }
 
-End nearest(Color v) {
-    End best{};
-    float least = 1e30f;
-    for (int low = 0; low < 2; low++) {
-        if (v.w >= 254.5f && !low) continue;
-        if (v.w <= 0.5f && low) continue;
-        const float l = static_cast<float>(low);
-        const Color most = 127, none = 0;
-        const Levels c = __builtin_convertvector(__builtin_elementwise_max(__builtin_elementwise_min((v - l) * 0.5f + 0.5f, most), none), Levels);
-        const Color d = v - (__builtin_convertvector(c, Color) * 2 + l);
-        const float off = total(d * d);
-        if (off < least) least = off, best = End{{c.x, c.y, c.z, c.w}, low};
+using Pair = float __attribute__((ext_vector_type(8)));
+using PairInts = int __attribute__((ext_vector_type(8)));
+void nearest(Color va, Color vb, End out[2]) {
+    Pair v;
+    v.lo = va, v.hi = vb;
+    const Pair most = 127, none = 0;
+    const Pair even = __builtin_elementwise_max(__builtin_elementwise_min(v * 0.5f + 0.5f, most), none), odd = __builtin_elementwise_max(__builtin_elementwise_min(v * 0.5f, most), none);
+    const PairInts c0 = __builtin_convertvector(even, PairInts), c1 = __builtin_convertvector(odd, PairInts);
+    const Pair d0 = v - __builtin_convertvector(c0 * 2, Pair), d1 = v - __builtin_convertvector(c1 * 2 + 1, Pair);
+    const Pair off0 = d0 * d0, off1 = d1 * d1;
+    const float even_off[2] = {total(off0.lo), total(off0.hi)}, odd_off[2] = {total(off1.lo), total(off1.hi)}, alpha[2] = {va.w, vb.w};
+    for (int i = 0; i < 2; i++) {
+        const int low = alpha[i] >= 254.5f ? 1 : alpha[i] <= 0.5f ? 0 : odd_off[i] < even_off[i];
+        const PairInts& c = low ? c1 : c0;
+        const Levels l = i ? c.hi : c.lo;
+        out[i] = End{{l.x, l.y, l.z, l.w}, low};
     }
-    return best;
 }
 
-void write(End a, End b, uint8_t index[16], uint8_t out[16]) {
-    if (index[0] > 7) {
+void write(End a, End b, uint64_t tones, uint8_t out[16]) {
+    if (tones & 8) {
         const End t = a;
-        a = b, b = t;
-        for (int i = 0; i < 16; i++) index[i] = static_cast<uint8_t>(15 - index[i]);
+        a = b, b = t, tones = ~tones;
     }
-    uint64_t v[2] = {1u << 6, static_cast<uint64_t>(b.low) | static_cast<uint64_t>(index[0]) << 1};
+    uint64_t v[2] = {1u << 6, static_cast<uint64_t>(b.low) | (tones & 7) << 1 | (tones & ~15ull)};
     for (int c = 0; c < 4; c++) v[0] |= static_cast<uint64_t>(a.c[c] | b.c[c] << 7) << (7 + 14 * c);
     v[0] |= static_cast<uint64_t>(a.low) << 63;
-    for (int i = 1; i < 16; i++) v[1] |= static_cast<uint64_t>(index[i]) << (4 * i);
     memcpy(out, v, 16);
 }
 
@@ -86,40 +93,69 @@ void straight(Pixels px, Row v[4]) {
     }
 }
 
-bool main_axis(const Row v[4], float axis[4]) {
+template <int kChannels> bool main_axis(const Row v[4], Color* out) {
     float wide = 0;
     int most = 0;
-    for (int c = 0; c < 4; c++) {
+    for (int c = 0; c < kChannels; c++) {
         const float w = most_of(v[c]) - least_of(v[c]);
         if (w > wide) wide = w, most = c;
     }
-    for (int c = 0; c < 4; c++) axis[c] = c == most ? 1.f : 0.f;
     if (wide < 1.f) return false;
-    for (int turn = 0; turn < 2; turn++) {
-        const Row along = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2] + v[3] * axis[3];
-        float next[4], size = 0;
-        for (int c = 0; c < 4; c++) next[c] = total(along * v[c]), size += next[c] < 0 ? -next[c] : next[c];
+    const Row none = 0;
+    Row along = v[most];
+    for (int turn = 0;; turn++) {
+        const Color next = totals(along * v[0], along * v[1], along * v[2], kChannels == 4 ? along * v[3] : none);
+        const float size = total(__builtin_elementwise_abs(next));
         if (size < 1e-6f) return false;
-        for (int c = 0; c < 4; c++) axis[c] = next[c] / size;
+        *out = next / size;
+        if (turn == 1) return true;
+        along = v[0] * out->x + v[1] * out->y + v[2] * out->z;
+        if (kChannels == 4) along += v[3] * out->w;
     }
-    return true;
 }
 
-struct Tones {
-    uint8_t of[65];
-    constexpr Tones() : of() {
-        for (int w = 0, k = 0; w <= 64; w++) {
-            while (k < 15 && kWeight[k + 1] - w < w - kWeight[k]) k++;
-            of[w] = static_cast<uint8_t>(k);
-        }
-    }
-};
-constexpr Tones kTones;
+uint64_t pack(Ints tone) {
+    using Bytes = uint8_t __attribute__((ext_vector_type(16)));
+    const Bytes b = __builtin_convertvector(tone, Bytes);
+    uint64_t v[2];
+    memcpy(v, &b, sizeof v);
+    constexpr uint64_t kBytes = ~0ull / 257, kShorts = ~0ull / 65537;
+    for (uint64_t& x : v) x = (x | x >> 4) & kBytes, x = (x | x >> 8) & kShorts, x = static_cast<uint32_t>(x | x >> 16);
+    return v[0] | v[1] << 32;
+}
 
 void flat(Color v, uint8_t out[16]) {
-    uint8_t index[16] = {};
-    const End e = nearest(v);
-    write(e, e, index, out);
+    End e[2];
+    nearest(v, v, e);
+    write(e[0], e[0], 0, out);
+}
+
+template <int kChannels> void shaded(Row v[4], uint8_t out[16]) {
+    const Color middle = totals(v[0], v[1], v[2], v[3]) / 16;
+    v[0] -= middle.x, v[1] -= middle.y, v[2] -= middle.z;
+    if (kChannels == 4) v[3] -= middle.w;
+    Color way;
+    if (!main_axis<kChannels>(v, &way)) return flat(middle, out);
+    const Color none = 0, full = 255;
+    Row along = v[0] * way.x + v[1] * way.y + v[2] * way.z;
+    if (kChannels == 4) along += v[3] * way.w;
+    const float size = 1 / total(way * way);
+    End e[2];
+    nearest(__builtin_elementwise_max(__builtin_elementwise_min(middle + least_of(along) * size * way, full), none),
+            __builtin_elementwise_max(__builtin_elementwise_min(middle + most_of(along) * size * way, full), none), e);
+    const Levels la = {e[0].c[0], e[0].c[1], e[0].c[2], e[0].c[3]}, lb = {e[1].c[0], e[1].c[1], e[1].c[2], e[1].c[3]};
+    const Color start = __builtin_convertvector(la * 2 + e[0].low, Color), step = __builtin_convertvector(lb * 2 + e[1].low, Color) - start;
+    const float span = total(step * step);
+    uint64_t tones = 0;
+    if (span > 0) {
+        const Color by = step * (64 / span), gap = (middle - start) * by;
+        Row t = v[0] * by.x + v[1] * by.y + v[2] * by.z + (total(gap) + 0.5f);
+        if (kChannels == 4) t += v[3] * by.w;
+        const Row last = 64, first = 0;
+        const Ints w = __builtin_convertvector(__builtin_elementwise_max(__builtin_elementwise_min(t, last), first), Ints);
+        tones = pack((w * 15 + 26) >> 6);
+    }
+    write(e[0], e[1], tones, out);
 }
 
 }
@@ -127,33 +163,18 @@ void flat(Color v, uint8_t out[16]) {
 void bc7_encode(const uint32_t px[16], uint8_t out[16]) {
     Pixels p;
     memcpy(&p, px, sizeof p);
-    uint32_t differ = 0;
-    for (int i = 1; i < 16; i++) differ |= px[i] ^ px[0];
+    uint32_t differ = 0, solid = px[0];
+    for (int i = 1; i < 16; i++) differ |= px[i] ^ px[0], solid &= px[i];
+    const bool opaque = solid >> 24 == 255;
     Row v[4];
-    straight(p, v);
+    if (opaque) {
+        for (int c = 0; c < 3; c++) v[c] = __builtin_convertvector(p >> static_cast<uint32_t>(16 - 8 * c) & 255u, Row);
+        v[3] = 255;
+    } else {
+        straight(p, v);
+    }
     if (!differ) return flat(Color{v[0].s0, v[1].s0, v[2].s0, v[3].s0}, out);
-    float mean[4], axis[4];
-    for (int c = 0; c < 4; c++) mean[c] = total(v[c]) / 16, v[c] -= mean[c];
-    const Color middle = {mean[0], mean[1], mean[2], mean[3]};
-    if (!main_axis(v, axis)) return flat(middle, out);
-
-    const Color way = {axis[0], axis[1], axis[2], axis[3]}, none = 0, full = 255;
-    const Row along = (v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2] + v[3] * axis[3]) / total(way * way);
-    const End a = nearest(__builtin_elementwise_max(__builtin_elementwise_min(middle + least_of(along) * way, full), none));
-    const End b = nearest(__builtin_elementwise_max(__builtin_elementwise_min(middle + most_of(along) * way, full), none));
-    float span = 0;
-    Row t = 0;
-    for (int c = 0; c < 4; c++) {
-        const float start = static_cast<float>(value(a, c)), step = static_cast<float>(value(b, c)) - start;
-        t += (v[c] + (mean[c] - start)) * step, span += step * step;
-    }
-    uint8_t index[16] = {};
-    if (span > 0) {
-        const Row last = 64, first = 0;
-        const Ints w = __builtin_convertvector(__builtin_elementwise_max(__builtin_elementwise_min(t * (64 / span) + 0.5f, last), first), Ints);
-        for (int i = 0; i < 16; i++) index[i] = kTones.of[w[i]];
-    }
-    write(a, b, index, out);
+    return opaque ? shaded<3>(v, out) : shaded<4>(v, out);
 }
 
 void bc7_decode(const uint8_t in[16], uint32_t px[16]) {

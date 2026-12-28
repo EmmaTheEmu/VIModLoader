@@ -11,6 +11,7 @@
 #include "../convert/find.h"
 #include "rules.h"
 #include "unzip.h"
+#include "version.h"
 
 namespace manage {
 namespace {
@@ -32,6 +33,17 @@ std::string owner_of(std::string name, const std::map<std::string, Group>& group
     }
 }
 
+std::string owner_of_folder(const std::string& name, const std::map<std::string, Group>& groups) {
+    if (groups.count(lower(name))) return lower(name);
+    std::string found;
+    for (const auto& [key, g] : groups) {
+        if (g.code.empty() || plain_name(key) != plain_name(name)) continue;
+        if (!found.empty()) return {};
+        found = key;
+    }
+    return found;
+}
+
 Unit make_unit(const std::string& root, const std::string& inner, const std::string& key, Group g) {
     Unit u;
     u.folder = join(root, inner), u.inner = inner, u.key = key;
@@ -39,7 +51,7 @@ Unit make_unit(const std::string& root, const std::string& inner, const std::str
     u.kind = u.pieces.empty() ? Kind::Other : Kind::Code;
     u.name = u.pieces.empty() ? g.others[0] : stem_of(u.pieces[0]);
     for (std::string& other : g.others) {
-        if (u.kind == Kind::Code && lower(other) == key) u.name = other;
+        if (u.kind == Kind::Code && plain_name(other) == plain_name(key)) u.name = other;
         u.pieces.push_back(std::move(other));
     }
     return u;
@@ -60,7 +72,7 @@ void group(const std::string& root, const std::string& inner, std::vector<Unit>*
     for (const std::string& name : left) {
         const bool is_folder = is_real_folder(join(folder, name));
         if (is_folder && inner.empty() && !strcasecmp(name.c_str(), "mods")) { group(root, name, out); continue; }
-        const std::string owner = is_archive(name) ? std::string() : is_folder ? (groups.count(lower(name)) ? lower(name) : "") : owner_of(name, groups);
+        const std::string owner = is_archive(name) ? std::string() : is_folder ? owner_of_folder(name, groups) : owner_of(name, groups);
         if (!owner.empty()) { groups[owner].others.push_back(name); continue; }
         if (!is_folder && rules_is_model(name.c_str())) { groups[kLooseKey].others.push_back(name); continue; }
         if (!is_folder && !is_archive(name) && rules_is_useless(name.c_str())) continue;
@@ -114,7 +126,8 @@ void look_inside(Unit* u) {
 void judge(Unit* u, const std::vector<Running>& running, const std::vector<convert::File>& models) {
     Why lost = nullptr;
     bool any_code = false;
-    for (const Leaf& l : leaves_of(*u, &lost)) u->size += l.size, any_code |= !l.folder && rules_is_code(l.name.c_str());
+    const std::vector<Leaf> leaves = leaves_of(*u, &lost);
+    for (const Leaf& l : leaves) u->size += l.size, any_code |= !l.folder && rules_is_code(l.name.c_str());
     if (lost) u->why = lost;
     if (lost) return;
     if (u->kind == Kind::Archive) { look_inside(u); return; }
@@ -127,6 +140,7 @@ void judge(Unit* u, const std::vector<Running>& running, const std::vector<conve
     }
     if (u->key == kLooseKey) u->kind = Kind::Models, u->name.clear();
     look_at_models(u, models);
+    u->version = version_of(*u, leaves);
     if (u->kind == Kind::Other && !u->why) u->why = any_code ? "inside" : "nothing";
 }
 
@@ -152,6 +166,7 @@ bool judge_on_drive(Unit* u) {
     if (p.why && !strcmp(p.why, "none")) return false;
     u->why = p.why, u->size = p.size, u->modules = p.modules, u->target = p.name;
     if (!p.why) u->name = p.name, u->kind = p.models ? Kind::Models : Kind::Code;
+    u->version = version_of(*u, leaves);
     return true;
 }
 

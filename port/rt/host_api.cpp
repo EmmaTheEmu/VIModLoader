@@ -109,6 +109,7 @@ void host_key_claim(uint32_t vk) { keys_claim(vk); }
 void host_set_mouse(bool (*wanted)(), void (*moved)(const HostMouse&)) { keys_set_mouse(wanted, moved); }
 void host_set_window(bool (*in_front)()) { controls_set_window(in_front); }
 const char* host_button_names(const char* s, char* out, size_t room, bool symbols) { return pckeys_text(s, out, room, symbols); }
+const char* host_key_name(const char* s, char* out, size_t room, bool symbols) { return pckeys_key(s, out, room, symbols); }
 bool host_mod_has_pad() { return keys_mod_has_pad(); }
 uint32_t host_pad() { return pad_physical(); }
 bool host_asset_size(const char* path, uint32_t* w, uint32_t* h) {

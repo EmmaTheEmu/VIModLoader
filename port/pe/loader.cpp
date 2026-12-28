@@ -29,7 +29,7 @@ char g_paths[kDlls][kVfsName + 8];
 struct Builtin { const char* name; const Table* (*table)(); };
 constexpr Builtin kBuiltins[] = {{"ViceHook.dll", &vicehook_table}, {"UiKit.dll", &uikit_table}};
 constexpr int kBuiltinsCount = sizeof kBuiltins / sizeof kBuiltins[0];
-const char* const kWindows[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "winmm.dll", "ucrtbase.dll", "xinput1_4.dll", "bcrypt.dll",
+const char* const kWindows[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdiplus.dll", "winmm.dll", "ucrtbase.dll", "xinput1_4.dll", "bcrypt.dll",
                                  "advapi32.dll", "shell32.dll", "gdi32.dll", "xaudio2_9.dll", "xaudio2_8.dll"};
 constexpr int kWindowsCount = sizeof kWindows / sizeof kWindows[0];
 uint8_t g_bases[kBuiltinsCount + kWindowsCount];

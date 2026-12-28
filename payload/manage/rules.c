@@ -37,7 +37,7 @@ void rules_needs(const char* const* folders, int count, void* who, RulesNeed tol
     mods_free(&s);
 }
 int rules_is_root(const char* name) { return is_root_name(name); }
-int rules_is_code(const char* name) { return name_ends(name, ".asi") || name_ends(name, ".dll"); }
+int rules_is_code(const char* name) { return is_dll_name(name); }
 int rules_is_model(const char* name) { return is_pack_part(name) || name_ends(name, ".pft"); }
 int rules_is_useless(const char* name) { return is_useless(name) || is_picture(name); }
 int rules_ends(const char* name, const char* end) { return name_ends(name, end); }

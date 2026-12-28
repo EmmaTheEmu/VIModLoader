@@ -70,6 +70,42 @@ bool tells_what_it_does(const char* s, size_t at, size_t n) {
     return false;
 }
 
+bool has_any(const char* s, const char* const* words, size_t count) {
+    for (size_t at = 0; s[at]; at++)
+        for (size_t i = 0; i < count; i++)
+            if (starts(s + at, words[i])) return true;
+    return false;
+}
+bool names_the_pad(const char* s) {
+    static constexpr const char* kNames[] = {"ontroller", "ontrolador", "del control", "ontrole", "ontroler", "amepad", "anette", " mando", "Mando ",
+                                             "\xD0\xB5\xD0\xB9\xD0\xBC\xD0\xBF\xD0\xB0\xD0\xB4", "\xEC\xBB\xA8\xED\x8A\xB8\xEB\xA1\xA4\xEB\x9F\xAC",
+                                             "\xE3\x82\xB3\xE3\x83\xB3\xE3\x83\x88\xE3\x83\xAD\xE3\x83\xBC\xE3\x83\xA9\xE3\x83\xBC", "\xE6\x89\x8B\xE6\x9F\x84", "\xE6\x89\x8B\xE6\x8A\x8A"};
+    return has_any(s, kNames, sizeof kNames / sizeof *kNames);
+}
+bool among_buttons(const char* s, size_t at) {
+    static constexpr const char* kButtons[] = {"uttons", "otones", "outons", "ulsanti", ("ot\xC3\xB5" "es"), "rzycisk", "ndere Tasten"};
+    static constexpr const char* kLater[] = {" View ", " Start "};
+    return (at || has_any(s, kLater, 2)) && has_any(s, kButtons, sizeof kButtons / sizeof *kButtons);
+}
+constexpr int kRemembered = 500;
+bool g_after_label;
+char g_value[24], g_last[24];
+int g_value_left;
+bool is_value_of_pad(const char* s) { return g_value_left > 0 && !strcmp(s, g_value); }
+bool only_buttons(const char* s) {
+    size_t at = 0;
+    for (;;) {
+        size_t n = 0;
+        for (const PadWord& w : kWords)
+            if (starts(s + at, w.xbox) && !in_word(s[at + strlen(w.xbox)])) n = strlen(w.xbox);
+        if (!n) return false;
+        at += n, at += gap_after(s + at);
+        if (!s[at]) return true;
+        if (s[at] != '+') return false;
+        at++, at += gap_after(s + at);
+    }
+}
+
 bool letter_is_button(const char* s, size_t at, bool alone) {
     const size_t before = gap_before(s, at), after = gap_after(s + at + 1);
     const bool first = before == at, last = !s[at + 1 + after];
@@ -86,6 +122,24 @@ bool letter_is_button(const char* s, size_t at, bool alone) {
 
 }
 
+const PadWord* padword_exact(const char* s, size_t n) {
+    for (const PadWord& w : kWords)
+        if (strlen(w.xbox) == n && !memcmp(s, w.xbox, n)) return &w;
+    return nullptr;
+}
+void padword_label(const char* s) {
+    if (only_buttons(s)) {
+        const size_t whole = strlen(s) + 1;
+        if (whole > sizeof g_last) return;
+        memcpy(g_last, s, whole);
+        if (g_after_label) memcpy(g_value, s, whole), g_value_left = kRemembered;
+        return;
+    }
+    g_after_label = names_the_pad(s);
+    if (g_value_left) g_value_left--;
+    if (g_after_label && is_value_of_pad(g_last)) g_value_left = kRemembered;
+    g_last[0] = 0;
+}
 bool padword_after_press(const char* s, size_t at) { return after_press(s, at); }
 
 const PadWord* padword_at(const char* s, size_t at, bool alone) {
@@ -93,6 +147,8 @@ const PadWord* padword_at(const char* s, size_t at, bool alone) {
     for (int i = 0; i < static_cast<int>(sizeof kWords / sizeof kWords[0]); i++) {
         const size_t n = strlen(kWords[i].xbox);
         if (!starts(s + at, kWords[i].xbox) || in_word(s[at + n]) || s[at + n] == '~') continue;
+        if (alone && is_value_of_pad(s)) return &kWords[i];
+        if (i >= kPlainWords && (joined(s, at, n) || among_buttons(s, at))) return &kWords[i];
         if (i >= kPlainWords) return heads_column(s, at, n) || after_press(s, at) || tells_what_it_does(s, at, n) ? &kWords[i] : nullptr;
         if (i >= kLetters) return letter_is_button(s, at, alone) ? &kWords[i] : nullptr;
         const size_t gap = gap_before(s, at);

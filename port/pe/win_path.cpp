@@ -177,7 +177,10 @@ bool local_path(const wchar_t* w, char* out, size_t cap) {
     if (!strncasecmp(p, kGameDir, kRoot)) p += kRoot;
     else if (!strncasecmp(p, kGameDir, kRoot - 1) && !p[kRoot - 1]) p += kRoot - 1;
     else if (strchr(p, ':') || p[0] == '\\') return false;
-    if (!tidy(p) || strlen(p) >= cap) return false;
+    if (!tidy(p)) return false;
+    constexpr size_t kMods = 5, kBeside = 12;
+    if (!strncasecmp(p, "mods\\scripts", kBeside) && (!p[kBeside] || p[kBeside] == '\\') && !folder_exists("mods/scripts")) p += kMods;
+    if (strlen(p) >= cap) return false;
     strcpy(out, p);
     return true;
 }

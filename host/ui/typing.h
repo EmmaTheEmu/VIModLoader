@@ -21,6 +21,7 @@ bool typing_frame(const TypingInput& in, TypeKey key);
 int typing_text(uint32_t vk, char* out, int cap);
 bool typing_open();
 bool typing_down(uint32_t vk);
+void typing_combo(uint32_t vk, TypeKey key);
 void typing_reset();
 
 }

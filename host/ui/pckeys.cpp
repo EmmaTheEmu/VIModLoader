@@ -107,6 +107,7 @@ PcKeysFrame pckeys_frame(uint32_t now, uint32_t ms) {
     return out;
 }
 
+bool pckeys_chord() { return g_holding && g_used; }
 uint16_t pckeys_forget(uint32_t now) {
     const uint16_t held = keys_of(g_mine);
     g_before = now, g_mine = 0, g_holding = g_used = false;
@@ -124,6 +125,7 @@ size_t without_separator(const char* s, size_t n) {
 
 const char* pckeys_text(const char* s, char* out, size_t room, bool symbols) {
     if (!s) return s;
+    if (symbols) padword_label(s);
     size_t n = 0;
     bool changed = false, dropped = false;
     for (size_t at = 0; s[at];) {
@@ -141,8 +143,29 @@ const char* pckeys_text(const char* s, char* out, size_t room, bool symbols) {
         dropped = pc.text && !*pc.text;
     }
     if (dropped) n = without_separator(out, n);
+    if (symbols && n > 4 && out[n - 1] == ']' && out[n - 2] >= 'A' && out[n - 2] <= 'Z' && out[n - 3] == '[' && out[n - 4] == ' ') n -= 4, changed = true;
     out[n] = 0;
     return changed ? out : s;
+}
+
+const char* pckeys_key(const char* s, char* out, size_t room, bool symbols) {
+    const char* whole = pcword_shortcut(s);
+    if (!whole) whole = pcword_exact(s, symbols);
+    if (whole) return strlen(whole) < room ? static_cast<const char*>(memcpy(out, whole, strlen(whole) + 1)) : s;
+    size_t n = 0;
+    for (const char* p = s; *p;) {
+        const char* end = p;
+        while (*end && *end != '+' && *end != ' ') end++;
+        const PadWord* const pad = end > p ? padword_exact(p, static_cast<size_t>(end - p)) : nullptr;
+        if (end > p && !pad) return pckeys_text(s, out, room, symbols);
+        const char* const from = pad ? (symbols ? pad->symbol : pad->word) : p;
+        const size_t len = pad ? strlen(from) : 1;
+        if (n + len >= room) return s;
+        memcpy(out + n, from, len);
+        n += len, p = pad ? end : p + 1;
+    }
+    out[n] = 0;
+    return n ? out : s;
 }
 
 }
