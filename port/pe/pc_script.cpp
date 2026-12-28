@@ -123,7 +123,7 @@ void enc_u32(uint8_t* p, int k0, uint32_t v) {
     for (int i = 0; i < 4; i++) p[i] = enc_op_byte(static_cast<uint8_t>(v >> (8 * i)), k0 + i);
 }
 bool is_branch32(uint16_t op) { return op == 156 || op == 159 || op == 161 || op == 162 || (op >= 164 && op <= 196); }
-bool is_token_op(uint16_t op) { return op == 135 || op == 136 || op == 151 || op == 377; }
+bool is_token_op(uint16_t op) { return op == 47 || op == 135 || op == 136 || op == 151 || op == 377; }
 
 bool token_ps5_to_pc(const ScriptProgramMap& map, uint32_t ps5_tok, uint32_t* pc_tok) {
     for (uint32_t i = 0; i < map.token_count; i++)
@@ -470,16 +470,43 @@ ScriptProxy* proxy_for(uint64_t real_prog, uint32_t name) {
     return &p;
 }
 
+struct RootCacheEntry { uint64_t real, wrapped; };
+constexpr uint32_t kRootCacheSize = 64;
+RootCacheEntry g_root_cache[kRootCacheSize];
+uint32_t g_root_cache_n;
+uint32_t g_root_lock;
+
 uint64_t wrap_root(uint64_t real_root) {
     if (!real_root || !vp_script_map_count) return real_root;
     if (g_proxy_root.real_root == real_root && g_proxy_root.count)
         return reinterpret_cast<uint64_t>(g_proxy_root.fake_root);
-    if (!host_readable(real_root, kProgHeader)) return real_root;
+    const uint32_t cached = __atomic_load_n(&g_root_cache_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < cached; i++)
+        if (g_root_cache[i].real == real_root) return g_root_cache[i].wrapped;
+    while (__atomic_exchange_n(&g_root_lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    const uint32_t cached2 = __atomic_load_n(&g_root_cache_n, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < cached2; i++) {
+        if (g_root_cache[i].real == real_root) {
+            const uint64_t w = g_root_cache[i].wrapped;
+            __atomic_store_n(&g_root_lock, 0u, __ATOMIC_RELEASE);
+            return w;
+        }
+    }
+    auto finish = [&](uint64_t wrapped) {
+        const uint32_t n = __atomic_load_n(&g_root_cache_n, __ATOMIC_RELAXED);
+        if (n < kRootCacheSize) {
+            g_root_cache[n] = {real_root, wrapped};
+            __atomic_store_n(&g_root_cache_n, n + 1, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_root_lock, 0u, __ATOMIC_RELEASE);
+        return wrapped;
+    };
+    if (!host_readable(real_root, kProgHeader)) return finish(real_root);
     uint32_t count = 0;
     uint64_t ranges = 0;
     memcpy(&count, reinterpret_cast<const void*>(real_root + 0x144), 4);
     memcpy(&ranges, reinterpret_cast<const void*>(real_root + 0x148), 8);
-    if (!count || count > 64 || !ranges || !host_readable(ranges, uint64_t{count} * 24)) return real_root;
+    if (!count || count > 64 || !ranges || !host_readable(ranges, uint64_t{count} * 24)) return finish(real_root);
 
     memcpy(g_proxy_root.fake_root, reinterpret_cast<const void*>(real_root), kProgHeader);
     memcpy(g_proxy_root.imports, reinterpret_cast<const void*>(ranges), uint64_t{count} * 24);
@@ -502,13 +529,13 @@ uint64_t wrap_root(uint64_t real_root) {
             any = true;
         }
     }
-    if (!any) return real_root;
+    if (!any) return finish(real_root);
     const uint64_t imp_ptr = reinterpret_cast<uint64_t>(g_proxy_root.imports);
     memcpy(g_proxy_root.fake_root + 0x144, &count, 4);
     memcpy(g_proxy_root.fake_root + 0x148, &imp_ptr, 8);
     g_proxy_root.real_root = real_root;
     g_proxy_root.count = count;
-    return reinterpret_cast<uint64_t>(g_proxy_root.fake_root);
+    return finish(reinterpret_cast<uint64_t>(g_proxy_root.fake_root));
 }
 
 ScriptProxy* proxy_by_real(uint64_t real_prog) {
@@ -595,21 +622,40 @@ void unpin(uint64_t* holder, uint64_t) {
 
 }
 
-uint64_t g_checked_tb, g_checked_ctx, g_checked_low;
+template <uint32_t N>
+struct AddrCache {
+    uint64_t items[N];
+    uint32_t count;
+    bool has(uint64_t v) const {
+        const uint32_t n = __atomic_load_n(&count, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0; i < n; i++)
+            if (items[i] == v) return true;
+        return false;
+    }
+    void add(uint64_t v) {
+        if (has(v)) return;
+        const uint32_t idx = __atomic_fetch_add(&count, 0u, __ATOMIC_RELAXED);
+        if (idx >= N) return;
+        const uint32_t slot = __atomic_fetch_add(&count, 1u, __ATOMIC_ACQ_REL);
+        if (slot < N) items[slot] = v;
+        else __atomic_store_n(&count, N, __ATOMIC_RELEASE);
+    }
+};
+AddrCache<128> g_ok_tb, g_ok_ctx, g_ok_low, g_unmapped_prog;
 
 void pc_script_sync_live() {
     const uint64_t tb = thread_base();
     if (tb < 0x10000 || (tb >> 47)) return;
-    if (tb != __atomic_load_n(&g_checked_tb, __ATOMIC_RELAXED)) {
+    if (!g_ok_tb.has(tb)) {
         if (!host_readable(tb - 0x180, 8)) return;
-        __atomic_store_n(&g_checked_tb, tb, __ATOMIC_RELAXED);
+        g_ok_tb.add(tb);
     }
     uint64_t real_ctx = 0;
     memcpy(&real_ctx, reinterpret_cast<const void*>(tb - 0x180), 8);
     if (real_ctx < 0x10000 || (real_ctx >> 47) || (real_ctx & 7)) return;
-    if (real_ctx != __atomic_load_n(&g_checked_ctx, __ATOMIC_RELAXED)) {
+    if (!g_ok_ctx.has(real_ctx)) {
         if (!host_readable(real_ctx, sizeof g_context)) return;
-        __atomic_store_n(&g_checked_ctx, real_ctx, __ATOMIC_RELAXED);
+        g_ok_ctx.add(real_ctx);
     }
     uint64_t real_root = 0;
     memcpy(&real_root, reinterpret_cast<const void*>(real_ctx + 0x20), 8);
@@ -623,9 +669,9 @@ void pc_script_sync_live() {
     if (low < 0x10000 || (low & 7) || top < low || (top - low) % kFrameSize) return;
     const uint64_t n = (top - low) / kFrameSize + 1;
     if (n > kMaxFrames) return;
-    if (low != __atomic_load_n(&g_checked_low, __ATOMIC_RELAXED)) {
+    if (!g_ok_low.has(low)) {
         if (!host_readable(low, kMaxFrames * kFrameSize)) return;
-        __atomic_store_n(&g_checked_low, low, __ATOMIC_RELAXED);
+        g_ok_low.add(low);
     }
     memcpy(g_shadow_frames, reinterpret_cast<const void*>(low), n * kFrameSize);
     for (uint64_t i = 0; i < n; i++) {
@@ -634,10 +680,13 @@ void pc_script_sync_live() {
         memcpy(&ip, f, 8);
         memcpy(&prog, f + 8, 8);
         ScriptProxy* p = proxy_by_real(prog);
-        if (!p && prog >= 0x10000 && host_readable(prog + 0x10, 4)) {
-            uint32_t pname = 0;
-            memcpy(&pname, reinterpret_cast<const void*>(prog + 0x10), 4);
-            p = proxy_for(prog, pname);
+        if (!p && prog >= 0x10000 && !(prog >> 47) && !g_unmapped_prog.has(prog)) {
+            if (host_readable(prog + 0x10, 4)) {
+                uint32_t pname = 0;
+                memcpy(&pname, reinterpret_cast<const void*>(prog + 0x10), 4);
+                p = proxy_for(prog, pname);
+            }
+            if (!p) g_unmapped_prog.add(prog);
         }
         if (p) {
             const uint64_t fake_p = reinterpret_cast<uint64_t>(p->fake_prog);

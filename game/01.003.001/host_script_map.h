@@ -59,8 +59,12 @@ static const ScriptCallMap vp_script_calls_shared[] = {
 };
 
 static const ScriptTokenMap vp_script_tokens_shared[] = {
+    {0x00001A7Fu, 0x00001A84u},
     {0x000021D2u, 0x000021DBu},
     {0x00002E59u, 0x00002E62u},
+    {0x00003FE2u, 0x00003FE8u},
+    {0x0000751Du, 0x00007520u},
+    {0x000079E8u, 0x000079EBu},
     {0x00343402u, 0x00343E02u},
     {0x00390101u, 0x00390C01u},
     {0x14211A01u, 0x14212101u},

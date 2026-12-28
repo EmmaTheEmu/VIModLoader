@@ -135,29 +135,30 @@ uint8_t kit_has_tag(uint32_t item, uint32_t group, uint32_t tag) {
     const uint64_t fn = look_game().kit_has_tag;
     return fn ? reinterpret_cast<uint8_t (*)(uint32_t, uint32_t, uint32_t)>(fn)(item, group, tag) : 0;
 }
+bool user_ptr(uint64_t p) { return p >= 0x10000 && !(p >> 47); }
+
 uint64_t outfit_of(uint64_t, uint32_t item) {
     const LookGame& g = look_game();
-    if (!g.outfit_of || !g.outfit_catalog || !host_readable(g.outfit_catalog, 8)) return 0;
+    if (!g.outfit_of || !user_ptr(g.outfit_catalog)) return 0;
     uint64_t cat = 0;
     memcpy(&cat, reinterpret_cast<const void*>(g.outfit_catalog), 8);
-    return cat ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(g.outfit_of)(cat, item) : 0;
+    return user_ptr(cat) ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(g.outfit_of)(cat, item) : 0;
 }
 uint64_t kit_of(uint64_t, uint32_t item) {
     const LookGame& g = look_game();
-    if (!g.kit_of || !g.kit_catalog || !host_readable(g.kit_catalog, 8)) return 0;
+    if (!g.kit_of || !user_ptr(g.kit_catalog)) return 0;
     uint64_t cat = 0;
     memcpy(&cat, reinterpret_cast<const void*>(g.kit_catalog), 8);
-    return cat ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(g.kit_of)(cat, item) : 0;
+    return user_ptr(cat) ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(g.kit_of)(cat, item) : 0;
 }
 uint64_t set_list_of(uint32_t set) {
     const uint64_t pool = look_game().set_pool;
-    if (!pool || !host_readable(pool, 8)) return 0;
+    if (!user_ptr(pool)) return 0;
     const uint32_t idx = set & 0xFFFFu, gen = set >> 16;
     uint32_t cap = 0;
     memcpy(&cap, reinterpret_cast<const void*>(pool + 4), 4);
     if (idx >= cap) return 0;
     const uint64_t entry = pool + (uint64_t{idx} << 7);
-    if (!host_readable(entry, 0x88)) return 0;
     uint16_t cur_gen = 0;
     memcpy(&cur_gen, reinterpret_cast<const void*>(entry + 0x80), 2);
     return cur_gen == gen ? entry + 0x50 : 0;
@@ -166,7 +167,7 @@ void set_of(uint32_t* out, uint32_t ped_hash, uint32_t look_hash) {
     if (!out) return;
     *out = ~0u;
     const uint64_t map = look_game().set_map;
-    if (!map || !host_readable(map, 16)) return;
+    if (!user_ptr(map)) return;
     uint64_t base = 0;
     uint16_t count = 0;
     memcpy(&base, reinterpret_cast<const void*>(map), 8);
@@ -206,7 +207,7 @@ void set_of(uint32_t* out, uint32_t ped_hash, uint32_t look_hash) {
     *out = val;
 }
 uint8_t* unlock_find(uint64_t mgr, uint32_t id) {
-    if (!mgr || !id || !host_readable(mgr, 16)) return nullptr;
+    if (!user_ptr(mgr) || !id) return nullptr;
     uint32_t cap = 0, count = 0;
     uint64_t table = 0;
     memcpy(&cap, reinterpret_cast<const void*>(mgr), 4);
@@ -305,20 +306,20 @@ void set_label_nat_ps5(NativeCtx* ctx) {
 
 uint64_t find_child(uint64_t children, uint64_t n64, uint32_t item, uint32_t slot) {
     const uint32_t n = static_cast<uint32_t>(n64 & 0xFFFFu);
-    if (!children || !n || !host_readable(children, uint64_t{n} * 8)) return 0;
+    if (!user_ptr(children) || !n) return 0;
     uint32_t no_item = 0;
     if (g_image) memcpy(&no_item, reinterpret_cast<const void*>(g_image + kPcNoItem), 4);
     const auto* const list = reinterpret_cast<const uint64_t*>(children);
     for (uint32_t i = 0; i < n; i++) {
         const uint64_t c = list[i];
-        if (!c || !host_readable(c, 0x58)) continue;
+        if (!user_ptr(c)) continue;
         uint64_t def = 0;
         uint32_t c_slot = 0;
         memcpy(&def, reinterpret_cast<const void*>(c + 0x18), 8);
         memcpy(&c_slot, reinterpret_cast<const void*>(c + 0x50), 4);
         if (c_slot != slot) continue;
         uint32_t c_item = no_item;
-        if (def && host_readable(def + 0x50, 4)) memcpy(&c_item, reinterpret_cast<const void*>(def + 0x50), 4);
+        if (user_ptr(def)) memcpy(&c_item, reinterpret_cast<const void*>(def + 0x50), 4);
         if (c_item == item) return c;
     }
     return 0;
@@ -326,7 +327,7 @@ uint64_t find_child(uint64_t children, uint64_t n64, uint32_t item, uint32_t slo
 uint64_t find_item(uint64_t list, uint64_t, uint32_t*, uint32_t item, const uint64_t* parent, uint32_t slot) {
     if (!list || !item || !parent || !parent[0] || !parent[1]) return 0;
     const uint64_t p = item_of_id(list, parent);
-    if (!p || !host_readable(p, 0x12)) return 0;
+    if (!user_ptr(p)) return 0;
     uint64_t children = 0;
     uint16_t n = 0;
     memcpy(&children, reinterpret_cast<const void*>(p + 8), 8);
@@ -522,14 +523,15 @@ void vest_off_pc(uint64_t pc_ped) {
     uint64_t orig = __atomic_load_n(&g_vest_orig, __ATOMIC_ACQUIRE);
     if (!orig) orig = watch_original(look_game().vest_off);
     if (!orig) orig = look_game().vest_off;
-    const uint64_t real_ped = __atomic_load_n(&g_vest_real_ped, __ATOMIC_ACQUIRE);
+    uint64_t* const sc = thread_hook_scratch();
+    const uint64_t real_ped = sc ? sc[1] : __atomic_load_n(&g_vest_real_ped, __ATOMIC_ACQUIRE);
     const uint64_t target = real_ped ? real_ped : pc_ped;
     if (orig && target) reinterpret_cast<void (*)(uint64_t, uint32_t)>(orig)(target, 0xF8BB65BEu);
 }
 void vest_off_ps5(uint64_t real_ped, uint32_t category) {
     uint64_t orig = __atomic_load_n(&g_vest_orig, __ATOMIC_ACQUIRE);
     if (!orig) orig = watch_original(look_game().vest_off);
-    if (category != 0xF8BB65BEu || !g_image || !real_ped) {
+    if (category != 0xF8BB65BEu || !g_image || !user_ptr(real_ped)) {
         if (orig) reinterpret_cast<void (*)(uint64_t, uint32_t)>(orig)(real_ped, category);
         return;
     }
@@ -539,15 +541,17 @@ void vest_off_ps5(uint64_t real_ped, uint32_t category) {
     if (ret == g.vest_after_hit) entry_rva = kPcVestAfterHit;
     else if (ret == g.vest_after_look) entry_rva = kPcVestAfterLook;
     uint32_t ecs = 0;
-    if (host_readable(real_ped + 0x9C, 4)) memcpy(&ecs, reinterpret_cast<const void*>(real_ped + 0x9C), 4);
+    memcpy(&ecs, reinterpret_cast<const void*>(real_ped + 0x9C), 4);
     const uint64_t pc_ped = object_by_entity(ecs);
-    if (!thread_ensure_gs()) {
+    uint64_t* const sc = thread_hook_scratch();
+    if (!sc) {
         if (orig) reinterpret_cast<void (*)(uint64_t, uint32_t)>(orig)(real_ped, category);
         return;
     }
-    const uint64_t prev = __atomic_exchange_n(&g_vest_real_ped, real_ped, __ATOMIC_ACQ_REL);
+    const uint64_t prev = sc[1];
+    sc[1] = real_ped;
     reinterpret_cast<MsFn<void, uint64_t>>(g_image + entry_rva)(pc_ped ? pc_ped : real_ped);
-    __atomic_store_n(&g_vest_real_ped, prev, __ATOMIC_RELEASE);
+    sc[1] = prev;
 }
 
 void strip_pc(uint32_t set, uint8_t own_back, uint64_t ped) {
@@ -568,12 +572,12 @@ void strip_ps5(uint32_t* set_ptr, uint8_t own_back, uint64_t ped) {
     reinterpret_cast<MsFn<void, uint32_t, uint8_t, uint64_t>>(g_image + entry_rva)(*set_ptr, own_back, ped);
 }
 
-uint64_t g_text_extra;
 void* make_text_pc(void* out, uint32_t table, uint32_t label, void* values) {
     uint64_t orig = __atomic_load_n(&g_text_orig, __ATOMIC_ACQUIRE);
     if (!orig) orig = watch_original(look_game().make_text);
     if (!orig) orig = look_game().make_text;
-    const uint64_t extra = g_text_extra;
+    uint64_t* const sc = thread_hook_scratch();
+    const uint64_t extra = sc ? sc[0] : 0;
     return orig ? reinterpret_cast<void* (*)(void*, uint32_t, uint32_t, uint64_t, void*)>(orig)(out, table, label, extra, values) : out;
 }
 void* make_text_ps5(void* out, uint32_t table, uint32_t label, uint64_t extra, void* values) {
@@ -581,11 +585,11 @@ void* make_text_ps5(void* out, uint32_t table, uint32_t label, uint64_t extra, v
     if (!orig) orig = watch_original(look_game().make_text);
     if (g_image) {
         pc_script_sync_live();
-        if (thread_ensure_gs()) {
-            const uint64_t prev = g_text_extra;
-            g_text_extra = extra;
+        if (uint64_t* const sc = thread_hook_scratch()) {
+            const uint64_t prev = sc[0];
+            sc[0] = extra;
             void* const r = reinterpret_cast<MsFn<void*, void*, uint32_t, uint32_t, void*>>(g_image + kPcMakeText)(out, table, label, values);
-            g_text_extra = prev;
+            sc[0] = prev;
             return r;
         }
     }

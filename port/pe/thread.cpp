@@ -51,15 +51,19 @@ struct HookTeb {
     uint64_t fs0;
     uint32_t state;
     bool own_teb;
+    uint64_t scratch[4];
     Teb teb;
     void* tls[kTlsSlots];
 };
-constexpr int kHookTebs = 96;
+constexpr int kHookTebs = 128;
 HookTeb g_hook_tebs[kHookTebs];
 uint64_t read_fs0() {
     uint64_t v = 0;
     __asm__ volatile("movq %%fs:0, %0" : "=r"(v));
     return v;
+}
+uint32_t hook_slot_hash(uint64_t fs0) {
+    return static_cast<uint32_t>((fs0 >> 12) ^ (fs0 >> 24)) & (kHookTebs - 1);
 }
 }
 uint64_t real_us() {
@@ -143,6 +147,7 @@ Thread* make_thread() {
         t->teb.stack_base = ~0ull;
         t->teb.tls = t->tls;
         t->teb.peb = process_block();
+        if (i > 0 && g_threads[0]) t->tls[kTlsSlots - 1] = g_threads[0]->tls[kTlsSlots - 1];
         for (int m = 0; m < g_image_count; m++)
             if (!give_tls(t, m)) return nullptr;
         return t;
@@ -285,42 +290,48 @@ bool thread_enter(Thread* t) {
     return true;
 }
 
-bool thread_ensure_gs() {
-    if (!g_sysarch) return false;
+HookTeb* hook_teb_ensure() {
+    if (!g_sysarch) return nullptr;
     const uint64_t fs0 = read_fs0();
-    if (!fs0) return false;
-    for (int i = 0; i < kHookTebs; i++) {
-        if (__atomic_load_n(&g_hook_tebs[i].state, __ATOMIC_ACQUIRE) == 2 && g_hook_tebs[i].fs0 == fs0)
-            return true;
+    if (!fs0) return nullptr;
+    const uint32_t h0 = hook_slot_hash(fs0);
+    for (int probe = 0; probe < kHookTebs; probe++) {
+        HookTeb& h = g_hook_tebs[(h0 + static_cast<uint32_t>(probe)) & (kHookTebs - 1)];
+        const uint32_t st = __atomic_load_n(&h.state, __ATOMIC_ACQUIRE);
+        if (st == 2u && h.fs0 == fs0) {
+            if (h.own_teb && !h.tls[kTlsSlots - 1] && g_threads[0])
+                h.tls[kTlsSlots - 1] = g_threads[0]->tls[kTlsSlots - 1];
+            return &h;
+        }
+        if (st == 0u) break;
     }
     uint64_t cur_gs = 0;
     const bool got_gs = g_sysarch(130, &cur_gs) == 0;
     const bool already_perm = got_gs && cur_gs != 0 && (!g_visitor || cur_gs != reinterpret_cast<uint64_t>(&g_visitor->teb));
-    if (already_perm) {
-        for (int i = 0; i < kHookTebs; i++) {
-            uint32_t expected = 0;
-            if (__atomic_compare_exchange_n(&g_hook_tebs[i].state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                g_hook_tebs[i].fs0 = fs0;
-                g_hook_tebs[i].own_teb = false;
-                __atomic_store_n(&g_hook_tebs[i].state, 2u, __ATOMIC_RELEASE);
-                break;
-            }
-        }
-        return true;
-    }
-    for (int i = 0; i < kHookTebs; i++) {
+    for (int probe = 0; probe < kHookTebs; probe++) {
+        const uint32_t slot = (h0 + static_cast<uint32_t>(probe)) & (kHookTebs - 1);
+        HookTeb& h = g_hook_tebs[slot];
         uint32_t expected = 0;
-        if (!__atomic_compare_exchange_n(&g_hook_tebs[i].state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (!__atomic_compare_exchange_n(&h.state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (expected == 2u && h.fs0 == fs0) return &h;
             continue;
-        HookTeb& h = g_hook_tebs[i];
+        }
+        memset(h.scratch, 0, sizeof h.scratch);
+        if (already_perm) {
+            h.fs0 = fs0;
+            h.own_teb = false;
+            __atomic_store_n(&h.state, 2u, __ATOMIC_RELEASE);
+            return &h;
+        }
         memset(&h.teb, 0, sizeof h.teb);
         memset(h.tls, 0, sizeof h.tls);
         h.teb.self = reinterpret_cast<uint64_t>(&h.teb);
         h.teb.process_id = process_id();
-        h.teb.thread_id = 0x2000u + 4u * static_cast<uint32_t>(i);
+        h.teb.thread_id = 0x2000u + 4u * slot;
         h.teb.stack_base = ~0ull;
         h.teb.tls = h.tls;
         h.teb.peb = process_block();
+        if (g_threads[0]) h.tls[kTlsSlots - 1] = g_threads[0]->tls[kTlsSlots - 1];
         for (int m = 0; m < g_image_count; m++) {
             const Image& img = *g_images[m];
             uint8_t* const block = static_cast<uint8_t*>(malloc(img.tls_size + img.tls_zero + 16));
@@ -334,12 +345,18 @@ bool thread_ensure_gs() {
         h.own_teb = true;
         if (!set_gs(&h.teb)) {
             __atomic_store_n(&h.state, 0u, __ATOMIC_RELEASE);
-            return false;
+            return nullptr;
         }
         __atomic_store_n(&h.state, 2u, __ATOMIC_RELEASE);
-        return true;
+        return &h;
     }
-    return false;
+    return nullptr;
+}
+
+bool thread_ensure_gs() { return hook_teb_ensure() != nullptr; }
+uint64_t* thread_hook_scratch() {
+    HookTeb* const h = hook_teb_ensure();
+    return h ? h->scratch : nullptr;
 }
 
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg) {

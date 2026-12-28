@@ -55,44 +55,59 @@ constexpr int kThisOrNext = 1;
 
 uint32_t host_ms() { return clock_ms(); }
 
-const Region* region_of(uint64_t at) {
-    constexpr int kKept = 8;
+bool region_of(uint64_t at, Region* out) {
+    constexpr int kKept = 32;
     static Region kept[kKept];
     static uint32_t when;
     static int next;
+    static uint32_t lock;
     const uint32_t now = clock_ms();
-    if (now != when) {
+    auto acquire = [&]() {
+        while (__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    };
+    acquire();
+    if (now - when >= 16u) {
         memset(kept, 0, sizeof kept);
         when = now;
+        next = 0;
     }
-    for (const Region& r : kept)
-        if (at >= r.begin && at < r.end) return &r;
+    for (const Region& r : kept) {
+        if (at >= r.begin && at < r.end) {
+            *out = r;
+            __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+            return true;
+        }
+    }
+    __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
     Region r{};
     int failed;
     {
         const Timed timed(kCostQuery);
         failed = sceKernelVirtualQuery(reinterpret_cast<const void*>(at), 0, &r, sizeof r);
     }
-    if (failed || at < r.begin || at >= r.end) return nullptr;
+    if (failed || at < r.begin || at >= r.end) return false;
+    acquire();
     kept[next] = r;
-    const Region* const found = &kept[next];
     next = (next + 1) % kKept;
-    return found;
+    __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+    *out = r;
+    return true;
 }
 
 static bool allowed(uint64_t p, uint64_t n, int what) {
     if (n == 0 || p + n < p) return false;
     for (uint64_t at = p; at < p + n;) {
-        const Region* const r = region_of(at);
-        if (!r || (r->protection & what) != what) return false;
-        at = r->end;
+        Region r;
+        if (!region_of(at, &r) || (r.protection & what) != what) return false;
+        at = r.end;
     }
     return true;
 }
 bool host_readable(uint64_t p, uint64_t n) { return allowed(p, n, kCanRead); }
 bool host_writable(uint64_t p, uint64_t n) { return allowed(p, n, kCanWrite); }
 HostRegion host_region(uint64_t at) {
-    if (const Region* const r = region_of(at)) return {r->begin, r->end, true, (r->protection & kCanRead) != 0, (r->protection & kCanWrite) != 0};
+    Region r;
+    if (region_of(at, &r)) return {r.begin, r.end, true, (r.protection & kCanRead) != 0, (r.protection & kCanWrite) != 0};
     Region next{};
     const Timed timed(kCostQuery);
     const bool more = sceKernelVirtualQuery(reinterpret_cast<const void*>(at), kThisOrNext, &next, sizeof next) == 0 && next.begin > at;
