@@ -45,6 +45,7 @@ bool threads_add_image(const Image* image);
 Thread* thread_now();
 Thread* thread_game();
 bool thread_enter(Thread* t);
+bool thread_ensure_gs();
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg);
 void thread_stack_limits(uint64_t* low, uint64_t* high);
 

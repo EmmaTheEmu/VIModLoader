@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../../host/core/pose.h"
+#include "../../host/core/watch.h"
 #include "../win32/pcimage.h"
 #include "abi.h"
 #include "host_api.h"
@@ -21,6 +22,28 @@ constexpr uint32_t kBudgetUs = 3000;
 constexpr uint8_t kJump = 0xE9;
 uint64_t g_image;
 bool g_running;
+bool g_bone_watched;
+uint64_t g_bone_orig;
+
+uint64_t bone_check_ps5(uint64_t skeleton, uint32_t bone) {
+    uint64_t orig = __atomic_load_n(&g_bone_orig, __ATOMIC_ACQUIRE);
+    if (!orig) orig = watch_original(pose_bone_fn());
+    if (skeleton) return orig ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(orig)(skeleton, bone) : 0;
+    if (g_image && thread_ensure_gs())
+        reinterpret_cast<MsFn<uint8_t, void*, uint32_t>>(g_image + kPcBoneCheck)(nullptr, bone);
+    return 0;
+}
+
+uint8_t bone_check(uint64_t skeleton, uint32_t bone, uint32_t* out_idx) {
+    if (!skeleton) return 0;
+    uint64_t orig = __atomic_load_n(&g_bone_orig, __ATOMIC_ACQUIRE);
+    if (!orig) orig = watch_original(pose_bone_fn());
+    if (!orig) orig = pose_bone_fn();
+    if (!orig) return 0;
+    const uint64_t r = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(orig)(skeleton, bone);
+    if (out_idx) *out_idx = static_cast<uint32_t>(r >> 32);
+    return static_cast<uint8_t>(r & 1);
+}
 
 bool changed() { return g_image && (pc_hooked(kPcEvalPose) || *reinterpret_cast<const uint8_t*>(g_image + kPcEvalPose) == kJump); }
 
@@ -101,7 +124,7 @@ void run() {
 
 }
 
-void pc_pose_install(uint64_t image) { g_image = image, g_running = false; }
+void pc_pose_install(uint64_t image) { g_image = image, g_running = false, g_bone_watched = false, g_bone_orig = 0; }
 uint64_t pc_pose_call(PcCall which) {
     switch (which) {
     case PcCall::BoneIndex: return reinterpret_cast<uint64_t>(&Ms<&bone_index>::call);
@@ -109,6 +132,7 @@ uint64_t pc_pose_call(PcCall which) {
     case PcCall::ParentOf: return reinterpret_cast<uint64_t>(&Ms<&parent_of>::call);
     case PcCall::SkeletonOf: return reinterpret_cast<uint64_t>(&Ms<&skeleton_of>::call);
     case PcCall::HandleOf: return reinterpret_cast<uint64_t>(&Ms<&handle_of_object>::call);
+    case PcCall::BoneCheck: return reinterpret_cast<uint64_t>(&Ms<&bone_check>::call);
     default: return 0;
     }
 }
@@ -117,6 +141,21 @@ bool pc_pose_opens(uint64_t at, uint64_t size) {
     return g_image && at >= from && size <= kPcEvalEntry && at + size <= from + kPcEvalEntry;
 }
 void pc_pose_frame() {
+    if (g_image && pose_bone_fn()) {
+        if (!g_bone_watched) {
+            const uint8_t b = *reinterpret_cast<const uint8_t*>(g_image + kPcBoneCheck);
+            if (b == 0xE9 || b == 0xFF) {
+                g_bone_watched = true;
+                watch_function(pose_bone_fn(), reinterpret_cast<uint64_t>(&bone_check_ps5));
+            }
+        } else if (!__atomic_load_n(&g_bone_orig, __ATOMIC_ACQUIRE)) {
+            const uint64_t orig = watch_original(pose_bone_fn());
+            if (orig) {
+                __atomic_store_n(&g_bone_orig, orig, __ATOMIC_RELEASE);
+                logf("[pe] guardia de huesos enganchada");
+            }
+        }
+    }
     static bool told;
     if (g_running || !changed() || (g_running = host_start_script(&run)) || told) return;
     told = true;

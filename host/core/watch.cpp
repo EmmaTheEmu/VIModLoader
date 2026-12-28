@@ -83,6 +83,25 @@ static WatchState replace(uint64_t fn, uint64_t replacement, uint32_t native) {
 }
 WatchState watch_function(uint64_t fn, uint64_t replacement) { return replace(fn, replacement, 0); }
 WatchState watch_native(uint64_t id, uint64_t replacement) { return replace(watch_address_of(id), replacement, 1); }
+WatchState watch_patch(uint64_t addr, uint64_t bytes, uint32_t len) {
+    if (!addr || !len || len > 8) return kWatchFree;
+    int slot = -1;
+    for (int i = kWatchSlots - 1; i >= 0; i--) {
+        if (g_slots[i].fn == addr && g_slots[i].native == 2) {
+            slot = i;
+            break;
+        }
+        if (g_watched[i].id == 0) slot = i;
+    }
+    if (slot < 0) return kWatchFree;
+    g_watched[slot].id = addr;
+    g_slots[slot].fn = addr;
+    g_slots[slot].stub = bytes;
+    g_slots[slot].original = len;
+    g_slots[slot].native = 2;
+    __atomic_store_n(&g_slots[slot].state, static_cast<uint32_t>(kWatchWanted), __ATOMIC_RELEASE);
+    return kWatchWanted;
+}
 
 uint64_t watch_address_of(uint64_t id) { return g_address && id ? g_address(id) : 0; }
 

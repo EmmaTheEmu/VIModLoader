@@ -10,6 +10,7 @@
 #include "host_api.h"
 #include "../win32/pcimage.h"
 #include "pc_menu.h"
+#include "pc_natives.h"
 #include "pc_places.h"
 #include "pc_pose.h"
 #include "pc_tuning.h"
@@ -43,6 +44,21 @@ constexpr int kSkipsAFrame = 8;
 
 uint64_t g_entered;
 Turn g_turn;
+
+struct HookTeb {
+    uint64_t fs0;
+    uint32_t state;
+    bool own_teb;
+    Teb teb;
+    void* tls[kTlsSlots];
+};
+constexpr int kHookTebs = 96;
+HookTeb g_hook_tebs[kHookTebs];
+uint64_t read_fs0() {
+    uint64_t v = 0;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(v));
+    return v;
+}
 }
 uint64_t real_us() {
     int64_t tv[2] = {};
@@ -248,6 +264,15 @@ bool threads_add_image(const Image* image) {
     g_images[g_image_count++] = image;
     for (Thread* t : g_threads)
         if (t && t->used && !give_tls(t, g_image_count - 1)) return false;
+    for (HookTeb& h : g_hook_tebs) {
+        if (__atomic_load_n(&h.state, __ATOMIC_ACQUIRE) != 2 || !h.own_teb) continue;
+        const Image& m = *image;
+        uint8_t* const block = static_cast<uint8_t*>(malloc(m.tls_size + m.tls_zero + 16));
+        if (!block) return false;
+        memcpy(block, m.tls_data, m.tls_size);
+        memset(block + m.tls_size, 0, m.tls_zero);
+        h.tls[g_image_count - 1] = block;
+    }
     return true;
 }
 
@@ -256,6 +281,63 @@ bool thread_enter(Thread* t) {
     g_now = t;
     g_entered = real_us();
     return true;
+}
+
+bool thread_ensure_gs() {
+    if (!g_sysarch) return false;
+    const uint64_t fs0 = read_fs0();
+    if (!fs0) return false;
+    for (int i = 0; i < kHookTebs; i++) {
+        if (__atomic_load_n(&g_hook_tebs[i].state, __ATOMIC_ACQUIRE) == 2 && g_hook_tebs[i].fs0 == fs0)
+            return true;
+    }
+    uint64_t cur_gs = 0;
+    const bool got_gs = g_sysarch(130, &cur_gs) == 0;
+    const bool already_perm = got_gs && cur_gs != 0 && (!g_visitor || cur_gs != reinterpret_cast<uint64_t>(&g_visitor->teb));
+    if (already_perm) {
+        for (int i = 0; i < kHookTebs; i++) {
+            uint32_t expected = 0;
+            if (__atomic_compare_exchange_n(&g_hook_tebs[i].state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                g_hook_tebs[i].fs0 = fs0;
+                g_hook_tebs[i].own_teb = false;
+                __atomic_store_n(&g_hook_tebs[i].state, 2u, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        return true;
+    }
+    for (int i = 0; i < kHookTebs; i++) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&g_hook_tebs[i].state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        HookTeb& h = g_hook_tebs[i];
+        memset(&h.teb, 0, sizeof h.teb);
+        memset(h.tls, 0, sizeof h.tls);
+        h.teb.self = reinterpret_cast<uint64_t>(&h.teb);
+        h.teb.process_id = process_id();
+        h.teb.thread_id = 0x2000u + 4u * static_cast<uint32_t>(i);
+        h.teb.stack_base = ~0ull;
+        h.teb.tls = h.tls;
+        h.teb.peb = process_block();
+        for (int m = 0; m < g_image_count; m++) {
+            const Image& img = *g_images[m];
+            uint8_t* const block = static_cast<uint8_t*>(malloc(img.tls_size + img.tls_zero + 16));
+            if (block) {
+                memcpy(block, img.tls_data, img.tls_size);
+                memset(block + img.tls_size, 0, img.tls_zero);
+                h.tls[m] = block;
+            }
+        }
+        h.fs0 = fs0;
+        h.own_teb = true;
+        if (!set_gs(&h.teb)) {
+            __atomic_store_n(&h.state, 0u, __ATOMIC_RELEASE);
+            return false;
+        }
+        __atomic_store_n(&h.state, 2u, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
 }
 
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg) {
@@ -304,6 +386,7 @@ void thread_breathe() {
 
 static bool back_from(Thread* me, bool waited) {
     pc_script_frame();
+    pc_natives_frame();
     pc_world_frame();
     pc_places_frame();
     pc_tuning_frame();

@@ -16,8 +16,14 @@ struct LookGame {
     uint64_t outfit_new, outfit_tie, outfit_free, outfit_fill, outfit_build;
     uint64_t built, built_copy, failed, failed_copy, nothing;
     uint64_t ped_pool;
+    uint64_t kit_has_tag, outfit_of, outfit_catalog, kit_of, kit_catalog;
+    uint64_t vest_off, vest_after_hit, vest_after_look, save_branch;
+    uint64_t strip, strip_asked, set_pool, set_map;
+    uint64_t unlock_mgr, item_of_id, limit_table, awards_root, make_text, inventories;
+    uint64_t eye_take, eye_count, stock, set_label_nat1, set_label_nat2, ui_registry, handle_of, no_item;
 };
 void look_install(const LookGame& game);
+const LookGame& look_game();
 
 struct PieceKey {
     uint32_t item, pack;

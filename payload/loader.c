@@ -181,26 +181,64 @@ static uint32_t serve_one(int pid, const struct Fetch* f) {
 static int patch(int pid, uint64_t fn, uint64_t dest);
 
 static uint32_t serve_watch(int pid, int n, const struct VpWatch* w) {
-    uint8_t code[PROLOGUE_LEN], hook[HOOK_STEP], check[HOOK_STEP];
-    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n), original = g_only_data ? w->fn : tramp;
-    if (g_only_data) {
-        const int bad = !w->native || mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &original, sizeof original) ||
+    uint8_t code[16], hook[HOOK_STEP], check[HOOK_STEP], jmp[PROLOGUE_MAX];
+    if (w->native == 2) {
+        const size_t len = (size_t)(w->original & 0xffu);
+        if (!len || len > 8) return VP_WATCH_FAILED;
+        uint8_t bytes[8];
+        memcpy(bytes, &w->stub, len);
+        int patched;
+        if (g_only_data) {
+            kill(pid, SIGSTOP);
+            usleep(3000);
+            patched = mem_write_verify(pid, w->fn, bytes, len, MEM_XO_CODE) == 0;
+            kill(pid, SIGCONT);
+        } else {
+            patched = mem_write(pid, w->fn, bytes, len) == 0;
+        }
+        printf("parche %d en 0x%llx (%zu bytes): %s\n", n, (unsigned long long)w->fn, len, patched ? "puesto" : "fallo");
+        return patched ? VP_WATCH_ON : VP_WATCH_FAILED;
+    }
+    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n), original = g_only_data && w->native ? w->fn : tramp;
+    if (g_only_data && w->native) {
+        const int bad = mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &original, sizeof original) ||
                         gate_add(pid, g_near, HOOK_WATCH + n, w->fn, w->stub);
-        printf("vigia %d: 0x%llx %s\n", n, (unsigned long long)w->fn, !bad ? "puesto en la puerta" : w->native ? "no pude ponerlo" : "no es de los guiones, entrando por datos no se puede");
+        printf("vigia %d: 0x%llx %s\n", n, (unsigned long long)w->fn, !bad ? "puesto en la puerta" : "no pude ponerlo");
         return bad ? VP_WATCH_FAILED : VP_WATCH_ON;
     }
-    if (mem_read(pid, w->fn, code, sizeof code) || !known_entry(code)) {
-        printf("vigia %d: 0x%llx no empieza como se espera\n", n, (unsigned long long)w->fn);
+    if (mem_read(pid, w->fn, code, sizeof code)) {
+        printf("vigia %d: 0x%llx no se puede leer\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
-    if (make_hook(hook, g_near, HOOK_WATCH + n, w->fn, code, w->stub) || mem_write(pid, tramp, hook, sizeof hook) ||
+    const int plen = prologue_len(code);
+    if (!plen) {
+        printf("vigia %d: 0x%llx no empieza como se espera (%02x %02x %02x %02x %02x %02x)\n", n, (unsigned long long)w->fn,
+               code[0], code[1], code[2], code[3], code[4], code[5]);
+        return VP_WATCH_FAILED;
+    }
+    memset(jmp, 0x90, sizeof jmp);
+    if (make_hook_len(hook, g_near, HOOK_WATCH + n, w->fn, code, plen, w->stub) ||
+        make_jmp(jmp, w->fn, jump_va(g_near, HOOK_WATCH + n)) ||
+        mem_write(pid, tramp, hook, sizeof hook) ||
         mem_read(pid, tramp, check, sizeof check) || memcmp(check, hook, sizeof hook) ||
-        mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &tramp, sizeof tramp) ||
-        patch(pid, w->fn, jump_va(g_near, HOOK_WATCH + n)) != INSTALLED) {
-        printf("vigia %d: no pude engancharlo\n", n);
+        mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &tramp, sizeof tramp)) {
+        printf("vigia %d: no pude preparar trampolin para 0x%llx\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
-    printf("vigia %d puesto en 0x%llx\n", n, (unsigned long long)w->fn);
+    int patched;
+    if (g_only_data) {
+        kill(pid, SIGSTOP);
+        usleep(3000);
+        patched = mem_write_verify(pid, w->fn, jmp, (size_t)plen, MEM_XO_CODE) == 0;
+        kill(pid, SIGCONT);
+    } else {
+        patched = mem_write(pid, w->fn, jmp, (size_t)plen) == 0;
+    }
+    if (!patched) {
+        printf("vigia %d: no pude parchear 0x%llx\n", n, (unsigned long long)w->fn);
+        return VP_WATCH_FAILED;
+    }
+    printf("vigia %d puesto en 0x%llx (%d bytes)\n", n, (unsigned long long)w->fn, plen);
     return VP_WATCH_ON;
 }
 

@@ -11,10 +11,13 @@ enum class PcCall : uint8_t {
     ScriptEnter, ScriptLeave, ScriptFind, PlayerRef,
     EntityObject, VehicleObject, PartsOf, PartIn, PiecesOf, TakeOff, TakeOffItem, PieceKeyOf, PieceReady, PieceLoad,
     OutfitNew, OutfitTie, OutfitFill, OutfitBuild, OutfitBuilt, OutfitFree, FitPart, PartSlots, SlotParts, ModelInfo, LookKey, LookFile, PutOn,
+    KitHasTag, OutfitOf, KitOf, SetListOf, SetOf, UnlockFind, ItemOfId, VestOff, Strip, MakeText,
+    EyeTake, SetLabel, FindChild, FindItem, RoomInSlot, SlotLimit, SlotPending,
     WeaponOf,
     MenuLayout, MenuEvent, MenuButtons,
-    BoneIndex, EvalPose, ParentOf, SkeletonOf, HandleOf,
-    PedsNear
+    BoneIndex, EvalPose, ParentOf, SkeletonOf, HandleOf, BoneCheck,
+    PedsNear,
+    Native
 };
 uint64_t pc_money_call(PcCall which);
 uint64_t pc_money_player();
