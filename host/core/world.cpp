@@ -147,9 +147,14 @@ uint32_t world_entity(const WorldRef& who) {
     return object ? at<uint32_t>(object + kEntityNumber) : kNobody;
 }
 uint64_t world_object(const WorldRef& who, uint32_t what) {
+    constexpr uint64_t kReach = 512ull << 20;
+    const auto near_game = [](uint64_t p) { return pointer(p) && p - g_game.entity_object + kReach < 2 * kReach; };
     const uint64_t object = object_of(who);
     if (!object) return 0;
-    const uint64_t is = at<uint64_t>(at<uint64_t>(object) + kIsClass);
+    const uint64_t vt = at<uint64_t>(object);
+    if ((vt & 7) || !near_game(vt)) return 0;
+    const uint64_t is = at<uint64_t>(vt + kIsClass);
+    if (!near_game(is)) return 0;
     return fn<bool(uint64_t, uint32_t)>(is)(object, what) ? object : 0;
 }
 uint32_t world_vehicle(const WorldRef& who) {
