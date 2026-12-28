@@ -6,6 +6,7 @@
 
 #include "../../host/core/game_clock.h"
 #include "../../host/core/native_bridge.h"
+#include "../../host/core/tick.h"
 #include "host_api.h"
 #include "../win32/pcimage.h"
 #include "pc_menu.h"
@@ -119,6 +120,7 @@ Thread* make_thread() {
         t->used = true;
         t->id = 0x1000 + 4 * static_cast<uint32_t>(i);
         t->teb.self = reinterpret_cast<uint64_t>(&t->teb);
+        t->teb.process_id = process_id();
         t->teb.thread_id = t->id;
         t->teb.stack_base = ~0ull;
         t->teb.tls = t->tls;
@@ -143,6 +145,8 @@ void free_tls(Thread* t) {
 void finish(Thread* t) {
     tell_images(kDetach);
     free_tls(t);
+    t->teb.stack_limit = 0;
+    t->teb.stack_base = ~0ull;
     t->done = true;
     if (t->closed) t->used = false;
 }
@@ -155,6 +159,10 @@ void run_thread() {
     Thread* const t = g_waiting[g_first];
     g_first = (g_first + 1) % kThreads;
     g_waiting_count--;
+    constexpr uint64_t kFiberStack = kScriptStackBig - (16u << 10);
+    const uint64_t top = (reinterpret_cast<uint64_t>(&t) + 15u) & ~uint64_t{15};
+    t->teb.stack_base = top;
+    t->teb.stack_limit = top > kFiberStack ? top - kFiberStack : 0;
     if (!thread_enter(t)) return;
     if (!__builtin_setjmp(g_back[slot_of(t)])) {
         tell_images(kAttach);
@@ -182,7 +190,7 @@ bool skip_wait(const Thread* me, bool yielded) {
 
 Thread* g_visitor;
 uint8_t* g_visit_stack;
-constexpr size_t kVisitStack = 512 * 1024;
+constexpr size_t kVisitStack = kScriptStackBig;
 struct Visit { void (*work)(void*); void* user; bool done; void *back, *stack; } g_visit;
 bool visiting() { return g_visitor && g_now == g_visitor; }
 [[noreturn]] void visit_ends(bool done) {
@@ -199,6 +207,8 @@ void visit(void*) {
     if (!g_visit_stack) g_visit_stack = static_cast<uint8_t*>(malloc(kVisitStack));
     uint64_t before = 0;
     if (!g_visitor || !g_visit_stack || !g_sysarch || g_sysarch(130, &before)) return;
+    g_visitor->teb.stack_limit = reinterpret_cast<uint64_t>(g_visit_stack);
+    g_visitor->teb.stack_base = reinterpret_cast<uint64_t>(g_visit_stack) + kVisitStack;
     Thread* const had = g_now;
     const uint64_t entered = g_entered;
     if (thread_enter(g_visitor)) {
@@ -261,6 +271,19 @@ Thread* thread_create(MsFn<uint32_t, void*> start, void* arg) {
     free_tls(t);
     t->used = false;
     return nullptr;
+}
+
+void thread_stack_limits(uint64_t* low, uint64_t* high) {
+    const Thread* const t = thread_now();
+    uint64_t lo = t ? t->teb.stack_limit : 0;
+    uint64_t hi = t ? t->teb.stack_base : 0;
+    if (!lo || !hi || hi == ~0ull || lo >= hi) {
+        const uint64_t sp = reinterpret_cast<uint64_t>(&low) & ~uint64_t{0xfff};
+        lo = sp > (128u << 10) ? sp - (128u << 10) : 0x10000;
+        hi = sp + (32u << 10);
+    }
+    if (low) *low = lo;
+    if (high) *high = hi;
 }
 
 void thread_exit(uint32_t code) {

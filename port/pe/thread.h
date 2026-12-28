@@ -46,6 +46,7 @@ Thread* thread_now();
 Thread* thread_game();
 bool thread_enter(Thread* t);
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg);
+void thread_stack_limits(uint64_t* low, uint64_t* high);
 
 constexpr uint32_t kSkipMost = 10 * 60 * 1000;
 uint32_t clock_ms();

@@ -16,7 +16,8 @@ namespace pe {
 void logf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 namespace {
 
-struct Context { uint64_t table; uint8_t rest[0xF8]; };
+struct Context { uint64_t table; uint64_t pad[3]; uint64_t root; uint8_t rest[0xD8]; };
+static_assert(offsetof(Context, root) == 0x20 && sizeof(Context) == 0x100, "contexto");
 struct Heap { uint8_t unknown[0x1610]; uint64_t slots; uint32_t pad, stride; uint8_t rest[0x100]; };
 struct Block { uint8_t unknown[0x1470]; uint64_t heap, context; uint8_t rest[0x100]; };
 static_assert(offsetof(Heap, slots) == 0x1610 && offsetof(Heap, stride) == 0x161C, "monton");
@@ -120,6 +121,7 @@ uint64_t program(uint64_t) {
     while (clock_stands_in())
         if (!thread_yield(0)) return 0;
     const uint64_t real = script_program();
+    if (real) g_context.root = real;
     if (!real || place() < 0 || spawn_slots_free() == 0) return 0;
     return view_of(real);
 }
@@ -147,6 +149,7 @@ void unpin(uint64_t* holder, uint64_t) {
 }
 
 void pc_script_frame() {
+    if (const uint64_t real = script_program()) g_context.root = real;
     for (int i = 0; i < kHeld; i++)
         if (g_held[i].used && g_held[i].job.table) look(i);
 }

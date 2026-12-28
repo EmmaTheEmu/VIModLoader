@@ -64,6 +64,12 @@ static int is_useless(const char* s) {
     return name_in(s, kEnds, sizeof kEnds / sizeof kEnds[0]) || is_pack_part(s);
 }
 static int is_dll_name(const char* name) { return name_ends(name, ".asi") || name_ends(name, ".dll"); }
+static int is_builtin_dll(const char* name) {
+    static const char* const kBuiltins[] = {"ViceHook.dll", "vise_core.dll", "UiKit.dll"};
+    for (size_t i = 0; i < sizeof kBuiltins / sizeof kBuiltins[0]; i++)
+        if (!strcasecmp(name, kBuiltins[i])) return 1;
+    return 0;
+}
 static const char* package_dll(const char* name) {
     const char* const id = !strncasecmp(name, "packages/", 9) ? strchr(name + 9, '/') : 0;
     return id && !strncasecmp(id, "/plugins/", 9) ? id + 9 : 0;
@@ -97,18 +103,20 @@ static void mods_note(struct ModSet* s, const char* path, const char* name, cons
 static int is_folder(const char* path) { struct stat st; return !stat(path, &st) && S_ISDIR(st.st_mode); }
 static int is_root_name(const char* s) { return !strcasecmp(s, "mods") || !strcasecmp(s, "plugins") || !strcasecmp(s, "scripts") || !strcasecmp(s, "packages"); }
 
-static int mods_any(const char* folder) {
+static int mods_any_in(const char* folder, int top) {
     char inner[1100];
     DIR* const d = opendir(folder);
     int any = 0;
     for (const struct dirent* e; d && !any && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
         snprintf(inner, sizeof inner, "%s/%s", folder, e->d_name);
-        any = strcasecmp(e->d_name, "mods") || mods_any(inner);
+        if (top && !strcasecmp(e->d_name, "rpf") && is_folder(inner)) continue;
+        any = strcasecmp(e->d_name, "mods") || mods_any_in(inner, 0);
     }
     if (d) closedir(d);
     return any;
 }
+static int mods_any(const char* folder) { return mods_any_in(folder, 1); }
 
 static int by_name(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
 
@@ -175,6 +183,7 @@ static void mods_add(struct ModSet* s, const char* folder) {
         struct stat st;
         snprintf(path, sizeof path, "%s/%s", folder, names[i]);
         if (stat(path, &st)) { s->skipped++; continue; }
+        if (S_ISDIR(st.st_mode) && !strcasecmp(names[i], "rpf")) continue;
         if (S_ISDIR(st.st_mode) && !is_root_name(names[i]) && is_mod_folder(path)) { mods_walk(s, path, "", 1); continue; }
         if (S_ISDIR(st.st_mode)) {
             snprintf(name, sizeof name, "%s%s/", is_root_name(names[i]) ? "" : "mods/", names[i]);
@@ -201,6 +210,8 @@ static int by_size(const void* a, const void* b) {
 }
 
 static void mods_dll(struct ModSet* s, struct ModFile* f) {
+    const char* const leaf = strrchr(f->name, '/');
+    if (leaf && is_builtin_dll(leaf + 1)) { printf("mods: %s ya viene integrada\n", f->name); f->where = MOD_OUT; return; }
     static uint8_t head[PE_HEAD_MAX];
     const int fd = open(f->path, O_RDONLY);
     const ssize_t n = fd >= 0 ? read(fd, head, sizeof head) : -1;
@@ -365,7 +376,7 @@ static void mods_share(struct ModSet* s) {
     mods_choose(s);
     for (int i = 0; i < s->count; i++) {
         struct ModFile* const f = &s->list[i];
-        if (is_mod_file(f->name) && f->where != MOD_OUT) f->asks = file_says(f->path, "createTexture") || file_says(f->path, "vise.ui.draw_image"), s->wants_images |= f->asks;
+        if (is_mod_file(f->name) && f->where != MOD_OUT) f->asks = file_says(f->path, "createTexture") || file_says(f->path, "uiCreateTexture") || file_says(f->path, "vise.ui.draw_image"), s->wants_images |= f->asks;
     }
     for (int i = 0; i < s->count; i++) {
         struct ModFile* const f = &s->list[i];

@@ -68,11 +68,12 @@ void drop(VfsFile* f) {
 }
 bool never_written(const VfsFile* f) { return !f->data && !f->removed; }
 
-VfsFile* grow(VfsFile* f, size_t size, size_t room) {
+VfsFile* grow(VfsFile* f, size_t size, size_t room, bool preserve) {
     if (size <= f->capacity && f->capacity) return begin(f), f;
     char* const p = room > size && room >> 32 == 0 ? static_cast<char*>(malloc(room)) : nullptr;
     if (!p) return nullptr;
-    if (f->size) memcpy(p, f->data, f->size);
+    const size_t copy = preserve ? (f->size < room ? f->size : room) : 0;
+    if (copy) memcpy(p, f->data, copy);
     char* const old = f->capacity ? f->data : nullptr;
     begin(f);
     f->data = p;
@@ -82,15 +83,11 @@ VfsFile* grow(VfsFile* f, size_t size, size_t room) {
 }
 
 bool store(VfsFile* f, const void* data, size_t size) {
-    const uint32_t before = f->size;
-    begin(f);
-    if (size > f->capacity) f->size = 0;
-    if (!grow(f, size, size + size / 2 + 64)) {
-        f->size = before, ready(f);
+    if (!grow(f, size, size + size / 2 + 64, false)) {
         if (never_written(f)) drop(f);
         return false;
     }
-    memcpy(f->data, data, size);
+    if (size) memcpy(f->data, data, size);
     f->size = static_cast<uint32_t>(size);
     f->removed = 0;
     touched(f);
@@ -161,7 +158,7 @@ VfsFile* with_room(const char* path, size_t size) {
     }
     if (!f) return nullptr;
     if (f->removed) f->size = 0, f->removed = 0;
-    if (grow(f, size, (size > f->size ? size : f->size) * 3 / 2 + 64)) return f;
+    if (grow(f, size, (size > f->size ? size : f->size) * 3 / 2 + 64, true)) return f;
     if (never_written(f)) drop(f);
     return nullptr;
 }

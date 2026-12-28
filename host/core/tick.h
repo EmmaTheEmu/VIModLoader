@@ -7,7 +7,7 @@ namespace vp {
 constexpr size_t kQueueCap = 64;
 constexpr uint32_t kFallbackHz = 60;
 constexpr size_t kScriptStackSize = 256 * 1024;
-constexpr size_t kScriptStackBig = 512 * 1024;
+constexpr size_t kScriptStackBig = 256 * 1024;
 constexpr int kMaxScripts = 32;
 constexpr uint32_t kStallFrames = 5;
 

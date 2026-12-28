@@ -135,16 +135,56 @@ void full_path(const Module& m, char* out) {
     strcpy(out, m.windows ? "C:\\Windows\\System32\\" : kGameDir);
     strcat(out, m.path);
 }
-uint32_t GetModuleFileNameW(void* handle, wchar_t* out, uint32_t cap) {
-    const Module* const m = handle ? module_at(handle) : &g_modules[0];
-    if (!m || cap == 0) return set_error(kErrBadHandle), 0;
+const Module* module_or_exe(void* handle) { return handle ? module_at(handle) : &g_modules[0]; }
+template <class Char>
+uint32_t copy_ascii(const char* src, Char* out, uint32_t cap, bool* truncated) {
+    uint32_t n = 0;
+    for (; src[n] && n + 1 < cap; n++) out[n] = static_cast<Char>(static_cast<uint8_t>(src[n]));
+    out[n] = 0;
+    if (truncated) *truncated = src[n] != 0;
+    return n;
+}
+template <class Char>
+uint32_t module_file_name(void* handle, Char* out, uint32_t cap) {
+    const Module* const m = module_or_exe(handle);
+    if (!m || !out || cap == 0) return set_error(kErrBadHandle), 0;
     char path[kPathMax];
     full_path(*m, path);
-    uint32_t n = 0;
-    for (; path[n] && n + 1 < cap; n++) out[n] = static_cast<wchar_t>(path[n]);
-    out[n] = 0;
-    set_error(path[n] ? kErrTooSmall : kErrNone);
-    return path[n] ? cap : n;
+    bool truncated = false;
+    const uint32_t n = copy_ascii(path, out, cap, &truncated);
+    set_error(truncated ? kErrTooSmall : kErrNone);
+    return truncated ? cap : n;
+}
+uint32_t GetModuleFileNameW(void* handle, wchar_t* out, uint32_t cap) { return module_file_name(handle, out, cap); }
+uint32_t GetModuleFileNameA(void* handle, char* out, uint32_t cap) { return module_file_name(handle, out, cap); }
+struct ModuleInfo { void* base; uint32_t size; void* entry; };
+static_assert(sizeof(ModuleInfo) == 24, "MODULEINFO");
+int enum_modules(void** out, uint32_t cb, uint32_t* needed, const void* caller) {
+    if (!needed) return answer(false, kErrBadParameter);
+    const int fit = out ? static_cast<int>(cb / sizeof(void*)) : 0;
+    int shown = 0;
+    for (int i = 0; i < g_module_count; i++) {
+        if (hidden(g_modules[i], caller)) continue;
+        if (shown < fit) out[shown] = g_modules[i].base;
+        shown++;
+    }
+    *needed = static_cast<uint32_t>(shown) * sizeof(void*);
+    return 1;
+}
+VP_MS int K32EnumProcessModules(void*, void** out, uint32_t cb, uint32_t* needed) {
+    return enum_modules(out, cb, needed, __builtin_return_address(0));
+}
+int K32GetModuleInformation(void*, void* mod, ModuleInfo* out, uint32_t cb) {
+    const Module* const m = module_or_exe(mod);
+    if (!m || !out || cb < sizeof(ModuleInfo)) return answer(false, kErrBadParameter);
+    *out = {m->base, static_cast<uint32_t>(m->size), m->image ? m->image->entry : nullptr};
+    return 1;
+}
+uint32_t K32GetModuleBaseNameW(void*, void* mod, wchar_t* out, uint32_t cap) {
+    const Module* const m = module_or_exe(mod);
+    if (!m || !out || cap == 0) return set_error(kErrBadHandle), 0;
+    set_error(kErrNone);
+    return copy_ascii(m->name, out, cap, nullptr);
 }
 
 struct Snapshot : Object { int next; };
@@ -171,7 +211,7 @@ int next_module(void* h, ModuleEntry* out, const void* caller) {
     full_path(m, path);
     memset(out, 0, sizeof *out);
     out->size = sizeof *out;
-    out->process = 1;
+    out->process = process_id();
     out->base = m.base;
     out->handle = m.base;
     out->base_size = static_cast<uint32_t>(m.size);
@@ -345,9 +385,14 @@ void* RtlPcToFileHeader(void* pc, void** base) {
 const Row kRows[] = {
     VP_ROW(VirtualAlloc), VP_ROW(VirtualFree), VP_ROW(VirtualProtect), VP_ROW(FlushInstructionCache), VP_ROW(RtlPcToFileHeader),
 #define ROW_MS(f) {#f, reinterpret_cast<void*>(&f)}
+#define ROW_MS_AS(name, f) {name, reinterpret_cast<void*>(&f)}
     ROW_MS(GetModuleHandleA), ROW_MS(GetModuleHandleW), ROW_MS(GetModuleHandleExA), ROW_MS(GetModuleHandleExW),
     ROW_MS(LoadLibraryA), ROW_MS(LoadLibraryW), ROW_MS(LoadLibraryExW), ROW_MS(LoadLibraryExA), VP_ROW(FreeLibrary), VP_ROW(DisableThreadLibraryCalls),
-    VP_ROW(GetProcAddress), VP_ROW(GetModuleFileNameW), VP_ROW(CreateToolhelp32Snapshot), ROW_MS(Module32FirstW),
+    VP_ROW(GetProcAddress), VP_ROW(GetModuleFileNameW), VP_ROW(GetModuleFileNameA),
+    ROW_MS(K32EnumProcessModules), ROW_MS_AS("EnumProcessModules", K32EnumProcessModules),
+    VP_ROW(K32GetModuleInformation), VP_ROW_AS("GetModuleInformation", K32GetModuleInformation),
+    VP_ROW(K32GetModuleBaseNameW), VP_ROW_AS("GetModuleBaseNameW", K32GetModuleBaseNameW),
+    VP_ROW(CreateToolhelp32Snapshot), ROW_MS(Module32FirstW),
     ROW_MS(Module32NextW), VP_ROW(ReadProcessMemory), VP_ROW(WriteProcessMemory), VP_ROW(VirtualQuery), VP_ROW(NtQueryVirtualMemory),
     VP_ROW(K32QueryWorkingSetEx), VP_ROW_AS("QueryWorkingSetEx", K32QueryWorkingSetEx),
 };
@@ -445,7 +490,9 @@ void* resolve_import(const char* dll, const char* name, uint32_t ordinal) {
         return missing_stub(dll, "(por numero)");
     }
     if (void* const fn = find_windows(name)) return fn;
-    if (void* const fn = find_row(*vicehook_table(), name)) return fn;
+    for (int i = 0; i < g_module_count; i++)
+        if (g_modules[i].table && g_modules[i].table != vise_core_table())
+            if (void* const fn = find_row(*g_modules[i].table, name)) return fn;
     return missing_stub(dll, name);
 }
 

@@ -213,14 +213,86 @@ uint8_t TryAcquireSRWLockExclusive(uint64_t* lock) { return *lock ? 0 : (*lock =
 uint8_t TryAcquireSRWLockShared(uint64_t* lock) { return *lock & 1 ? 0 : (*lock += 2, 1); }
 void zero_word(uint64_t* word) { *word = 0; }
 
-bool once_settled(void* at) { return *static_cast<volatile uint64_t*>(at) != 1; }
+constexpr uint32_t kOnceCheckOnly = 1, kOnceAsync = 2, kOnceInitFailed = 4, kErrGenFailure = 31;
+constexpr uint64_t kOncePending = 1, kOnceDone = 2, kOnceMask = 3;
+bool once_settled(void* at) { return *static_cast<volatile uint64_t*>(at) != kOncePending; }
+int InitOnceBeginInitialize(uint64_t* once, uint32_t flags, int* pending, void** context) {
+    if (!once || !pending) return answer(false, kErrBadParameter);
+    if ((flags & ~(kOnceCheckOnly | kOnceAsync)) || ((flags & kOnceCheckOnly) && (flags & kOnceAsync)))
+        return answer(false, kErrBadParameter);
+    if (!(flags & (kOnceCheckOnly | kOnceAsync))) {
+        while (*once == kOncePending)
+            if (!thread_wait(&once_settled, once, kForever)) return *pending = 0, answer(false, kErrAccess);
+    }
+    if ((*once & kOnceMask) == kOnceDone) {
+        *pending = 0;
+        if (context) *context = reinterpret_cast<void*>(*once & ~kOnceMask);
+        return 1;
+    }
+    if (flags & kOnceCheckOnly) return *pending = 0, answer(false, kErrGenFailure);
+    if (!(flags & kOnceAsync)) {
+        if (*once != 0) return *pending = 0, answer(false, kErrAccess);
+        *once = kOncePending;
+    }
+    *pending = 1;
+    return 1;
+}
+int InitOnceComplete(uint64_t* once, uint32_t flags, void* context) {
+    if (!once || (flags & ~(kOnceAsync | kOnceInitFailed))) return answer(false, kErrBadParameter);
+    if (flags & kOnceInitFailed) {
+        if (!(flags & kOnceAsync) && *once == kOncePending) *once = 0;
+        return 1;
+    }
+    const uint64_t bits = reinterpret_cast<uint64_t>(context);
+    if ((bits & kOnceMask) != 0 || (*once & kOnceMask) == kOnceDone) return answer(false, kErrBadParameter);
+    *once = bits | kOnceDone;
+    return 1;
+}
 int InitOnceExecuteOnce(uint64_t* once, MsFn<int, uint64_t*, void*, void**> fn, void* given, void** context) {
-    if (*once == 1) thread_wait(&once_settled, once, kForever);
-    if (*once == 2) return 1;
-    *once = 1;
-    const bool ok = fn(once, given, context) != 0;
-    *once = ok ? 2 : 0;
-    return ok;
+    if (!fn) return answer(false, kErrBadParameter);
+    int pending = 0;
+    if (!InitOnceBeginInitialize(once, 0, &pending, context)) return 0;
+    if (!pending) return 1;
+    void* ctx = nullptr;
+    const bool ok = fn(once, given, &ctx) != 0;
+    if (ok && InitOnceComplete(once, 0, ctx)) {
+        if (context) *context = ctx;
+        return 1;
+    }
+    InitOnceComplete(once, kOnceInitFailed, nullptr);
+    return 0;
+}
+void GetCurrentThreadStackLimits(uint64_t* low, uint64_t* high) { thread_stack_limits(low, high); }
+
+struct PoolWork { MsFn<void, void*, void*> fn; void* ctx; };
+constexpr int kPoolQueue = 32;
+PoolWork g_pool_queue[kPoolQueue];
+int g_pool_head, g_pool_count;
+Thread* g_pool_worker;
+VP_MS uint32_t pool_run(void*) {
+    while (g_pool_count > 0) {
+        const PoolWork w = g_pool_queue[g_pool_head];
+        g_pool_head = (g_pool_head + 1) % kPoolQueue;
+        g_pool_count--;
+        if (w.fn) w.fn(nullptr, w.ctx);
+        thread_breathe();
+    }
+    g_pool_worker = nullptr;
+    thread_now()->closed = true;
+    return 0;
+}
+int TrySubmitThreadpoolCallback(MsFn<void, void*, void*> fn, void* ctx, void*) {
+    if (!fn) return answer(false, kErrBadParameter);
+    if (g_pool_worker && g_pool_worker->done) g_pool_worker->used = false, g_pool_worker = nullptr;
+    if (g_pool_count >= kPoolQueue) return answer(false, kErrNoMemory);
+    const int tail = (g_pool_head + g_pool_count) % kPoolQueue;
+    g_pool_queue[tail] = {fn, ctx};
+    g_pool_count++;
+    if (!g_pool_worker) {
+        g_pool_worker = thread_create(&pool_run, nullptr);
+        if (!g_pool_worker) return g_pool_count--, answer(false, kErrAccess);
+    }
+    return 1;
 }
 
 struct Critical { void* debug; int32_t locks, depth; uint64_t owner; void* semaphore; uint64_t spins; };
@@ -281,7 +353,8 @@ const Row kRows[] = {
     VP_ROW(FlsSetValue), VP_ROW(FlsGetValue), VP_ROW_AS("TlsAlloc", FlsAlloc), VP_ROW_AS("TlsFree", FlsFree),
     VP_ROW_AS("TlsSetValue", FlsSetValue), VP_ROW_AS("TlsGetValue", FlsGetValue), VP_ROW(InitializeSListHead),
     VP_ROW(InterlockedFlushSList), VP_ROW(AcquireSRWLockExclusive), VP_ROW(ReleaseSRWLockExclusive), VP_ROW(TryAcquireSRWLockExclusive), VP_ROW(TryAcquireSRWLockShared), VP_ROW_AS("InitializeSRWLock", zero_word),
-    VP_ROW_AS("InitializeConditionVariable", zero_word), VP_ROW_AS("InitOnceInitialize", zero_word), VP_ROW(InitOnceExecuteOnce), VP_ROW(CreateEventA),
+    VP_ROW_AS("InitializeConditionVariable", zero_word), VP_ROW_AS("InitOnceInitialize", zero_word), VP_ROW(InitOnceExecuteOnce), VP_ROW(InitOnceBeginInitialize), VP_ROW(InitOnceComplete),
+    VP_ROW(GetCurrentThreadStackLimits), VP_ROW(TrySubmitThreadpoolCallback), VP_ROW(CreateEventA),
     VP_ROW(AcquireSRWLockShared), VP_ROW(ReleaseSRWLockShared), VP_ROW_AS("SuspendThread", no_thread), VP_ROW_AS("ResumeThread", no_thread),
     VP_ROW(InitializeCriticalSection), VP_ROW(InitializeCriticalSectionAndSpinCount), VP_ROW(InitializeCriticalSectionEx),
     VP_ROW(EnterCriticalSection), VP_ROW(TryEnterCriticalSection), VP_ROW(LeaveCriticalSection), VP_ROW(DeleteCriticalSection),

@@ -53,7 +53,7 @@ struct Module {
     const uint8_t* file = nullptr;
     size_t file_size = 0;
 };
-constexpr int kModules = 32;
+constexpr int kModules = 48;
 bool module_add(const Module& m);
 const Module* module_find(const char* name);
 const Module* module_at(const void* address);
@@ -69,6 +69,11 @@ constexpr char kGameDir[] = "C:\\VicePort\\";
 constexpr size_t kPathMax = 260;
 bool local_path(const wchar_t* path, char* out, size_t cap);
 
+uint32_t process_id();
+void* window_foreground();
+char vk_to_ascii(uint32_t vk, bool upper);
+constexpr float kCoordFar = 1e6f;
+template <class... F> inline bool sane_coords(F... v) { return ((v > -kCoordFar && v < kCoordFar) && ...); }
 const Table* kernel_table();
 const Table* sync_table();
 const Table* file_table();
@@ -82,6 +87,7 @@ const Table* ini_table();
 const Table* map_table();
 const Table* hash_table();
 const Table* absent_table();
+const Table* uikit_table();
 const Table* crt_table();
 const Table* misc_table();
 const Table* text_table();
