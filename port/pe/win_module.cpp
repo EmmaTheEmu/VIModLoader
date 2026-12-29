@@ -1,3 +1,5 @@
+// VIModLoader. Copyright (C) 2026 flashierpeak. GPL-3.0: see LICENSE.
+// https://github.com/flashierpeak/VIModLoader
 #include "host_api.h"
 #include "pc_world.h"
 #include "pc_menu.h"

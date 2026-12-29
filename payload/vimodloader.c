@@ -1,3 +1,5 @@
+// VIModLoader. Copyright (C) 2026 flashierpeak. GPL-3.0: see LICENSE.
+// https://github.com/flashierpeak/VIModLoader
 #define VIMODLOADER "beta 0.35"
 #define MODS_FOLDER "GTAVI-MODS"
 #define MODS_HOME "/data/" MODS_FOLDER

@@ -1,3 +1,5 @@
+// VIModLoader. Copyright (C) 2026 flashierpeak. GPL-3.0: see LICENSE.
+// https://github.com/flashierpeak/VIModLoader
 #include "keys.h"
 
 #include "controls.h"

@@ -317,4 +317,12 @@ VIModLoader es gratis y lo seguirá siendo. Si te gusta y quieres ayudar, puedes
 - Si un mod dejó de funcionar, prueba **Reset** en la página de VIModLoader, dentro de **Delete**. Lo que guardan los mods está en `/data/viceport/saves`.
 - Para cambiar de cargador, **reinicia antes la consola**.
 
-Cómo compilarlo está en el [README en inglés](README.md#build-it-yourself). Licencia GPL-3.0: [LICENSE](LICENSE) y [THIRD-PARTY.md](THIRD-PARTY.md). Sin relación con Rockstar Games, Take-Two ni Sony.
+Cómo compilarlo está en el [README en inglés](README.md#build-it-yourself).
+
+## Licencia
+
+Copyright (C) 2026 [flashierpeak](https://github.com/flashierpeak), autor de VIModLoader. El repositorio original es <https://github.com/flashierpeak/VIModLoader>.
+
+Puedes usarlo, cambiarlo y compartirlo según la GPL-3.0. Si compartes tu propia versión, la licencia pide conservar los avisos de autoría, decir qué has cambiado y dar su código con la misma licencia. Y, por favor, enlaza el repositorio original.
+
+Licencia GPL-3.0: [LICENSE](LICENSE) y [THIRD-PARTY.md](THIRD-PARTY.md). Sin relación con Rockstar Games, Take-Two ni Sony.

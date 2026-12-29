@@ -8,7 +8,7 @@
 > [!WARNING]
 > **This is a beta. Expect graphical issues, bugs and crashes.**
 > - The game can close without warning. **Save first**, and keep a backup of your saves.
-> - The console can shut down (kernel panic), mostly when you send the loader. It has started again normally every time so far, but you do this at your own risk.
+> - The console can shut down (kernel panic).
 > - Single player only. Do not go online with mods.
 
 ## What's new in beta 0.35
@@ -336,5 +336,9 @@ The result is in `out/consola/vimodloader/`. If LLVM is not where Homebrew puts 
 | `game/` | addresses of each supported game version |
 
 ## Licence
+
+Copyright (C) 2026 [flashierpeak](https://github.com/flashierpeak), author of VIModLoader. The original repository is <https://github.com/flashierpeak/VIModLoader>.
+
+You can use, change and share it under the GPL-3.0. If you share your own version, the licence asks you to keep the copyright notices, say what you changed and share its source code under the same licence. Please also link to the original repository.
 
 GPL-3.0: see [LICENSE](LICENSE). What comes from others is in [THIRD-PARTY.md](THIRD-PARTY.md). No game files are included. Not affiliated with Rockstar Games, Take-Two or Sony.

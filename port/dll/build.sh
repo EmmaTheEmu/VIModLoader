@@ -20,7 +20,7 @@ done > "$OUT/letters.S"
 $CLANG --target=x86_64-unknown-freebsd -c "$OUT/letters.S" -o "$P/p_letters.o"
 
 PORT_FLAGS="$(echo "$PORT_FLAGS" | sed 's/x86_64-sie-ps5/x86_64-unknown-freebsd/; s/-fvisibility-nodllstorageclass=hidden//') \
- -msse4.1 -fshort-wchar -fdeclspec -I$VP/port/win32 -I$VP/port/pe -I$GAME -Wall -Wextra -DVP_DLL_ROOM=$DLL_ROOM"
+ -msse4.1 -fshort-wchar -fdeclspec -I$VP/ref/vise/sdk/include -I$VP/ref/vise/core/include -I$VP/port/win32 -I$VP/port/pe -I$GAME -Wall -Wextra -DVP_DLL_ROOM=$DLL_ROOM"
 for f in "$VP"/port/pe/*.cpp; do
   case "$f" in */._*) continue;; esac
   quick=; case "$f" in */win_gdiplus.cpp) quick=-O2;; esac
