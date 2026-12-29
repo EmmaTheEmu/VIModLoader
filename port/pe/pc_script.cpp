@@ -74,7 +74,7 @@ struct Held {
     ScriptHold job;
     bool used, makes, let_go;
     uint32_t order;
-    uint64_t words[8];
+    alignas(16) uint64_t words[8];
 };
 Held g_held[kHeld];
 uint64_t g_slots[kHeld];

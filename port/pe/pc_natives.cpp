@@ -21,7 +21,6 @@ void nativeInit(uint64_t id);
 
 namespace vp {
 namespace pe {
-void logf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 namespace {
 
 static_assert(offsetof(PcNativeContext, argc) == 0x10 && offsetof(PcNativeContext, room) == 0x14, "contexto de PC");
@@ -32,7 +31,8 @@ volatile uint64_t g_game_home = VP_HOME;
 struct RevNative { uint32_t ps5, pc; };
 RevNative* g_rev_natives;
 int g_rev_count;
-bool g_rev_built;
+uint32_t g_rev_built;
+uint32_t g_rev_lock;
 
 void rev_sift(RevNative* a, int root, int n) {
     while (true) {
@@ -47,25 +47,34 @@ void rev_sift(RevNative* a, int root, int n) {
     }
 }
 void build_rev_natives() {
-    if (g_rev_built) return;
-    g_rev_built = true;
-    if (vp_pc_native_count <= 0) return;
-    g_rev_natives = static_cast<RevNative*>(malloc(sizeof(RevNative) * static_cast<size_t>(vp_pc_native_count)));
-    if (!g_rev_natives) return;
-    const uint64_t home = g_game_home;
-    int n = 0;
-    for (int i = 0; i < vp_pc_native_count; i++) {
-        const uint64_t va = any_native_va(vp_pc_native_id[i]);
-        if (va > home && va - home < 0x100000000ull)
-            g_rev_natives[n++] = {static_cast<uint32_t>(va - home), vp_pc_native_rva[i]};
+    if (__atomic_load_n(&g_rev_built, __ATOMIC_ACQUIRE)) return;
+    const SpinGuard guard(&g_rev_lock);
+    if (!__atomic_load_n(&g_rev_built, __ATOMIC_RELAXED)) {
+        bool ok = true;
+        if (vp_pc_native_count > 0) {
+            auto* const buf = static_cast<RevNative*>(malloc(sizeof(RevNative) * static_cast<size_t>(vp_pc_native_count)));
+            if (buf) {
+                const uint64_t home = g_game_home;
+                int n = 0;
+                for (int i = 0; i < vp_pc_native_count; i++) {
+                    const uint64_t va = any_native_va(vp_pc_native_id[i]);
+                    if (va > home && va - home < 0x100000000ull)
+                        buf[n++] = {static_cast<uint32_t>(va - home), vp_pc_native_rva[i]};
+                }
+                for (int i = n / 2 - 1; i >= 0; i--) rev_sift(buf, i, n);
+                for (int i = n - 1; i > 0; i--) {
+                    const RevNative tmp = buf[0];
+                    buf[0] = buf[i], buf[i] = tmp;
+                    rev_sift(buf, 0, i);
+                }
+                g_rev_natives = buf;
+                g_rev_count = n;
+            } else {
+                ok = false;
+            }
+        }
+        if (ok) __atomic_store_n(&g_rev_built, 1u, __ATOMIC_RELEASE);
     }
-    for (int i = n / 2 - 1; i >= 0; i--) rev_sift(g_rev_natives, i, n);
-    for (int i = n - 1; i > 0; i--) {
-        const RevNative tmp = g_rev_natives[0];
-        g_rev_natives[0] = g_rev_natives[i], g_rev_natives[i] = tmp;
-        rev_sift(g_rev_natives, 0, i);
-    }
-    g_rev_count = n;
 }
 
 void run(const PcNativeContext* c, uint64_t id) {
@@ -95,12 +104,10 @@ void call_orig(PcNativeContext* ctx) {
 template <int I>
 void bridge_ps5(NativeCtx* ctx) {
     const PcWatchBridge& s = g_slots[I];
-    if (s.pc_rva && pc_base()) {
+    if (const uint64_t base = pc_base(); !is_own_ctx(ctx) && s.pc_rva && base && thread_ensure_gs()) {
         pc_script_sync_live();
-        if (thread_ensure_gs()) {
-            reinterpret_cast<MsFn<void, PcNativeContext*>>(pc_base() + s.pc_rva)(reinterpret_cast<PcNativeContext*>(ctx));
-            return;
-        }
+        reinterpret_cast<MsFn<void, PcNativeContext*>>(base + s.pc_rva)(reinterpret_cast<PcNativeContext*>(ctx));
+        return;
     }
     if (const uint64_t fn = s.trampoline())
         reinterpret_cast<void (*)(NativeCtx*)>(fn)(ctx);
@@ -167,7 +174,7 @@ uint64_t pc_native_register(uint32_t pc_rva) {
         if (g_slots[i].pc_rva == pc_rva) return kOrigFns[i];
     if (g_slot_count >= kHookSlots) return 0;
     const int i = g_slot_count++;
-    g_slots[i].init(0, pc_rva, id, kBridgeFns[i], true, nullptr);
+    g_slots[i].init_native(0, pc_rva, id, kBridgeFns[i], nullptr);
     return kOrigFns[i];
 }
 void pc_natives_install(uint64_t image) {
@@ -178,7 +185,7 @@ void pc_natives_frame() {
     if (!base) return;
     for (int i = 0; i < g_slot_count; i++) {
         if (g_slots[i].poll(base))
-            logf("[pe] native de PC +%#x enganchado (id %016llx)", g_slots[i].pc_rva, static_cast<unsigned long long>(g_slots[i].ps5_target));
+            logf("[pe] native de PC +%#x enganchado (id %016llx)", g_slots[i].pc_rva, static_cast<unsigned long long>(g_slots[i].native_id));
     }
 }
 PcNativeStats pc_native_stats() { return g_stats; }

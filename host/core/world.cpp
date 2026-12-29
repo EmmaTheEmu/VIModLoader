@@ -150,12 +150,13 @@ uint32_t world_entity(const WorldRef& who) {
     return object ? at<uint32_t>(object + kEntityNumber) : kNobody;
 }
 uint64_t world_object(const WorldRef& who, uint32_t what) {
+    static_assert(kGameImageSpan > kIsClass + sizeof(uint64_t), "game image span");
     const uint64_t home = g_game_home;
-    const auto in_game = [home](uint64_t p) { return pointer(p) && p >= home && p - home < kGameImageSpan; };
+    const auto in_game = [home](uint64_t p) { return p >= home && p - home < kGameImageSpan; };
     const uint64_t object = object_of(who);
     if (!object) return 0;
     const uint64_t vt = at<uint64_t>(object);
-    if ((vt & 7) || !in_game(vt)) return 0;
+    if ((vt & 7) || vt < home || vt - home > kGameImageSpan - kIsClass - sizeof(uint64_t)) return 0;
     const uint64_t is = at<uint64_t>(vt + kIsClass);
     if (!in_game(is)) return 0;
     return fn<bool(uint64_t, uint32_t)>(is)(object, what) ? object : 0;

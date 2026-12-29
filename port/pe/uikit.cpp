@@ -6,9 +6,8 @@
 #include "../../host/ui/images.h"
 #include "../../host/ui/mask.h"
 #include "../../host/ui/screen.h"
-#include "host_api.h"
+#include "vfs.h"
 #include "vicehook.h"
-#include "win.h"
 
 extern "C" {
 void drawRect(float x, float y, float w, float h, uint32_t rgba);
@@ -27,7 +26,8 @@ namespace {
 
 uint32_t uiVersion() { return 0x010104u; }
 const char* uiVersionString() { return "1.1.4"; }
-void uiFrame() {}
+void noop() {}
+void noop_int(int) {}
 
 void uiDrawRect(float x, float y, float w, float h, uint32_t rgba) {
     if (sane_coords(x, y, w, h) && w > 0.f && h > 0.f) ::drawRect(x, y, w, h, rgba);
@@ -65,7 +65,10 @@ void uiDrawLine(float x1, float y1, float x2, float y2, float thickness, uint32_
     if (sane_coords(x1, y1, x2, y2, thickness)) ::drawLine(x1, y1, x2, y2, thickness, rgba);
 }
 void uiDrawPolygon(const float* xy, int points, uint32_t rgba) {
-    if (xy && points >= 3) ::drawPoly(xy, points, rgba);
+    if (!xy || points < 3 || points > 4096) return;
+    for (int i = 0; i < points; i++)
+        if (!sane_coords(xy[i * 2], xy[i * 2 + 1])) return;
+    ::drawPoly(xy, points, rgba);
 }
 void uiDrawShadow(float x, float y, float w, float h, float radius, float blur, uint32_t rgba) {
     if (!sane_coords(x, y, w, h, radius, blur) || w <= 0.f || h <= 0.f || !(rgba & 0xffu)) return;
@@ -101,32 +104,30 @@ void uiDrawTextOutline(const char* utf8, float x, float y, float size, float out
     draw_styled_text(utf8, x, y, size, fill, align, 0.f, outline > 0.f ? outline : 0.f, outline_rgba);
 }
 void uiPushTransform(float, float, float, float) {}
-void uiPopTransform() {}
-void uiPushClip(float x, float y, float w, float h, float) {
-    if (sane_coords(x, y, w, h)) ui::clip_begin(x, y, w, h);
-}
-void uiPopClip() { ui::clip_end(); }
+void uiPushClip(float x, float y, float w, float h, float) { ui::clip_begin(x, y, w, h); }
 
 int uiCreateTexture(const char* utf8_path) {
     if (!utf8_path || !*utf8_path) return -1;
     while (utf8_path[0] == '.' && (utf8_path[1] == '/' || utf8_path[1] == '\\')) utf8_path += 2;
     if (!*utf8_path) return -1;
-    char prefixed[kPathMax];
-    const char* src = utf8_path;
+    wchar_t wide[kPathMax];
+    char local[kPathMax];
+    const auto to_local = [&](const char* src) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, src, -1, wide, static_cast<int>(kPathMax));
+        return wlen > 0 && local_path(wide, local, sizeof local);
+    };
     const bool absolute = utf8_path[0] == '/' || utf8_path[0] == '\\' || (utf8_path[0] && utf8_path[1] == ':');
     const bool has_mods = !strncasecmp(utf8_path, "mods/", 5) || !strncasecmp(utf8_path, "mods\\", 5);
     if (!absolute && !has_mods) {
+        VfsStat st;
+        if (to_local(utf8_path) && vfs_stat(local, &st)) return ::createTexture(local);
+        char prefixed[kPathMax];
         const int n = snprintf(prefixed, sizeof prefixed, "mods\\%s", utf8_path);
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof prefixed) return -1;
-        src = prefixed;
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof prefixed || !to_local(prefixed)) return -1;
+        return ::createTexture(local);
     }
-    wchar_t wide[kPathMax];
-    char local[kPathMax];
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, src, -1, wide, static_cast<int>(kPathMax));
-    if (wlen <= 0 || wlen > static_cast<int>(kPathMax) || !local_path(wide, local, sizeof local)) return -1;
-    return ::createTexture(local);
+    return to_local(utf8_path) ? ::createTexture(local) : -1;
 }
-void uiFreeTexture(int) {}
 void uiDrawImage(int texture, float x, float y, float w, float h, float opacity) {
     if (texture < 0 || !sane_coords(x, y, w, h, opacity) || w <= 0.f) return;
     if (h <= 0.f) {
@@ -151,10 +152,7 @@ void uiGetOverlaySize(int* width, int* height) {
     if (width) *width = static_cast<int>(s.w ? s.w : 1920);
     if (height) *height = static_cast<int>(s.h ? s.h : 1080);
 }
-void* uiOverlayWindow() { return window_foreground(); }
 
-void uiBlockGameInput(uint32_t what) { ::blockGameInput(what); }
-void uiBlockGameKey(int) {}
 int uiKeyDown(int vk) { return vk > 0 && vk < 256 && (host_key(static_cast<uint32_t>(vk)) & 0x8000) ? 1 : 0; }
 void uiBlockGamePad(uint32_t buttons) { if (buttons) ::blockGameInput(2); }
 VP_MS int uiGetPadState(void* out) {
@@ -203,15 +201,15 @@ int uiMenuRegister(const char* name, uint32_t flags) {
 int uiMenuOpen(int id) {
     Menu* const m = menu_by_id(id);
     if (!m) return 0;
-    if (g_stack_count > 0 && g_stack[g_stack_count - 1] != id) {
-        Menu* const top = menu_by_id(g_stack[g_stack_count - 1]);
-        if (top && ((top->flags & kMenuExclusive) || ((top->flags & kMenuMutex) && (m->flags & kMenuMutex)))) {
-            snprintf(top->notice, sizeof top->notice, "Close %s first to open %s", top->name, m->name);
+    for (int i = g_stack_count - 1; i >= 0; i--) {
+        if (g_stack[i] == id) continue;
+        Menu* const other = menu_by_id(g_stack[i]);
+        if (other && ((other->flags & kMenuExclusive) || ((other->flags & kMenuMutex) && (m->flags & kMenuMutex)))) {
+            snprintf(other->notice, sizeof other->notice, "Close %s first to open %s", other->name, m->name);
             return 0;
         }
     }
     stack_remove(id);
-    if (g_stack_count >= kMenus) return 0;
     m->open = true;
     g_stack[g_stack_count++] = id;
     return 1;
@@ -256,20 +254,21 @@ int uiLayerUsesKeyOn(int, int, char* who, int size) {
 }
 int uiLayerUsesKey(int vk, char* who, int size) { return uiLayerUsesKeyOn(0, vk, who, size); }
 int uiDefaultKeyOwner(int vk) {
+    if (!vk) return -1;
     for (int i = 0; i < kDefaultKeyCount; i++)
-        if (vk != 0 && kDefaultKeys[i] == vk) return i;
+        if (kDefaultKeys[i] == vk) return i;
     return -1;
 }
 
 const Row kRows[] = {
-    VP_ROW(uiVersion), VP_ROW(uiVersionString), VP_ROW(uiFrame),
+    VP_ROW(uiVersion), VP_ROW(uiVersionString), VP_ROW_AS("uiFrame", noop),
     VP_ROW(uiDrawRect), VP_ROW(uiDrawText), VP_ROW(uiDrawRoundRect), VP_ROW(uiDrawRoundRectOutline),
     VP_ROW(uiDrawGradient), VP_ROW(uiDrawCircle), VP_ROW(uiDrawLine), VP_ROW(uiDrawPolygon),
     VP_ROW(uiDrawShadow), VP_ROW(uiDrawTextEx), VP_ROW(uiDrawTextOutline),
-    VP_ROW(uiPushTransform), VP_ROW(uiPopTransform), VP_ROW(uiPushClip), VP_ROW(uiPopClip),
-    VP_ROW(uiCreateTexture), VP_ROW(uiFreeTexture), VP_ROW(uiDrawImage), VP_ROW(uiDrawImageEx),
-    VP_ROW(uiMeasureText), VP_ROW(uiLoadFont), VP_ROW(uiGetOverlaySize), VP_ROW(uiOverlayWindow),
-    VP_ROW(uiBlockGameInput), VP_ROW(uiBlockGameKey), VP_ROW(uiKeyDown), VP_ROW(uiBlockGamePad),
+    VP_ROW(uiPushTransform), VP_ROW_AS("uiPopTransform", noop), VP_ROW(uiPushClip), VP_ROW_AS("uiPopClip", ui::clip_end),
+    VP_ROW(uiCreateTexture), VP_ROW_AS("uiFreeTexture", noop_int), VP_ROW(uiDrawImage), VP_ROW(uiDrawImageEx),
+    VP_ROW(uiMeasureText), VP_ROW(uiLoadFont), VP_ROW(uiGetOverlaySize), VP_ROW_AS("uiOverlayWindow", window_foreground),
+    VP_ROW_AS("uiBlockGameInput", ::blockGameInput), VP_ROW_AS("uiBlockGameKey", noop_int), VP_ROW(uiKeyDown), VP_ROW(uiBlockGamePad),
     VP_ROW_MS("uiGetPadState", uiGetPadState), VP_ROW(uiGetPadKind),
     VP_ROW(uiMenuRegister), VP_ROW(uiMenuOpen), VP_ROW(uiMenuClose), VP_ROW(uiMenuState),
     VP_ROW(uiScreenOwner), VP_ROW(uiMenuNotice),

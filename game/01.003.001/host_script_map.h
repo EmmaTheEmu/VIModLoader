@@ -3,7 +3,6 @@
 
 namespace vp {
 
-// Bytecode offset maps from PC 1.0.2.1 to PS5 01.003.001 (verified on live PS5 scripts).
 static const ScriptSpan vp_script_spans_shared[] = {
     {0x056800, 0x05B800, +365},
     {0x1E1600, 0x1E2000, +1873},

@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 #define VP_HEAD_MAGIC 0x54534856u
-#define VP_HEAD_ABI 23u
+#define VP_HEAD_ABI 24u
 #define VP_LOG_SIZE 32768u
 #define VP_INIT_DONE 5u
 #define VP_INIT_DATA 3u

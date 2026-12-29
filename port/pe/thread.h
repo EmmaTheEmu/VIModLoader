@@ -45,6 +45,9 @@ bool threads_add_image(const Image* image);
 Thread* thread_now();
 Thread* thread_game();
 bool thread_enter(Thread* t);
+Thread* thread_create(MsFn<uint32_t, void*> start, void* arg);
+void thread_stack_limits(uint64_t* low, uint64_t* high);
+
 struct SpinGuard {
     uint32_t* lock;
     explicit SpinGuard(uint32_t* l) : lock(l) {
@@ -55,11 +58,16 @@ struct SpinGuard {
     SpinGuard& operator=(const SpinGuard&) = delete;
 };
 
+enum class HookScriptTls : uint8_t { Main, Hook, Failed };
+
 bool thread_ensure_gs();
+bool thread_is_hook();
+uint32_t thread_current_id();
+uint32_t thread_last_error();
+void thread_set_last_error(uint32_t e);
+void** thread_fls_slots();
 uint64_t* thread_hook_scratch();
-bool thread_hook_script_tls(void*** out_view, void*** out_tls_slot);
-Thread* thread_create(MsFn<uint32_t, void*> start, void* arg);
-void thread_stack_limits(uint64_t* low, uint64_t* high);
+HookScriptTls thread_hook_script_tls(void*** out_view, void*** out_tls_slot);
 
 constexpr uint32_t kSkipMost = 10 * 60 * 1000;
 uint32_t clock_ms();

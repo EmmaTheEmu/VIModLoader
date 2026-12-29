@@ -5,7 +5,7 @@ namespace vp {
 namespace pe {
 
 enum class PcCall : uint8_t {
-    None, Hud, Bank, Stash, Cash, Total, Ready, CurrencyDef, ForEach, ItemLookup, EntityFromHandle, PedEntity, InventoryCash, Pay,
+    None, Hud, Bank, Stash, Cash, Total, Ready, CurrencyDef, ForEach, EntityFromHandle, PedEntity, InventoryCash, Pay,
     NewTransaction, FindSlots, MakeChange, AddChange, FreeChange, Commit, Free, FindRemovals, Remove, Count,
     ScriptProgram = Count, Pin, Unpin,
     ScriptEnter, ScriptLeave, ScriptFind, PlayerRef,

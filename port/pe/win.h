@@ -14,7 +14,7 @@ constexpr uint32_t kErrNone = 0, kErrFileNotFound = 2, kErrPathNotFound = 3, kEr
 constexpr uint32_t kWaitOk = 0, kWaitTimeout = 258, kWaitFailed = 0xffffffffu;
 constexpr uint64_t kBadHandle = ~0ull;
 
-inline void set_error(uint32_t e) { thread_now()->last_error = e; }
+inline void set_error(uint32_t e) { thread_set_last_error(e); }
 inline int answer(bool ok, uint32_t error) { return set_error(ok ? kErrNone : error), ok; }
 
 enum class Kind : uint32_t { Event = 0x5650'0001, Mutex, Timer, Thread, File, Find, Snapshot, Mapping };
@@ -74,8 +74,10 @@ void* window_foreground();
 char vk_to_ascii(uint32_t vk, bool upper);
 constexpr float kCoordFar = 1e6f;
 template <class... F> inline bool sane_coords(F... v) { return ((v > -kCoordFar && v < kCoordFar) && ...); }
+
 const Table* kernel_table();
 const Table* sync_table();
+void sync_frame();
 const Table* file_table();
 void files_open_game();
 const Table* path_table();
@@ -87,7 +89,6 @@ const Table* ini_table();
 const Table* map_table();
 const Table* hash_table();
 const Table* absent_table();
-const Table* uikit_table();
 const Table* env_table();
 const Table* outside_table();
 const Table* crt_table();
@@ -95,6 +96,7 @@ const Table* misc_table();
 const Table* text_table();
 const Table* except_table();
 const Table* vicehook_table();
+const Table* uikit_table();
 
 void* missing_stub(const char* dll, const char* name);
 void* resolve_import(const char* dll, const char* name, uint32_t ordinal);

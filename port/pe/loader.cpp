@@ -53,36 +53,36 @@ Status put(const Candidate& c, Image* image) {
     return s;
 }
 
-enum class LoadResult { Failed, Skipped, Loaded };
 const char* basename_of(const char* path, char sep) {
     const char* const slash = strrchr(path, sep);
     return slash ? slash + 1 : path;
 }
 
-LoadResult load(const Candidate& c) {
+bool load(const Candidate& c) {
     char norm[sizeof g_paths[0]];
     if (snprintf(norm, sizeof norm, "%s", c.name) >= static_cast<int>(sizeof norm))
-        return logf("[pe] %s no carga: ruta demasiado larga", c.name), LoadResult::Failed;
+        return logf("[pe] %s no carga: ruta demasiado larga", c.name), false;
     for (char* p = norm; *p; p++) *p = *p == '/' ? '\\' : static_cast<char>(vp_disk_letter(*p));
     const char* const leaf = basename_of(norm, '\\');
-    if (module_find(leaf)) return logf("[pe] %s: uso la interna", leaf), LoadResult::Skipped;
-    if (g_count == kDlls) return logf("[pe] no caben mas DLL: %s", c.name), LoadResult::Failed;
-    if (c.placed && !c.placed->placed) return logf("[pe] %s no carga: el cargador no encontro memoria para ella", leaf), LoadResult::Failed;
+    if (const Module* const have = module_find(leaf); have && (have->table || have->windows))
+        return logf("[pe] %s: uso la interna", leaf), false;
+    if (g_count == kDlls) return logf("[pe] no caben mas DLL: %s", c.name), false;
+    if (c.placed && !c.placed->placed) return logf("[pe] %s no carga: el cargador no encontro memoria para ella", leaf), false;
     Image& image = g_images[g_count];
     const Status s = put(c, &image);
-    if (s != Status::Ok) return logf("[pe] %s no carga: %s", leaf, status_name(s)), LoadResult::Failed;
+    if (s != Status::Ok) return logf("[pe] %s no carga: %s", leaf, status_name(s)), false;
     char* const path = g_paths[g_count];
     strcpy(path, norm);
     const char* const name = basename_of(path, '\\');
     if (!threads_add_image(&image) || !module_add({name, path, image.base, image.size, &image, nullptr, false}))
-        return logf("[pe] %s no carga: no caben mas modulos", name), LoadResult::Failed;
+        return logf("[pe] %s no carga: no caben mas modulos", name), false;
     g_count++;
-    if (!thread_enter(thread_game())) return logf("[pe] %s no arranca: no se puede poner gs:", name), LoadResult::Failed;
+    if (!thread_enter(thread_game())) return logf("[pe] %s no arranca: no se puede poner gs:", name), false;
     for (void* const* call = image.tls_callbacks; call && *call; call++)
         reinterpret_cast<MsFn<void, void*, uint32_t, void*>>(*call)(image.base, kProcessAttach, nullptr);
     const int ok = !image.entry || reinterpret_cast<MsFn<int, void*, uint32_t, void*>>(image.entry)(image.base, kProcessAttach, nullptr);
     logf("[pe] %s: %u KB, DllMain %s", name, image.size >> 10, ok ? "bien" : "dice que no");
-    return ok ? LoadResult::Loaded : LoadResult::Failed;
+    return ok != 0;
 }
 
 Candidate next_dll(const char* folder, const char* last) {
@@ -116,13 +116,13 @@ int load_mods(uint8_t* room, size_t size) {
     files_open_game();
     int started = 0;
     for (Candidate c = next_dll("mods/", nullptr); c.name; c = next_dll("mods/", c.name))
-        if (load(c) == LoadResult::Loaded) started++;
+        if (load(c)) started++;
     return started;
 }
 
 static void load_plugin(const Candidate& c) {
     const int at = g_count;
-    if (load(c) == LoadResult::Loaded) vise_add(&g_images[at], basename_of(g_paths[at], '\\'));
+    if (load(c)) vise_add(&g_images[at], basename_of(g_paths[at], '\\'));
 }
 static void load_package(const char* folder) {
     char name[kVfsName];

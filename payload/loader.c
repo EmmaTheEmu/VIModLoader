@@ -39,7 +39,6 @@
 #include "screen/screen_serve.h"
 #include "tile.h"
 #include "gamebox.h"
-extern const uint8_t vp_host_begin[], vp_host_end[];
 #endif
 #include "rpfmod.h"
 
@@ -186,32 +185,36 @@ static uint32_t serve_one(int pid, const struct Fetch* f) {
     return mem_write(pid, f->dst, body, e->size) ? FETCH_FAILED : FETCH_DONE;
 }
 
-static int patch(int pid, uint64_t fn, uint64_t dest);
-
 static int patch_game_code(int pid, uint64_t addr, const void* bytes, size_t len) {
-    if (!g_only_data) return mem_write(pid, addr, bytes, len) == 0;
-    kill(pid, SIGSTOP);
+    uint8_t saved[16];
+    if (len > sizeof saved || mem_read(pid, addr, saved, len)) return 0;
+    if (kill(pid, SIGSTOP) != 0) return 0;
     usleep(3000);
-    const int ok = mem_write_verify(pid, addr, bytes, len, MEM_XO_CODE) == 0;
+    const int mode = g_only_data ? MEM_XO_CODE : MEM_SAFE;
+    const int ok = mem_write_verify(pid, addr, bytes, len, mode) == 0;
+    if (!ok) mem_write_verify(pid, addr, saved, len, mode);
     kill(pid, SIGCONT);
     return ok;
 }
 
 static uint32_t serve_watch(int pid, int n, const struct VpWatch* w) {
-    uint8_t code[16], hook[HOOK_STEP], check[HOOK_STEP], jmp[PROLOGUE_MAX];
+    uint8_t code[16], hook[HOOK_STEP], jmp[PROLOGUE_MAX];
     if (w->kind == VP_WATCH_PATCH) {
-        const size_t len = (size_t)(w->original & 0xffu);
-        if (!len || len > 8) return VP_WATCH_FAILED;
-        uint8_t bytes[8];
-        memcpy(bytes, &w->stub, len);
-        const int patched = patch_game_code(pid, w->fn, bytes, len);
+        if (!w->original || w->original > 8) return VP_WATCH_FAILED;
+        const size_t len = (size_t)w->original;
+        const int patched = patch_game_code(pid, w->fn, &w->stub, len);
         printf("parche %d en 0x%llx (%zu bytes): %s\n", n, (unsigned long long)w->fn, len, patched ? "puesto" : "fallo");
         return patched ? VP_WATCH_ON : VP_WATCH_FAILED;
     }
-    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n), original = g_only_data && w->kind == VP_WATCH_NATIVE ? w->fn : tramp;
+    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n);
+    const uint64_t orig_va = g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original);
     if (g_only_data && w->kind == VP_WATCH_NATIVE) {
-        const int bad = mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &original, sizeof original) ||
+        const int bad = mem_write(pid, orig_va, &w->fn, sizeof w->fn) ||
                         gate_add(pid, g_near, HOOK_WATCH + n, w->fn, w->stub);
+        if (bad) {
+            const uint64_t zero = 0;
+            mem_write(pid, orig_va, &zero, sizeof zero);
+        }
         printf("vigia %d: 0x%llx %s\n", n, (unsigned long long)w->fn, !bad ? "puesto en la puerta" : "no pude ponerlo");
         return bad ? VP_WATCH_FAILED : VP_WATCH_ON;
     }
@@ -228,13 +231,14 @@ static uint32_t serve_watch(int pid, int n, const struct VpWatch* w) {
     memset(jmp, 0x90, sizeof jmp);
     if (make_hook_len(hook, g_near, HOOK_WATCH + n, w->fn, code, plen, w->stub) ||
         make_jmp(jmp, w->fn, jump_va(g_near, HOOK_WATCH + n)) ||
-        mem_write(pid, tramp, hook, sizeof hook) ||
-        mem_read(pid, tramp, check, sizeof check) || memcmp(check, hook, sizeof hook) ||
-        mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &tramp, sizeof tramp)) {
+        mem_write_verify(pid, tramp, hook, sizeof hook, MEM_SAFE) ||
+        mem_write(pid, orig_va, &tramp, sizeof tramp)) {
         printf("vigia %d: no pude preparar trampolin para 0x%llx\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
     if (!patch_game_code(pid, w->fn, jmp, (size_t)plen)) {
+        const uint64_t zero = 0;
+        mem_write(pid, orig_va, &zero, sizeof zero);
         printf("vigia %d: no pude parchear 0x%llx\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
@@ -250,10 +254,10 @@ static int serve_watches(int pid) {
         if (w[i].state != VP_WATCH_WANTED) continue;
         const uint32_t state = serve_watch(pid, i, &w[i]);
         const uint64_t slot_va = g_watches + (uint64_t)i * sizeof w[0];
-        if (w[i].kind == VP_WATCH_PATCH && state == VP_WATCH_ON) {
+        if (w[i].kind == VP_WATCH_PATCH) {
             uint64_t cur_stub = 0;
             if (!mem_read(pid, slot_va + offsetof(struct VpWatch, stub), &cur_stub, sizeof cur_stub) && cur_stub != w[i].stub)
-                continue; // game queued a newer toggle while we were patching; keep VP_WATCH_WANTED
+                continue;
         }
         if (mem_write(pid, slot_va + offsetof(struct VpWatch, state), &state, sizeof state)) return -1;
     }
@@ -810,8 +814,16 @@ int main(void) {
         }
         idle = 0;
         if (fresh) strange = 0;
-        if (pid == gave_up) { rpfmod_drain_log(pid); continue; }
+        if (pid == gave_up) {
+            if (rpfmod_try_patch(pid, g_born, now_ms()) == 0) entering = 1;
+            rpfmod_drain_log(pid);
+#ifdef MODS_FOLDER
+            if (rpfmod_active(pid) && now_ms() - g_born >= STARTS_GOOD_MS) starts_good();
+#endif
+            continue;
+        }
         if (pid == done) {
+            if (rpfmod_try_patch(pid, g_born, now_ms()) == 0) entering = 1;
             drain_logs(pid);
             sync_files(pid);
             print_counters(pid);
@@ -822,14 +834,19 @@ int main(void) {
             continue;
         }
         if (fresh) printf("juego nuevo, pid %d\n", pid), g_game = 0;
-        if (rpfmod_try_patch(pid, g_born, now_ms()) == 0) entering = 1;
-        rpfmod_drain_log(pid);
         if (!g_game) {
             const int known = know_game(pid);
             if (known == GAME_STRANGE) gave_up = pid, tell_strange(pid, g_hidden);
-            if (known != GAME_KNOWN) { entering = known == GAME_WAIT; continue; }
+            if (known != GAME_KNOWN) {
+                if (rpfmod_try_patch(pid, g_born, now_ms()) == 0) entering = 1;
+                rpfmod_drain_log(pid);
+                if (known == GAME_WAIT) entering = 1;
+                continue;
+            }
         }
-        if (!can_enter(pid)) { entering = 1; continue; }
+        const int rpf_st = rpfmod_try_patch(pid, g_born, now_ms());
+        rpfmod_drain_log(pid);
+        if (rpf_st == 0 || !can_enter(pid)) { entering = 1; continue; }
         base_glob = 0;
 #ifdef MODS_FOLDER
         starts_begin();
@@ -842,6 +859,6 @@ int main(void) {
             gave_up = pid;
             if (find_game() == pid) tell_taken();
         }
-        if (done == pid || (gave_up == pid && strange < STRANGE_LIMIT && find_game() == pid)) announce(st, INSTALLED);
+        if (done == pid || (gave_up == pid && strange < STRANGE_LIMIT && find_game() == pid)) announce(st);
     }
 }

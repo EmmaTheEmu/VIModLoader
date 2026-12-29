@@ -18,14 +18,15 @@ static inline int known_entry(const uint8_t* code) {
     return 0;
 }
 
-static inline int x64_modrm_len(const uint8_t* p, int allow_reg) {
+static inline int x64_reloc_modrm_len(const uint8_t* p, int allow_reg) {
     int n = 1;
     const uint8_t m = p[0], mod = m >> 6, rm = m & 7;
     if (mod == 3) return allow_reg ? n : 0;
-    if (mod == 0 && rm == 5) return 0; /* RIP-relative: refuse */
+    const int is_rip_relative = (mod == 0 && rm == 5);
+    if (is_rip_relative) return 0;
     if (rm == 4) {
         const uint8_t sib = p[n++];
-        if (mod == 0 && (sib & 7) == 5) return n + 4; /* [disp32 + idx*scale] */
+        if (mod == 0 && (sib & 7) == 5) return n + 4;
     }
     if (mod == 1) return n + 1;
     if (mod == 2) return n + 4;
@@ -37,17 +38,17 @@ static inline int x64_prologue_insn(const uint8_t* p) {
     uint8_t rex = 0;
     if ((p[0] & 0xf0) == 0x40) rex = p[n++];
     const uint8_t op = p[n++];
-    if (op >= 0x50 && op <= 0x57) return n; /* push reg */
+    if (op >= 0x50 && op <= 0x57) return n;
     if (op == 0x89 || op == 0x8b || op == 0x85 || op == 0x31 || op == 0x39 || op == 0x29 || op == 0x01 || op == 0x63) {
-        const int m = x64_modrm_len(p + n, 1);
+        const int m = x64_reloc_modrm_len(p + n, 1);
         return m ? n + m : 0;
     }
     if (op == 0x83 || op == 0x81 || op == 0x80) {
-        const int m = x64_modrm_len(p + n, 1);
+        const int m = x64_reloc_modrm_len(p + n, 1);
         return m ? n + m + (op == 0x81 ? 4 : 1) : 0;
     }
     if (op == 0x8d && rex) {
-        const int m = x64_modrm_len(p + n, 0);
+        const int m = x64_reloc_modrm_len(p + n, 0);
         return m ? n + m : 0;
     }
     if (op == 0x66 && !rex && p[n] == 0x85 && (p[n + 1] & 0xc0) == 0xc0) return n + 2;
@@ -106,11 +107,8 @@ static inline int make_tramp(uint8_t out[TRAMP_LEN], uint64_t tramp, uint64_t fn
 }
 
 static inline int make_hook_len(uint8_t out[HOOK_STEP], uint64_t near_page, int n, uint64_t fn, const uint8_t* prologue, int plen, uint64_t dest) {
-    const uint8_t jump[6] = {0xff, 0x25, 0, 0, 0, 0};
     uint8_t probe[JMP_LEN];
-    memset(out, 0xcc, HOOK_STEP);
-    memcpy(out + HOOK_JUMP, jump, sizeof jump);
-    memcpy(out + HOOK_JUMP + sizeof jump, &dest, 8);
+    make_jump_slot(out, dest);
     return make_tramp_len(out, tramp_va(near_page, n), fn, prologue, plen) || make_jmp(probe, fn, jump_va(near_page, n)) ? -1 : 0;
 }
 

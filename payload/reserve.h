@@ -26,7 +26,11 @@ static uint64_t kernel_function(int pid, const char* name) {
 static uint64_t find_room(int pid, uint64_t size) {
     size_t n = 0;
     struct Region* const m = mem_map(pid, &n);
-    const uint64_t at = m ? map_hole(m, n, g_game->image_end + BEHIND_GAP, g_only_data ? GAME_HOME + g_shift + GATE_REACH - NEAR_SIZE : NEAR_GAME, size) : 0;
+    if (!m) return 0;
+    const uint64_t limit = g_only_data ? GAME_HOME + g_shift + 0x7fffffffu - NEAR_SIZE : NEAR_GAME;
+    uint64_t at = map_hole(m, n, g_game->image_end + BEHIND_GAP, limit, size);
+    if (!at && g_only_data)
+        at = map_hole(m, n, g_game->image_end + BEHIND_GAP, GAME_HOME + g_shift + GATE_REACH - NEAR_SIZE, size);
     free(m);
     return at;
 }

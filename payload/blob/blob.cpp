@@ -128,9 +128,12 @@ __attribute__((section(".head"), used)) VpHead g_head = {
 static_assert(offsetof(VpHead, dbg) == 56, "stub.S escribe en dbg con este offset");
 static_assert(offsetof(VpHead, turn_real) == 432, "stub.S salta por ahi");
 static_assert(sizeof(VpWatch) == 32 && offsetof(VpWatch, original) == 24, "stub.S lee la tabla con estos numeros");
-static_assert(sizeof(VpWatch) == sizeof(vp::WatchSlot) && offsetof(VpWatch, original) == offsetof(vp::WatchSlot, original) &&
+static_assert(sizeof(VpWatch) == sizeof(vp::WatchSlot) &&
+              offsetof(VpWatch, kind) == offsetof(vp::WatchSlot, kind) &&
+              offsetof(VpWatch, original) == offsetof(vp::WatchSlot, original) &&
               VP_WATCHES == vp::kWatchSlots && VP_WATCH_WANTED == vp::kWatchWanted && VP_WATCH_ON == vp::kWatchOn &&
-              VP_WATCH_FAILED == vp::kWatchFailed, "head.h y watch.h describen la misma tabla");
+              VP_WATCH_FAILED == vp::kWatchFailed && VP_WATCH_FN == vp::kWatchFunction &&
+              VP_WATCH_NATIVE == vp::kWatchNative && VP_WATCH_PATCH == vp::kWatchPatch, "head.h y watch.h describen la misma tabla");
 
 #ifdef VP_HAS_PORT
 extern "C" int sceKernelVirtualQuery(const void* address, int flags, void* info, size_t size);

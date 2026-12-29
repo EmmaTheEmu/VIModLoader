@@ -41,11 +41,17 @@ static void rpfmod_reset(void) {
     g_rpf_last_fc = g_rpf_last_rd = 0xffffffffu;
 }
 
+struct RpfStateHead {
+    uint32_t magic, addon_ran, fix_calls, fix_redir, rg_calls, cat_blocks;
+    uint32_t log_head, log_lock, log_seen, rg_logs, cat_logs, addon_count;
+};
+_Static_assert(sizeof(struct RpfStateHead) == offsetof(struct RpfState, addon_hashes), "RpfStateHead");
+
 static void rpfmod_drain_log(int pid) {
-    if (!rpfmod_active(pid) || !g_rpf_base) return;
+    if (!rpfmod_active(pid)) return;
     const uint64_t st_va = g_rpf_base + RPF_RVA_DATA_BASE;
-    struct RpfState st;
-    if (mem_read(pid, st_va, &st, offsetof(struct RpfState, addon_hashes)) || st.magic != RPF_MAGIC) return;
+    struct RpfStateHead st;
+    if (mem_read(pid, st_va, &st, sizeof st) || st.magic != RPF_MAGIC) return;
     if (st.fix_calls != g_rpf_last_fc || st.fix_redir != g_rpf_last_rd) {
         g_rpf_last_fc = st.fix_calls, g_rpf_last_rd = st.fix_redir;
         printf("[rpfmod] stats: fix_calls=%u fix_redir=%u rg_calls=%u cat_blocks=%u log_head=%u\n",
@@ -108,6 +114,17 @@ static int rpf_wait_or_stop(uint64_t born_ms, uint64_t cur_ms, const char* why, 
     return 0;
 }
 
+struct RpfDetour { uint64_t rva; uint32_t ent; size_t len; const uint8_t* orig; uint8_t patch[12]; };
+
+static int rpf_prologues_match(int pid, uint64_t base, const struct RpfDetour* detours, int count) {
+    for (int i = 0; i < count; i++) {
+        uint8_t cur[12];
+        if (mem_read(pid, base + detours[i].rva, cur, detours[i].len) || memcmp(cur, detours[i].orig, detours[i].len))
+            return 0;
+    }
+    return 1;
+}
+
 static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
     if (pid != g_rpf_pid) rpfmod_reset(), g_rpf_pid = pid;
     if (g_rpf_done != 0) return g_rpf_done;
@@ -126,8 +143,12 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
         return rpf_wait_or_stop(born_ms, cur_ms, "mem_read fallo en .text", base);
     if (all_zero(sig, sizeof sig))
         return rpf_wait_or_stop(born_ms, cur_ms, ".text oculto (ceros)", base);
-    if (memcmp(sig, kSigOff, sizeof sig) == 0)
-        return g_rpf_base = base, printf("[rpfmod] ya estaba parcheado en base=0x%llx\n", (unsigned long long)base), g_rpf_done = 1;
+    if (memcmp(sig, kSigOff, sizeof sig) == 0) {
+        uint32_t magic = 0;
+        if (mem_read(pid, base + RPF_RVA_DATA_BASE, &magic, sizeof magic) == 0 && magic == RPF_MAGIC)
+            return g_rpf_base = base, printf("[rpfmod] ya estaba parcheado en base=0x%llx\n", (unsigned long long)base), g_rpf_done = 1;
+        return printf("[rpfmod] sig ya en 0 pero sin RPF_MAGIC (0x%08x)\n", magic), g_rpf_done = -1;
+    }
     if (memcmp(sig, kSigOrig, sizeof sig) != 0)
         return printf("[rpfmod] bytes inesperados en sig: %02x %02x %02x\n", sig[0], sig[1], sig[2]), g_rpf_done = -1;
     if (!physical_page_mode(pid, (base + RPF_RVA_SIG_PATCH) & ~(GAME_PAGE - 1), MEM_XO_CODE))
@@ -136,7 +157,6 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
     static const uint8_t kFixOrig[] = {RPF_PRO_FIXPATH}, kRgOrig[] = {RPF_PRO_RUNGROUP}, kCatOrig[] = {RPF_PRO_SETCAT};
     static const uint8_t kGdOrig[] = {RPF_PRO_GETDEVICE}, kBrOrig[] = {RPF_PRO_BATCHREAD}, kIcOrig[] = {RPF_PRO_ISCOMPLETE}, kSubOrig[] = {RPF_PRO_SUBMIT};
 
-    struct RpfDetour { uint64_t rva; uint32_t ent; size_t len; const uint8_t* orig; uint8_t patch[12]; };
     struct RpfDetour detours[] = {
         {RPF_RVA_FIXPATH,    RPF_ENT_FIXPATH,    sizeof kFixOrig, kFixOrig, {0}},
         {RPF_RVA_RUNGROUP,   RPF_ENT_RUNGROUP,   sizeof kRgOrig,  kRgOrig,  {0}},
@@ -161,24 +181,15 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
     static struct RpfState init_st;
     rpf_init_state(&init_st);
 
-    /* Verify all 10 target prologues before pausing the process so unsupported versions are never SIGSTOP'd. */
-    int pre_ok = 1;
-    for (int i = 0; i < ndetours && pre_ok; i++) {
-        uint8_t cur[12];
-        pre_ok = !mem_read(pid, base + detours[i].rva, cur, detours[i].len) && !memcmp(cur, detours[i].orig, detours[i].len);
-    }
-    if (!pre_ok)
+    if (!rpf_prologues_match(pid, base, detours, ndetours))
         return printf("[rpfmod] prologos no coinciden con 01.003.001\n"), g_rpf_done = -1;
 
-    kill(pid, SIGSTOP);
+    if (kill(pid, SIGSTOP) != 0)
+        return printf("[rpfmod] no pude parar el proceso para parchear\n"), g_rpf_done = -1;
     usleep(5000);
 
-    int ok = !mem_read(pid, base + RPF_RVA_SIG_PATCH, sig, sizeof sig) && !memcmp(sig, kSigOrig, sizeof sig);
-    for (int i = 0; i < ndetours && ok; i++) {
-        uint8_t cur[12];
-        ok = !mem_read(pid, base + detours[i].rva, cur, detours[i].len) && !memcmp(cur, detours[i].orig, detours[i].len);
-    }
-    if (!ok) {
+    if (mem_read(pid, base + RPF_RVA_SIG_PATCH, sig, sizeof sig) || memcmp(sig, kSigOrig, sizeof sig) ||
+        !rpf_prologues_match(pid, base, detours, ndetours)) {
         kill(pid, SIGCONT);
         return printf("[rpfmod] prologos cambiaron antes de parchear\n"), g_rpf_done = -1;
     }
@@ -198,6 +209,8 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
             rb_err += mem_write_verify(pid, base + detours[i].rva, detours[i].orig, detours[i].len, MEM_XO_CODE) != 0;
         if (sig_attempted)
             rb_err += mem_write_verify(pid, base + RPF_RVA_SIG_PATCH, kSigOrig, sizeof kSigOrig, MEM_XO_CODE) != 0;
+        const uint32_t zero_magic = 0;
+        rb_err += mem_write_verify(pid, base + RPF_RVA_DATA_BASE, &zero_magic, sizeof zero_magic, MEM_SAFE) != 0;
         kill(pid, SIGCONT);
         printf("[rpfmod] FALLO en paso %d (err=%d, rollback_errs=%d, base=0x%llx)\n", step, err, rb_err, (unsigned long long)base);
         return g_rpf_done = -1;

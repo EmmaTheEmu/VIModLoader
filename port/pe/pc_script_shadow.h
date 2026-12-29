@@ -17,6 +17,7 @@ uint64_t pc_script_wrap_root(uint64_t real_root);
 void pc_script_shadow_sync(ScriptContext* main_ctx, uint64_t heap_addr, uint64_t table_addr);
 void pc_script_shadow_sweep();
 bool pc_script_query(uint64_t at, VirtualRegion* out);
+uint64_t pc_script_next_border(uint64_t at);
 bool pc_script_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old);
 
 }

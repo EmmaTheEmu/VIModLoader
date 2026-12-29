@@ -115,8 +115,7 @@ static int page_forbidden(int pid, uint64_t page, int mode) {
     }
     const int runs = !(g_page_marks & PTE_NO_RUN), written = (e & PTE_WRITE) != 0;
     if (mode == MEM_XO_CODE && (runs || is_ours(page))) return 0;
-    if (!g_only_data && !(g_page_marks & PTE_RUN_ONLY)) return 0;
-    if (!(g_page_marks & PTE_RUN_ONLY) && (!runs || written || is_ours(page))) return 0;
+    if (!(g_page_marks & PTE_RUN_ONLY) && (!g_only_data || !runs || written || is_ours(page))) return 0;
     printf("pagina 0x%llx: es codigo, no la toco (0x%016llx, nivel %d)\n", (unsigned long long)page, (unsigned long long)e, level);
     return 1;
 }
@@ -191,9 +190,9 @@ static int mem_write_mode(int pid, uint64_t addr, const void* src, size_t n, int
     return 0;
 }
 static int mem_write(int pid, uint64_t addr, const void* src, size_t n) { return mem_write_mode(pid, addr, src, n, MEM_SAFE); }
-static inline int mem_write_verify(int pid, uint64_t addr, const void* src, size_t n, int mode) {
+static int mem_write_verify(int pid, uint64_t addr, const void* src, size_t n, int mode) {
     if (mem_write_mode(pid, addr, src, n, mode)) return -1;
-    const uint8_t* p = (const uint8_t*)src;
+    const uint8_t* p = src;
     uint8_t chk[CHECK_CHUNK];
     while (n) {
         const size_t chunk = n > sizeof chk ? sizeof chk : n;
@@ -207,10 +206,10 @@ static void mem_drain_ring(int pid, uint64_t buf_va, uint32_t size, uint64_t hea
     if (head <= *seen) return;
     if (head - *seen > size) *seen = head - size;
     while (*seen < head) {
-        char b[513];
+        char b[512];
         const uint64_t at = *seen % size;
         uint64_t n = head - *seen;
-        if (n > sizeof b - 1) n = sizeof b - 1;
+        if (n > sizeof b) n = sizeof b;
         if (n > size - at) n = size - at;
         if (mem_read(pid, buf_va + at, b, (size_t)n)) break;
         emit(b, (size_t)n);

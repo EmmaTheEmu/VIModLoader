@@ -8,13 +8,13 @@
 #include "abi.h"
 #include "host_api.h"
 #include "pc_code.h"
+#include "pc_script.h"
 #include "pc_watch.h"
 #include "pc_world.h"
 #include "thread.h"
 
 namespace vp {
 namespace pe {
-void logf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 namespace {
 
 constexpr uint32_t kLookedMs = 5000;
@@ -29,8 +29,10 @@ uint64_t bone_check_ps5(uint64_t skeleton, uint32_t bone) {
         const uint64_t orig = g_bone_bridge.trampoline();
         return orig ? reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(orig)(skeleton, bone) : 0;
     }
-    if (g_image && thread_ensure_gs())
+    if (g_image && thread_ensure_gs()) {
+        pc_script_sync_live();
         reinterpret_cast<MsFn<uint8_t, void*, uint32_t>>(g_image + kPcBoneCheck)(nullptr, bone);
+    }
     return 0;
 }
 
@@ -123,7 +125,7 @@ void run() {
 
 void pc_pose_install(uint64_t image) {
     g_image = image, g_running = false;
-    g_bone_bridge.init(image, kPcBoneCheck, pose_bone_fn(), reinterpret_cast<uint64_t>(&bone_check_ps5), false, "guardia de huesos enganchada");
+    g_bone_bridge.init_fn(image, kPcBoneCheck, pose_bone_fn(), reinterpret_cast<uint64_t>(&bone_check_ps5), "guardia de huesos enganchada");
 }
 uint64_t pc_pose_call(PcCall which) {
     switch (which) {

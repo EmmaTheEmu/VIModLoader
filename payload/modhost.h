@@ -3,6 +3,7 @@
 static struct { uint8_t* pack; size_t size; uint64_t dll_room; } g_from_folder;
 
 #ifdef MODS_FOLDER
+extern const uint8_t vp_host_begin[], vp_host_end[];
 static int g_models_in;
 static char g_mod_names[256];
 
@@ -63,7 +64,7 @@ static void warn_models(int pid) {
 }
 
 static void tell_needs(const char* const* roots, int count) {
-    struct ModSet s = {0};
+    struct ModSet s = {.quiet = 1};
     struct NeedList list = {0};
     for (int i = 0; i < count; i++) mods_add(&s, roots[i]);
     mods_needs(&s, &list, needs_gather);
@@ -128,8 +129,8 @@ static void tell_strange(int pid, int hidden) {
         }
 }
 
-static void announce(int st, int installed) {
-    if (st == installed) notice("VIModLoader: mods loaded\n%s", g_mod_names);
+static void announce(int st) {
+    if (st == INSTALLED) notice("VIModLoader: mods loaded\n%s", g_mod_names);
     else if (g_mod_names[0]) notice("VIModLoader: could not load the mods. Check " SAY_PATH);
 }
 #else
@@ -140,5 +141,5 @@ static uint8_t* read_host(size_t* len) {
 }
 static inline void warn_models(int pid) { (void)pid; }
 static inline void tell_strange(int pid, int hidden) { (void)pid; (void)hidden; }
-static inline void announce(int st, int installed) { (void)st; (void)installed; }
+static inline void announce(int st) { (void)st; }
 #endif

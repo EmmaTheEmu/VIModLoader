@@ -32,6 +32,7 @@ WatchState watch_function(uint64_t fn, uint64_t replacement);
 WatchState watch_native(uint64_t id, uint64_t replacement);
 WatchState watch_patch(uint64_t addr, uint64_t bytes, uint32_t len);
 uint64_t watch_original(uint64_t fn);
+WatchState watch_state(uint64_t fn);
 uint64_t watch_address_of(uint64_t id);
 void watch_dispatch(uint32_t slot, NativeCtx* ctx);
 void watch_reset();

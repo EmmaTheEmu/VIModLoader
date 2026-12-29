@@ -1,5 +1,4 @@
 #pragma once
-/* 01.003.001 slack split: borrow.h below, rpfmod.h above */
 #define GAME_01003001_CODE_SLACK_BEGIN 153916108ull
 #define GAME_01003001_CODE_SLACK_END   153921536ull
 #define GAME_01003001_DATA_SLACK_BEGIN 246291880ull

@@ -157,8 +157,6 @@ uint32_t module_file_name(void* handle, Char* out, uint32_t cap) {
     set_error(truncated ? kErrTooSmall : kErrNone);
     return truncated ? cap : n;
 }
-uint32_t GetModuleFileNameW(void* handle, wchar_t* out, uint32_t cap) { return module_file_name(handle, out, cap); }
-uint32_t GetModuleFileNameA(void* handle, char* out, uint32_t cap) { return module_file_name(handle, out, cap); }
 struct ModuleInfo { void* base; uint32_t size; void* entry; };
 static_assert(sizeof(ModuleInfo) == 24, "MODULEINFO");
 int enum_modules(void** out, uint32_t cb, uint32_t* needed, const void* caller) {
@@ -260,9 +258,10 @@ int WriteProcessMemory(void*, void* to, const void* from, uint64_t n, uint64_t* 
     if (got) *got = ok ? n : 0;
     return answer(ok, kErrAccess);
 }
+constexpr uint64_t kPage = 0x1000;
+constexpr uint32_t kMemFree = 0x10000, kMemPrivate = 0x20000;
 struct Extent { uint64_t begin, end; bool readable, writable; };
 Extent extent_of(uint64_t at) {
-    constexpr uint64_t kPage = 0x1000;
     if (in_pc_image(at)) {
         if (!pc_page_exists(at)) return {at, pc_next_page(at), false, false};
         const bool data = at - pc_base() >= kPcHeaderSize && !pc_page_runs(at);
@@ -273,9 +272,15 @@ Extent extent_of(uint64_t at) {
     const auto stop = [&](uint64_t border) { if (border > at && border < e.end) e.end = border; };
     stop(pc_base());
     stop(pc_base() + kPcSpare);
+    stop(pc_script_next_border(at));
     for (int i = 0; i < g_module_count; i++) {
         const uint64_t base = reinterpret_cast<uint64_t>(g_modules[i].base);
-        stop(base), stop((base + g_modules[i].size + kPage - 1) & ~(kPage - 1));
+        const uint64_t mod_end = (base + g_modules[i].size + kPage - 1) & ~(kPage - 1);
+        stop(base), stop(mod_end);
+        if (at >= base && at < mod_end) {
+            if (const uint32_t next = image_next_section_border(g_modules[i].base, g_modules[i].size, static_cast<uint32_t>(at - base)))
+                stop(base + next);
+        }
     }
     return e;
 }
@@ -289,24 +294,22 @@ uint32_t module_protect(const Module* m, uint64_t at, bool writable) {
     return exec ? (wr ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (wr ? PAGE_READWRITE : PAGE_READONLY);
 }
 void fill_mbi(const VirtualRegion& vr, uint32_t alloc_prot, MEMORY_BASIC_INFORMATION* out) {
-    constexpr uint32_t kFree = 0x10000, kPrivate = 0x20000;
     memset(out, 0, sizeof *out);
     out->BaseAddress = reinterpret_cast<void*>(vr.base);
     out->RegionSize = vr.size;
-    out->State = vr.committed ? MEM_COMMIT : kFree;
+    out->State = vr.committed ? MEM_COMMIT : kMemFree;
     out->Protect = vr.committed ? vr.prot : PAGE_NOACCESS;
     if (vr.committed) {
         out->AllocationBase = reinterpret_cast<void*>(vr.alloc_base);
         out->AllocationProtect = alloc_prot;
-        out->Type = kPrivate;
+        out->Type = kMemPrivate;
     }
 }
 uint64_t VirtualQuery(const void* p, MEMORY_BASIC_INFORMATION* out, uint64_t n) {
-    constexpr uint32_t kFree = 0x10000;
-    constexpr uint64_t kPage = 0x1000, kLimit = 0x7fffffff0000;
+    constexpr uint64_t kLimit = 0x7fffffff0000;
     thread_breathe();
     const uint64_t at = reinterpret_cast<uint64_t>(p) & ~(kPage - 1);
-    if (at >= kLimit || n < sizeof *out) return answer(false, kErrBadParameter);
+    if (!out || at >= kLimit || n < sizeof *out) return answer(false, kErrBadParameter);
     VirtualRegion vr{};
     if (pc_spare_query(at, &vr)) return fill_mbi(vr, PAGE_EXECUTE_READWRITE, out), sizeof *out;
     if (pc_script_query(at, &vr)) return fill_mbi(vr, PAGE_READONLY, out), sizeof *out;
@@ -316,15 +319,15 @@ uint64_t VirtualQuery(const void* p, MEMORY_BASIC_INFORMATION* out, uint64_t n) 
     memset(out, 0, sizeof *out);
     out->BaseAddress = reinterpret_cast<void*>(at);
     out->RegionSize = end > at ? end - at : kPage;
-    out->State = kFree;
+    out->State = kMemFree;
     out->Protect = PAGE_NOACCESS;
     if (e.readable) {
         const Module* const m = module_at(p);
         out->State = MEM_COMMIT;
-        out->Protect = pc_page_runs(at) ? PAGE_EXECUTE_READ : m ? module_protect(m, at, e.writable) : e.writable ? PAGE_READWRITE : PAGE_READONLY;
+        out->Protect = pc_page_runs(at) ? PAGE_EXECUTE_READ : module_protect(m, at, e.writable);
         out->AllocationBase = m ? m->base : reinterpret_cast<void*>(e.begin);
         out->AllocationProtect = out->Protect;
-        out->Type = m ? 0x1000000 : 0x20000;
+        out->Type = m ? 0x1000000 : kMemPrivate;
     }
     return sizeof *out;
 }
@@ -339,16 +342,17 @@ uint32_t NtQueryVirtualMemory(void*, const void* p, int what, MEMORY_BASIC_INFOR
 struct WorkingPage { uint64_t address, flags; };
 int K32QueryWorkingSetEx(void*, WorkingPage* pages, uint32_t bytes) {
     thread_breathe();
+    if (!pages && bytes >= sizeof *pages) return answer(false, kErrBadParameter);
     for (uint32_t i = 0; i < bytes / sizeof *pages; i++)
         pages[i].flags = !in_pc_image(pages[i].address) && host_readable(pages[i].address, 1);
     return 1;
 }
 
-constexpr uint64_t kPage = 0x1000;
 constexpr uint32_t kAnyExecute = 0xf0;
 struct Pages { uint8_t* at; void* block; uint64_t size; };
 Pages g_pages[64];
-Pages* pages_at(const void* p) {
+uint32_t g_pages_lock;
+Pages* pages_at_locked(const void* p) {
     const uint64_t at = reinterpret_cast<uint64_t>(p);
     for (Pages& g : g_pages)
         if (g.at && at - reinterpret_cast<uint64_t>(g.at) < g.size) return &g;
@@ -360,16 +364,14 @@ bool no_execute(uint32_t protection) {
     if (!told) told = true, logf("[pe] el mod quiere memoria ejecutable: aqui no hay");
     return true;
 }
-void* VirtualAlloc(void* where, uint64_t n, uint32_t, uint32_t protection) {
+void* VirtualAlloc(void* where, uint64_t n, uint32_t type, uint32_t protection) {
     constexpr uint64_t kMost = 32ull << 20;
-    constexpr uint32_t kExecReservePages = 32; // keep 128 KB of pc_spare exclusively for executable trampolines
+    constexpr uint32_t kExecReservePages = 32, kReserve = 0x2000u;
     const uint64_t at = reinterpret_cast<uint64_t>(where);
     if (where && pc_spare_in(at)) {
-        if (pc_spare_holds(at, n)) {
-            uint32_t ignored;
-            pc_spare_protect(at, n, protection, &ignored);
-            return where;
-        }
+        if (!n) return set_error(kErrBadParameter), nullptr;
+        if (!(type & kReserve) && pc_spare_protect(at, n, protection, nullptr))
+            return reinterpret_cast<void*>(at & ~(kPage - 1));
         void* const got = pc_spare_take_at(at, n, protection);
         return got ? got : (set_error(kErrAccess), nullptr);
     }
@@ -383,28 +385,43 @@ void* VirtualAlloc(void* where, uint64_t n, uint32_t, uint32_t protection) {
         }
     }
     if (no_execute(protection)) return set_error(kErrAccess), nullptr;
-    if (where) return pages_at(where) ? where : (set_error(kErrBadParameter), nullptr);
+    if (where) {
+        const SpinGuard guard(&g_pages_lock);
+        const bool ok = !(type & kReserve) && pages_at_locked(where) != nullptr;
+        return ok ? where : (set_error(kErrBadParameter), nullptr);
+    }
     if (n == 0 || n > kMost) return set_error(kErrBadParameter), nullptr;
     n = (n + kPage - 1) & ~(kPage - 1);
-    for (Pages& g : g_pages) {
-        if (g.at) continue;
-        void* const block = malloc(n + kPage);
-        if (!block) break;
-        g = {reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(block) + kPage - 1) & ~(kPage - 1)), block, n};
-        return memset(g.at, 0, n);
+    void* const block = malloc(n + kPage);
+    if (!block) return set_error(kErrAccess), nullptr;
+    uint8_t* const aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(block) + kPage - 1) & ~(kPage - 1));
+    memset(aligned, 0, n);
+    {
+        const SpinGuard guard(&g_pages_lock);
+        for (Pages& g : g_pages) {
+            if (g.at) continue;
+            g = {aligned, block, n};
+            return aligned;
+        }
     }
+    free(block);
     return set_error(kErrAccess), nullptr;
 }
 int VirtualFree(void* p, uint64_t, uint32_t how) {
     constexpr uint32_t kRelease = 0x8000;
     if (pc_spare_holds(reinterpret_cast<uint64_t>(p), 1)) return how != kRelease || pc_spare_give(p) || answer(false, kErrBadParameter);
-    Pages* const g = pages_at(p);
-    if (!g || (how == kRelease && g->at != p)) return answer(false, kErrBadParameter);
-    if (how == kRelease) free(g->block), *g = {};
+    void* block = nullptr;
+    {
+        const SpinGuard guard(&g_pages_lock);
+        Pages* const g = pages_at_locked(p);
+        if (!g || (how == kRelease && g->at != p)) return answer(false, kErrBadParameter);
+        if (how == kRelease) block = g->block, *g = {};
+    }
+    if (block) free(block);
     return 1;
 }
-static bool pc_range_mapped(uint64_t at, uint64_t n, bool* runs) {
-    if (!n || !in_pc_image(at) || !in_pc_image(at + n - 1)) return false;
+bool pc_range_mapped(uint64_t at, uint64_t n, bool* runs) {
+    if (!n || n > pc_size() || at + n - 1 < at || !in_pc_image(at + n - 1)) return false;
     bool any_run = false;
     for (uint64_t p = at & ~(kPage - 1); p <= ((at + n - 1) & ~(kPage - 1)); p += kPage) {
         if (!pc_page_exists(p) || !host_writable(p, 1)) return false;
@@ -448,7 +465,7 @@ const Row kRows[] = {
 #define ROW_MS_AS(name, f) {name, reinterpret_cast<void*>(&f)}
     ROW_MS(GetModuleHandleA), ROW_MS(GetModuleHandleW), ROW_MS(GetModuleHandleExA), ROW_MS(GetModuleHandleExW),
     ROW_MS(LoadLibraryA), ROW_MS(LoadLibraryW), ROW_MS(LoadLibraryExW), ROW_MS(LoadLibraryExA), VP_ROW(FreeLibrary), VP_ROW(DisableThreadLibraryCalls),
-    VP_ROW(GetProcAddress), VP_ROW(GetModuleFileNameW), VP_ROW(GetModuleFileNameA),
+    VP_ROW(GetProcAddress), VP_ROW_AS("GetModuleFileNameW", module_file_name<wchar_t>), VP_ROW_AS("GetModuleFileNameA", module_file_name<char>),
     ROW_MS(K32EnumProcessModules), ROW_MS_AS("EnumProcessModules", K32EnumProcessModules),
     VP_ROW(K32GetModuleInformation), VP_ROW_AS("GetModuleInformation", K32GetModuleInformation),
     VP_ROW(K32GetModuleBaseNameW), VP_ROW_AS("GetModuleBaseNameW", K32GetModuleBaseNameW),

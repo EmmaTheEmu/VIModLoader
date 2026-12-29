@@ -157,8 +157,12 @@ VfsFile* with_room(const char* path, size_t size) {
         f = vfs_stat(path, &there) ? nullptr : find_or_add(name);
     }
     if (!f) return nullptr;
-    if (f->removed) f->size = 0, f->removed = 0;
-    if (grow(f, size, (size > f->size ? size : f->size) * 3 / 2 + 64, true)) return f;
+    const bool was_removed = f->removed != 0;
+    const size_t cur = was_removed ? 0 : f->size;
+    if (grow(f, size, (size > cur ? size : cur) * 3 / 2 + 64, !was_removed)) {
+        if (was_removed) f->size = 0, f->removed = 0;
+        return f;
+    }
     if (never_written(f)) drop(f);
     return nullptr;
 }
@@ -201,10 +205,11 @@ const VfsFile* vfs_bring(const char* path) {
 }
 
 bool vfs_write_at(const char* path, size_t at, const void* data, size_t size) {
+    if (size > ~size_t{0} - at) return false;
     VfsFile* const f = with_room(path, at + size);
     if (!f) return false;
     if (at > f->size) memset(f->data + f->size, 0, at - f->size);
-    memcpy(f->data + at, data, size);
+    if (size) memcpy(f->data + at, data, size);
     if (at + size > f->size) f->size = static_cast<uint32_t>(at + size);
     touched(f);
     return true;

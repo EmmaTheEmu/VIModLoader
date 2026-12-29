@@ -172,18 +172,16 @@ static void log_tag_hex2(struct RpfState* st, uint32_t tag, uint32_t v1, uint32_
 
 static const char* idb_leaf(const struct RpfState* st, const char* s) {
     if (!s) return NULL;
-    while (*s && *s != ':') s++;
-    if (*s != ':') return NULL;
-    s++;
+    size_t n = 0;
+    while (n < RPF_PATH_MAX && s[n] && s[n] != ':') n++;
+    if (n >= RPF_PATH_MAX || s[n] != ':') return NULL;
+    s += n + 1;
     if (!starts_with(s, st->str.idb_dir, 1)) return NULL;
     const char* leaf = s + my_strnlen(st->str.idb_dir, sizeof(st->str.idb_dir));
     return *leaf ? leaf : NULL;
 }
-static int is_story_idb(const struct RpfState* st, const char* s) {
-    return starts_with(s, st->str.story_pfx, 1) && idb_leaf(st, s) != NULL;
-}
 static int is_addon_pack_dir(const struct RpfState* st, const char* rel, size_t rlen) {
-    return rel && rlen > 5 && starts_with(rel, st->str.pack_pfx, 1) && (rel[4] == '/' || rel[4] == '\\');
+    return rlen > 5 && starts_with(rel, st->str.pack_pfx, 1) && (rel[4] == '/' || rel[4] == '\\');
 }
 static int is_addon_hash(const struct RpfState* st, uint32_t h) {
     uint32_t n = st->addon_count > RPF_MAX_ADDONS ? RPF_MAX_ADDONS : st->addon_count;
@@ -202,10 +200,11 @@ static const char* strip_app0_rel(const struct RpfState* st, const char* path, s
     return rel;
 }
 
-static size_t resolve_mod_path(const struct RpfState* st, const char* rel, size_t rlen, char* out_cand, size_t out_cap) {
+static size_t resolve_mod_path(const struct RpfState* st, const char* rel, size_t rlen, char out_cand[RPF_PATH_MAX]) {
+    if ((rel[rlen - 1] == '/' || rel[rlen - 1] == '\\') && !is_addon_pack_dir(st, rel, rlen)) return 0;
     size_t pfx_len = st->mod_prefix_len;
-    if (!rel || !rlen || !pfx_len || pfx_len >= RPF_MOD_PFX_MAX) return 0;
-    if (rlen >= out_cap || pfx_len >= out_cap - rlen) return 0;
+    if (!pfx_len || pfx_len >= RPF_MOD_PFX_MAX) return 0;
+    if (rlen >= RPF_PATH_MAX || pfx_len >= RPF_PATH_MAX - rlen) return 0;
     size_t total = pfx_len + rlen;
     for (size_t i = 0; i < pfx_len; i++) out_cand[i] = st->str.mod_prefix[i];
     int has_upper = 0;
@@ -226,7 +225,7 @@ static size_t resolve_mod_path(const struct RpfState* st, const char* rel, size_
 }
 
 static void maybe_log_app0(struct RpfState* st, const char* rel, size_t rlen, int match_dlcl, uint32_t cap) {
-    if (st->log_seen >= cap) return;
+    if (__atomic_load_n(&st->log_seen, __ATOMIC_RELAXED) >= cap) return;
     if (!has_rpf_ext(rel, rlen) && !is_addon_pack_dir(st, rel, rlen) &&
         !has_substr4(rel, RPF_TAG('s', 'e', 't', 'u')) &&
         !(match_dlcl && has_substr4(rel, RPF_TAG('d', 'l', 'c', 'l')))) return;
@@ -234,7 +233,6 @@ static void maybe_log_app0(struct RpfState* st, const char* rel, size_t rlen, in
         log_tag_str(st, RPF_TAG('A', 'P', 'P', '0'), rel);
 }
 
-__attribute__((visibility("hidden")))
 char* hkFixPath(char* out, const char* in) {
     if (!is_user_ptr((uintptr_t)out)) return out;
     if (!is_user_ptr((uintptr_t)in)) { out[0] = '\0'; return out; }
@@ -249,8 +247,8 @@ char* hkFixPath(char* out, const char* in) {
     const char* rel = strip_app0_rel(st, out, &rlen);
     if (rel) {
         char cand[RPF_PATH_MAX];
-        size_t total = resolve_mod_path(st, rel, rlen, cand, RPF_PATH_MAX);
-        if (total > 0 && total < RPF_PATH_MAX) {
+        size_t total = resolve_mod_path(st, rel, rlen, cand);
+        if (total > 0) {
             for (size_t i = 0; i <= total; i++) out[i] = cand[i];
             if (__atomic_fetch_add(&st->fix_redir, 1u, __ATOMIC_RELAXED) < 120u)
                 log_tag_str(st, RPF_TAG('R', 'E', 'D', 'R'), cand + st->mod_prefix_len);
@@ -273,7 +271,6 @@ static uint8_t* find_pack_entry(uint64_t list_ptr, uint32_t want_hash) {
     return NULL;
 }
 
-__attribute__((visibility("hidden")))
 uint8_t hkRunGroup(uint64_t mgr, uint8_t* entry, uint32_t* group) {
     struct RpfState* st = &g_rpf_state;
     __atomic_fetch_add(&st->rg_calls, 1u, __ATOMIC_RELAXED);
@@ -309,7 +306,7 @@ uint8_t hkRunGroup(uint64_t mgr, uint8_t* entry, uint32_t* group) {
     }
 
     uint8_t res = tramp_rungroup(mgr, entry, group);
-    if (st->rg_logs < 40u || pack == RPF_HASH_TRIGGER_PACK || is_addon_hash(st, pack)) {
+    if (__atomic_load_n(&st->rg_logs, __ATOMIC_RELAXED) < 40u || pack == RPF_HASH_TRIGGER_PACK || is_addon_hash(st, pack)) {
         if (__atomic_fetch_add(&st->rg_logs, 1u, __ATOMIC_RELAXED) < 120u) {
             struct LogBuf lb;
             log_begin(&lb, st, RPF_TAG('R', 'G', 0, 0));
@@ -332,15 +329,18 @@ static uint8_t hkSetCatCommon(SetCatFn orig, uint8_t* slot, uint8_t* load) {
         uint64_t loadFile = *(const uint64_t*)load;
         const char* active = (const char*)(slot + RPF_SLOT_ACTIVE_NAME_OFF);
         const char* next = (const char*)(load + RPF_LOAD_NEXT_NAME_OFF);
-        const char* act_leaf = idb_leaf(st, active);
-        const char* nxt_leaf = idb_leaf(st, next);
-        if (!takeAway && activeFile && loadFile && act_leaf && nxt_leaf &&
-            !is_story_idb(st, active) && is_story_idb(st, next) && my_strieq(act_leaf, nxt_leaf)) {
-            __atomic_fetch_add(&st->cat_blocks, 1u, __ATOMIC_RELAXED);
-            log_tag_str(st, RPF_TAG('K', 'E', 'E', 'P'), active);
-            return 1u;
+        if (!takeAway && activeFile && loadFile) {
+            const char* act_leaf = idb_leaf(st, active);
+            const char* nxt_leaf = idb_leaf(st, next);
+            if (act_leaf && nxt_leaf &&
+                !starts_with(active, st->str.story_pfx, 1) && starts_with(next, st->str.story_pfx, 1) &&
+                my_strieq(act_leaf, nxt_leaf)) {
+                __atomic_fetch_add(&st->cat_blocks, 1u, __ATOMIC_RELAXED);
+                log_tag_str(st, RPF_TAG('K', 'E', 'E', 'P'), active);
+                return 1u;
+            }
         }
-        if (loadFile && st->cat_logs < 30u && has_substr4(next, RPF_TAG('i', 't', 'e', 'm'))) {
+        if (loadFile && __atomic_load_n(&st->cat_logs, __ATOMIC_RELAXED) < 30u && has_substr4(next, RPF_TAG('i', 't', 'e', 'm'))) {
             if (__atomic_fetch_add(&st->cat_logs, 1u, __ATOMIC_RELAXED) < 30u)
                 log_tag_str(st, RPF_TAG('C', 'A', 'T', 'L'), next);
         }
@@ -348,28 +348,25 @@ static uint8_t hkSetCatCommon(SetCatFn orig, uint8_t* slot, uint8_t* load) {
     return orig(slot, load);
 }
 
-__attribute__((visibility("hidden"))) uint8_t hkSetCat0(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat0, s, l); }
-__attribute__((visibility("hidden"))) uint8_t hkSetCat1(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat1, s, l); }
-__attribute__((visibility("hidden"))) uint8_t hkSetCat2(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat2, s, l); }
-__attribute__((visibility("hidden"))) uint8_t hkSetCat3(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat3, s, l); }
+uint8_t hkSetCat0(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat0, s, l); }
+uint8_t hkSetCat1(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat1, s, l); }
+uint8_t hkSetCat2(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat2, s, l); }
+uint8_t hkSetCat3(uint8_t* s, uint8_t* l) { return hkSetCatCommon(tramp_setcat3, s, l); }
 
-__attribute__((visibility("hidden")))
 void* hkGetDevice(const char* path, int readOnly) {
     struct RpfState* st = &g_rpf_state;
     if (path && path[0]) {
         size_t rlen = 0;
         const char* rel = strip_app0_rel(st, path, &rlen);
         if (rel) {
-            int is_dir_req = rel[rlen - 1] == '/' || rel[rlen - 1] == '\\';
             char cand[RPF_PATH_MAX];
-            if ((!is_dir_req || is_addon_pack_dir(st, rel, rlen)) &&
-                resolve_mod_path(st, rel, rlen, cand, RPF_PATH_MAX) > 0) {
+            if (resolve_mod_path(st, rel, rlen, cand) > 0) {
                 if (__atomic_fetch_add(&st->gdev_logs, 1u, __ATOMIC_RELAXED) < 120u)
                     log_tag_str(st, RPF_TAG('G', 'D', 'E', 'V'), rel);
                 return (void*)g_fiDeviceLocal;
             }
             maybe_log_app0(st, rel, rlen, 0, 45u);
-        } else if (st->grpf_logs < 20u && has_rpf_ext(path, my_strnlen(path, RPF_PATH_MAX))) {
+        } else if (__atomic_load_n(&st->grpf_logs, __ATOMIC_RELAXED) < 20u && has_rpf_ext(path, my_strnlen(path, RPF_PATH_MAX))) {
             if (__atomic_fetch_add(&st->grpf_logs, 1u, __ATOMIC_RELAXED) < 20u)
                 log_tag_str(st, RPF_TAG('G', 'R', 'P', 'F'), path);
         }
@@ -395,6 +392,7 @@ static int pread_all(int fd, uint64_t off, uint64_t rem, uint8_t* dst, uint8_t* 
     while (rem > 0) {
         size_t chunk = bounce && rem > bounce_cap ? bounce_cap : (size_t)rem;
         int64_t got = plt_sceKernelPread(fd, bounce ? bounce : dst, chunk, (int64_t)off);
+        if (got == (int64_t)(int32_t)0x80020004 || got == -4) continue;
         if (got <= 0) {
             if (out_total) *out_total = total;
             return 0;
@@ -436,13 +434,13 @@ static int acquire_busy_slot(struct RpfState* st, uint64_t b) {
     return -1;
 }
 
-__attribute__((visibility("hidden")))
 uint8_t hkAprBatchRead(void* dev, void* batch, uint64_t handle, uint64_t file_off, uint8_t* dst, uint64_t dst_off, uint64_t size) {
+    struct RpfState* st = &g_rpf_state;
     if (handle >= RPF_MIN_FD && handle < RPF_MAX_FD) {
         if (!size) return 1u;
-        struct RpfState* st = &g_rpf_state;
         uint8_t* ptr = dst + dst_off;
         if ((uint64_t)ptr >= RPF_AMM_VA_MIN) {
+            if (!batch) return 0u;
             /* AMM virtual memory (CPU_WRITE|GPU_RW): defer until SubmitBatch completes AMM map */
             spin_acquire(&st->pend_lock);
             int queued = 0;
@@ -456,6 +454,7 @@ uint8_t hkAprBatchRead(void* dev, void* batch, uint64_t handle, uint64_t file_of
             spin_release(&st->pend_lock);
             if (!queued) {
                 log_tag_hex2(st, RPF_TAG('P', 'F', 'U', 'L'), (uint32_t)handle, (uint32_t)size);
+                take_batch_reads(st, (uint64_t)batch, NULL, RPF_MAX_PEND);
                 return 0u;
             }
             return 1u;
@@ -464,12 +463,15 @@ uint8_t hkAprBatchRead(void* dev, void* batch, uint64_t handle, uint64_t file_of
             log_tag_hex2(st, RPF_TAG('P', 'R', 'E', 'D'), (uint32_t)handle, (uint32_t)size);
         return pread_all((int)handle, file_off, size, ptr, NULL, 0, NULL) ? 1u : 0u;
     }
-    return tramp_batchread(dev, batch, handle, file_off, dst, dst_off, size);
+    uint8_t ret = tramp_batchread(dev, batch, handle, file_off, dst, dst_off, size);
+    if (!ret && batch && __atomic_load_n(&st->pend_cnt, __ATOMIC_ACQUIRE) > 0u)
+        take_batch_reads(st, (uint64_t)batch, NULL, RPF_MAX_PEND);
+    return ret;
 }
 
-__attribute__((visibility("hidden")))
 uint8_t hkIsComplete(void* dev, void* batch) {
     (void)dev;
+    if (!batch) return 0u;
     struct RpfState* st = &g_rpf_state;
     uint64_t b = (uint64_t)batch;
     for (uint32_t s = 0; s < RPF_MAX_BUSY; s++)
@@ -478,20 +480,25 @@ uint8_t hkIsComplete(void* dev, void* batch) {
     return (*status == RPF_BATCH_DONE) ? 1u : 0u;
 }
 
-__attribute__((visibility("hidden")))
 uint8_t hkSubmitBatch(void* dev, void* batch) {
     struct RpfState* st = &g_rpf_state;
-    if (__atomic_load_n(&st->pend_cnt, __ATOMIC_ACQUIRE) == 0u) return tramp_submit(dev, batch);
+    if (!batch || __atomic_load_n(&st->pend_cnt, __ATOMIC_ACQUIRE) == 0u) return tramp_submit(dev, batch);
     uint64_t b = (uint64_t)batch;
     struct RpfPendRead local[RPF_SUBMIT_CHUNK];
     uint32_t nlocal = take_batch_reads(st, b, local, RPF_SUBMIT_CHUNK);
     if (nlocal == 0u) return tramp_submit(dev, batch);
 
     int bslot = acquire_busy_slot(st, b);
-    uint8_t ret = tramp_submit(dev, batch);
     if (bslot < 0) {
         log_tag_hex2(st, RPF_TAG('B', 'F', 'U', 'L'), (uint32_t)b, nlocal);
         take_batch_reads(st, b, NULL, RPF_MAX_PEND);
+        return 0u;
+    }
+    uint8_t ret = tramp_submit(dev, batch);
+    if (!ret) {
+        log_tag_hex2(st, RPF_TAG('S', 'E', 'R', 'R'), (uint32_t)b, nlocal);
+        take_batch_reads(st, b, NULL, RPF_MAX_PEND);
+        __atomic_store_n(&st->busy[bslot], 0ull, __ATOMIC_RELEASE);
         return 0u;
     }
 
@@ -507,18 +514,22 @@ uint8_t hkSubmitBatch(void* dev, void* batch) {
     }
 
     uint8_t bounce[4096];
+    int io_ok = 1;
     do {
         for (uint32_t i = 0; i < nlocal; i++) {
             uint32_t total = 0;
-            pread_all((int)local[i].fd, local[i].file_off, local[i].size,
-                      (uint8_t*)(uintptr_t)local[i].ptr, bounce, sizeof(bounce), &total);
-            if (__atomic_fetch_add(&st->tile_logs, 1u, __ATOMIC_RELAXED) < 10u)
+            if (!pread_all((int)local[i].fd, local[i].file_off, local[i].size,
+                           (uint8_t*)(uintptr_t)local[i].ptr, bounce, sizeof(bounce), &total)) {
+                log_tag_hex2(st, RPF_TAG('P', 'E', 'R', 'R'), local[i].fd, total);
+                io_ok = 0;
+            } else if (__atomic_fetch_add(&st->tile_logs, 1u, __ATOMIC_RELAXED) < 10u) {
                 log_tag_hex2(st, RPF_TAG('T', 'I', 'L', 'E'), local[i].fd, total);
+            }
         }
         nlocal = take_batch_reads(st, b, local, RPF_SUBMIT_CHUNK);
     } while (nlocal > 0u);
 
     __asm__ volatile("sfence" ::: "memory");
     __atomic_store_n(&st->busy[bslot], 0ull, __ATOMIC_RELEASE);
-    return ret;
+    return io_ok ? ret : 0u;
 }

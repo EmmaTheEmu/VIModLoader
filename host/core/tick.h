@@ -59,6 +59,7 @@ bool tick_borrow(uint32_t (*real_ms)(), uint32_t ms, WorkFn work, void* user);
 
 bool script_alive();
 bool in_script();
+bool script_stack_bounds(uint64_t* low, uint64_t* high);
 
 bool vpWait(uint32_t ms);
 constexpr int kRounds = 2;

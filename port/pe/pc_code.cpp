@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../win32/pcimage.h"
+#include "abi.h"
 #include "pc_camera.h"
 #include "pc_crowd.h"
 #include "pc_menu.h"
@@ -22,9 +23,9 @@
 
 namespace vp {
 namespace pe {
+void logf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 namespace {
 
-constexpr uint32_t kPlayerAt = 0xAB56E38;
 constexpr uint32_t kNoTransactionAt = 0xAB3CD80;
 constexpr uint32_t kNewIdAt = 0xABB6900;
 constexpr uint32_t kPedPoolAt = 0xABB6918;
@@ -73,7 +74,7 @@ constexpr Entry kEntries[] = {
     {kPcFindItem, 8, 16, PcCall::FindItem, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F}},
     {0x0D35050, 0, 0, PcCall::VehicleObject, {}},
     {0x0DAABA0, 12, 20, PcCall::Commit, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E}},
-    {kPcVestAfterLook, 6, 6, PcCall::None, {0xE8, 0xBB, 0x40, 0xBA, 0x01, 0xC3}},
+    {kPcVestAfterLook - 4, 14, 14, PcCall::None, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0xBB, 0x40, 0xBA, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3}},
     {0x0FE83B0, 12, 12, PcCall::PiecesOf, {0x89, 0xC8, 0x25, 0, 0, 0x3E, 0, 0x3D, 0, 0, 0x06, 0}},
     {0x1143140, 9, 19, PcCall::SetListOf, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E}},
     {0x1143180, 15, 27, PcCall::SetOf, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x44, 0x89, 0xC1, 0x48, 0x89, 0xF1, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5F, 0x5E, 0x41, 0x5E}},
@@ -176,7 +177,7 @@ constexpr Entry kEntries[] = {
     {0x3E8E030, 0, 0, PcCall::Native, {}},
     {0x3E8EE50, 0, 0, PcCall::Native, {}},
     {0x3E8F0B0, 0, 0, PcCall::Native, {}},
-    {kPcStripAskedCall, 5, 6, PcCall::None, {0xE8, 0xB1, 0xAB, 0x00, 0x00, 0xC3}},
+    {kPcStripAskedCall - 4, 9, 14, PcCall::None, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0xB1, 0xAB, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3}},
     {0x3E90E17, 8, 8, PcCall::None, {0xE8, 0xC4, 0x4F, 0, 0, 0xCC, 0xCC, 0xCC}},
     {0x3E93953, 8, 8, PcCall::None, {0x48, 0x8B, 0x0D, 0xA6, 0x05, 0, 0, 0xCC}},
     {0x3E950FF, 3, 3, PcCall::None, {0x44, 0x89, 0xC3}},
@@ -195,7 +196,7 @@ constexpr Entry kEntries[] = {
     {kPcPlayerNative + 44, 4, 29, PcCall::None, {0x0F, 0x10, 0x03, 0x48, 0x8B, 0x46, 0x08, 0x0F, 0x11, 0, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3,
                                                  0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xEB, 0xC7}},
     {kPcSetLabel, 9, 20, PcCall::SetLabel, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xD6, 0xE8, 0x07, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3}},
-    {kPcVestAfterHit, 6, 6, PcCall::None, {0xE8, 0x0B, 0x74, 0xFC, 0xFD, 0xC3}},
+    {kPcVestAfterHit - 4, 14, 14, PcCall::None, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x0B, 0x74, 0xFC, 0xFD, 0x48, 0x83, 0xC4, 0x28, 0xC3}},
     {kPcBoneIndex, 10, 17, PcCall::BoneIndex, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x74, 0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E}},
     {kPcClosestPed, 10, 23, PcCall::None, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0x31, 0xC0, 0xC3}},
     {0x4D9C130, 12, 12, PcCall::None, {0xE9, 0x1B, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}},
@@ -221,7 +222,7 @@ constexpr Entry kEntries[] = {
 constexpr uint32_t end_of(const Entry& e) { return e.rva + e.size + (e.call == PcCall::None ? 0 : kJumpSize); }
 
 struct Fact { uint32_t rva, size; };
-constexpr Fact kFacts[] = {{kPcActions, 3432}, {kPcCameraFunctions, 48}, {kPcNoItem, 4}, {kPcProperties, 16}, {kPcAtmosphere, 8}, {kPcStoryFlag, 8}, {kPcConditions, 16}, {kPcUiRegistry, 8}, {kPcMissionFlag, 1}, {kPcInventories, 8}, {kPcUnlockMgr, 8}, {kPcRelationship, 8}, {kPcEyeCount, 2}, {kNoTransactionAt, 4}, {kPcWeather, kWeatherSize}, {kPlayerAt, 8}, {kPcPedGrid, 8}, {kPcItemCatalog, 16}, {kNewIdAt, 16}, {kPedPoolAt, 8}, {kPcLimitTable, 8}, {kCurrencyTableAt, 8}, {kPcAwardsRoot, 8}, {kPcStock, 8}, {kPcScriptHeap, 8}, {kPcScriptHeapSize, 8}};
+constexpr Fact kFacts[] = {{kPcActions, 3432}, {kPcCameraFunctions, 48}, {kPcNoItem, 4}, {kPcProperties, 16}, {kPcAtmosphere, 8}, {kPcStoryFlag, 8}, {kPcConditions, 16}, {kPcUiRegistry, 8}, {kPcMissionFlag, 1}, {kPcInventories, 8}, {kPcUnlockMgr, 8}, {kPcRelationship, 8}, {kPcEyeCount, 2}, {kNoTransactionAt, 4}, {kPcWeather, kWeatherSize}, {kPcPlayerAt, 8}, {kPcPedGrid, 8}, {kPcItemCatalog, 16}, {kNewIdAt, 16}, {kPedPoolAt, 8}, {kPcLimitTable, 8}, {kCurrencyTableAt, 8}, {kPcAwardsRoot, 8}, {kPcStock, 8}, {kPcScriptHeap, 8}, {kPcScriptHeapSize, 8}};
 
 constexpr bool apart() {
     for (size_t i = 1; i < sizeof kEntries / sizeof kEntries[0]; i++)
@@ -260,7 +261,7 @@ uint64_t target_of(const Entry& e) {
     case PcCall::Bank: case PcCall::Stash: case PcCall::Cash: case PcCall::Total: case PcCall::Hud:
     case PcCall::InventoryCash: case PcCall::CurrencyDef: case PcCall::FindSlots: case PcCall::FindRemovals:
     case PcCall::NewTransaction: case PcCall::MakeChange: case PcCall::AddChange: case PcCall::Commit:
-    case PcCall::FreeChange: case PcCall::ForEach: case PcCall::ItemLookup: case PcCall::Remove:
+    case PcCall::FreeChange: case PcCall::ForEach: case PcCall::Remove:
     case PcCall::Pay: case PcCall::Free: case PcCall::Ready: case PcCall::PedEntity:
     case PcCall::EntityFromHandle:
         return pc_money_call(e.call);
@@ -287,13 +288,20 @@ uint64_t target_of(const Entry& e) {
     }
 }
 
+uint64_t pc_missing_target() { return 0; }
+
 void put_entry(uint64_t base, const Entry& e) {
     const uint8_t jump[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const uint64_t at = base + e.rva;
     memcpy(reinterpret_cast<void*>(at), e.code, e.size);
     if (e.call == PcCall::None) return;
+    uint64_t target = target_of(e);
+    if (!target) {
+        logf("[pe] destino nulo para funcion de PC +%#x", e.rva);
+        target = reinterpret_cast<uint64_t>(&Ms<&pc_missing_target>::call);
+    }
     memcpy(reinterpret_cast<void*>(at + e.size), jump, sizeof jump);
-    put(at + e.size + sizeof jump, target_of(e));
+    put(at + e.size + sizeof jump, target);
 }
 
 void put_nothing(uint64_t base) {
@@ -372,13 +380,13 @@ bool pc_code_install() {
         put_entry(base, e);
         if (e.known) pc_known(e.rva, e.known);
     }
-    put(base + kPlayerAt, pc_money_player());
+    put(base + kPcPlayerAt, pc_money_player());
     put(base + kNoTransactionAt, kPcNoTransaction);
     put(base + kNewIdAt, uint64_t{0}), put(base + kNewIdAt + 8, uint64_t{0});
     put(base + kCurrencyTableAt, uint64_t{0});
     put(base + kPedPoolAt, pc_world_ped_pool()), put(base + kPcPedGrid, pc_crowd_table());
     put(base + kPcItemCatalog, uint64_t{0}), put(base + kPcItemCatalog + 8, uint64_t{0});
-    pc_known(kPlayerAt, 8), pc_known(kNoTransactionAt, 4), pc_known(kNewIdAt, 16), pc_known(kPedPoolAt, 8), pc_known(kPcPedGrid, 8), pc_known(kPcItemCatalog, 16), pc_known(kPcWeather, kWeatherSize);
+    pc_known(kPcPlayerAt, 8), pc_known(kNoTransactionAt, 4), pc_known(kNewIdAt, 16), pc_known(kPedPoolAt, 8), pc_known(kPcPedGrid, 8), pc_known(kPcItemCatalog, 16), pc_known(kPcWeather, kWeatherSize);
     pc_known(kPcNoItem, 4), pc_known(kPcInventories, 8), pc_known(kPcUnlockMgr, 8), pc_known(kPcLimitTable, 8), pc_known(kPcAwardsRoot, 8);
     pc_known(kPcUiRegistry, 8), pc_known(kPcEyeCount, 2), pc_known(kPcStock, 8);
     pc_known(kPcScriptHeap, 8), pc_known(kPcScriptHeapSize, 8);

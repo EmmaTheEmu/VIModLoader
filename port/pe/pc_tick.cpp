@@ -61,6 +61,15 @@ void run() {
 constexpr uint32_t kPage = 0x1000, kSparePages = kPcSpareSize / kPage;
 uint32_t g_spare[kSparePages];
 uint32_t g_spare_prot[kSparePages];
+uint32_t g_spare_lock;
+
+bool spare_holds_locked(uint64_t at, uint64_t n) {
+    const uint64_t offset = at - (g_image + kPcSpare);
+    if (!g_image || at < g_image + kPcSpare || offset >= kPcSpareSize || n > kPcSpareSize - offset) return false;
+    for (uint64_t p = offset / kPage; p <= (offset + (n ? n - 1 : 0)) / kPage; p++)
+        if (!g_spare[p]) return false;
+    return true;
+}
 
 }
 
@@ -117,6 +126,7 @@ bool pc_tick_opens(uint64_t at, uint64_t n) {
 void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot, uint32_t min_reserve_pages) {
     constexpr uint64_t kReach = 0x7fff0000;
     if (!g_image || !n || n > kPcSpareSize) return nullptr;
+    const SpinGuard guard(&g_spare_lock);
     const uint32_t pages = static_cast<uint32_t>((n + kPage - 1) / kPage);
     if (min_reserve_pages) {
         uint32_t free_pages = 0;
@@ -135,14 +145,15 @@ void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot, uint32_t min_res
     return nullptr;
 }
 void* pc_spare_take_at(uint64_t exact, uint64_t n, uint32_t prot) {
-    if (!g_image || !n || exact < g_image + kPcSpare) return nullptr;
+    if (!g_image || !n || n > kPcSpareSize || exact < g_image + kPcSpare) return nullptr;
     const uint64_t aligned = exact & ~uint64_t{kPage - 1};
     const uint64_t offset = aligned - (g_image + kPcSpare);
-    const uint64_t end = (exact + n + kPage - 1) & ~uint64_t{kPage - 1};
-    const uint64_t total = end - aligned;
-    if (offset >= kPcSpareSize || total > kPcSpareSize - offset) return nullptr;
+    const uint64_t tail = exact - aligned;
+    if (offset >= kPcSpareSize || n > kPcSpareSize - offset || tail > kPcSpareSize - offset - n) return nullptr;
+    const uint64_t total = (tail + n + kPage - 1) & ~uint64_t{kPage - 1};
     const uint32_t first = static_cast<uint32_t>(offset / kPage);
     const uint32_t pages = static_cast<uint32_t>(total / kPage);
+    const SpinGuard guard(&g_spare_lock);
     for (uint32_t p = first; p < first + pages; p++)
         if (g_spare[p]) return nullptr;
     for (uint32_t p = first; p < first + pages; p++) g_spare[p] = first + 1, g_spare_prot[p] = prot;
@@ -152,16 +163,14 @@ bool pc_spare_give(const void* p) {
     const uint64_t offset = reinterpret_cast<uint64_t>(p) - (g_image + kPcSpare);
     if (!g_image || offset >= kPcSpareSize || offset % kPage) return false;
     const uint32_t first = static_cast<uint32_t>(offset / kPage);
+    const SpinGuard guard(&g_spare_lock);
     if (g_spare[first] != first + 1) return false;
     for (uint32_t i = first; i < kSparePages && g_spare[i] == first + 1; i++) g_spare[i] = 0, g_spare_prot[i] = 0;
     return true;
 }
 bool pc_spare_holds(uint64_t at, uint64_t n) {
-    const uint64_t offset = at - (g_image + kPcSpare);
-    if (!g_image || at < g_image + kPcSpare || offset >= kPcSpareSize || n > kPcSpareSize - offset) return false;
-    for (uint64_t p = offset / kPage; p <= (offset + (n ? n - 1 : 0)) / kPage; p++)
-        if (!g_spare[p]) return false;
-    return true;
+    const SpinGuard guard(&g_spare_lock);
+    return spare_holds_locked(at, n);
 }
 bool pc_spare_in(uint64_t at) {
     return g_image && at >= g_image + kPcSpare && at - (g_image + kPcSpare) < kPcSpareSize;
@@ -170,6 +179,7 @@ bool pc_spare_query(uint64_t at, VirtualRegion* out) {
     if (!pc_spare_in(at)) return false;
     const uint64_t page_addr = at & ~uint64_t{kPage - 1};
     const uint32_t p = static_cast<uint32_t>((page_addr - (g_image + kPcSpare)) / kPage);
+    const SpinGuard guard(&g_spare_lock);
     const uint32_t owner = g_spare[p];
     const uint32_t pr = g_spare_prot[p];
     uint32_t end = p + 1;
@@ -179,7 +189,8 @@ bool pc_spare_query(uint64_t at, VirtualRegion* out) {
     return true;
 }
 bool pc_spare_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old) {
-    if (!pc_spare_holds(at, n)) return false;
+    const SpinGuard guard(&g_spare_lock);
+    if (!spare_holds_locked(at, n)) return false;
     const uint64_t offset = at - (g_image + kPcSpare);
     const uint64_t first = offset / kPage;
     const uint64_t last = (offset + (n ? n - 1 : 0)) / kPage;

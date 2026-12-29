@@ -171,7 +171,10 @@ int SetWindowPos(void* h, void* after, int x, int y, int cx, int cy, uint32_t fl
     if (!(flags & kNoMove)) w->x = x, w->y = y;
     if (!(flags & kNoSize)) w->w = cx, w->h = cy;
     if (flags & kShow) w->style |= kVisible;
-    if (flags & kHide) w->style &= ~kVisible;
+    if (flags & kHide) {
+        w->style &= ~kVisible;
+        if (g_front == w) g_front = &g_game;
+    }
     const int64_t where = reinterpret_cast<int64_t>(after);
     if (!(flags & kNoOrder) && (where == 0 || where == -1) && w->surface >= 0) host_surface_raise(w->surface);
     if (!(flags & (kNoActivate | kHide)) && is_visible(*w)) g_front = w;
@@ -221,7 +224,10 @@ uint32_t GetWindowThreadProcessId(void* h, uint32_t* process) {
     if (process) *process = process_id();
     return w == &g_game ? thread_game()->id : w->thread;
 }
-void* GetForegroundWindow() { return find(g_front) ? g_front : &g_game; }
+void* GetForegroundWindow() {
+    const Window* const w = find(g_front);
+    return w && is_visible(*w) ? g_front : &g_game;
+}
 int SetForegroundWindow(void* h) {
     Window* const w = need(h);
     if (!w || !is_visible(*w)) return 0;

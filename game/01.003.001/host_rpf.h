@@ -1,5 +1,4 @@
 #pragma once
-/* GTA VI PS5 01.003.001 RPF9 & DLC hook RVAs, regions, and prologues */
 #define RPF_RVA_SIG_PATCH  0x00c1eaf8
 #define RPF_RVA_FIXPATH    0x03724970
 #define RPF_RVA_RUNGROUP   0x0661dc50
@@ -26,7 +25,6 @@
 #define RPF_LEN_SETCAT     6
 #define RPF_LEN_GETDEVICE  8
 #define RPF_LEN_BATCHREAD  7
-#define RPF_LEN_ISCOMPLETE 9
 #define RPF_LEN_SUBMIT     8
 
 #define RPF_PRO_FIXPATH    0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53

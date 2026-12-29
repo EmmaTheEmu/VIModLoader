@@ -51,9 +51,6 @@ struct Region {
 static_assert(sizeof(Region) == 72, "SceKernelVirtualQueryInfo");
 constexpr int kCanRead = 1, kCanWrite = 2;
 constexpr int kThisOrNext = 1;
-}
-
-uint32_t host_ms() { return clock_ms(); }
 
 struct SpinGuard {
     uint32_t* lock;
@@ -64,20 +61,29 @@ struct SpinGuard {
     SpinGuard(const SpinGuard&) = delete;
     SpinGuard& operator=(const SpinGuard&) = delete;
 };
+}
+
+uint32_t host_ms() { return clock_ms(); }
 
 bool region_of(uint64_t at, Region* out) {
-    constexpr int kKept = 32;
+    constexpr int kKept = 64;
+    constexpr int64_t kCacheTicks = 32000000;
     static Region kept[kKept];
-    static uint32_t when;
+    static bool initialized;
+    static uint64_t when;
+    static uint32_t epoch;
     static int next;
     static uint32_t lock;
-    const uint32_t now = clock_ms();
+    const uint64_t now = __builtin_ia32_rdtsc();
+    uint32_t seen_epoch = 0;
     {
         const SpinGuard guard(&lock);
-        if (now - when >= 16u) {
+        if (!initialized || static_cast<int64_t>(now - when) >= kCacheTicks) {
             memset(kept, 0, sizeof kept);
+            initialized = true;
             when = now;
             next = 0;
+            epoch++;
         }
         for (const Region& r : kept) {
             if (at >= r.begin && at < r.end) {
@@ -85,6 +91,7 @@ bool region_of(uint64_t at, Region* out) {
                 return true;
             }
         }
+        seen_epoch = epoch;
     }
     Region r{};
     int failed;
@@ -95,8 +102,15 @@ bool region_of(uint64_t at, Region* out) {
     if (failed || at < r.begin || at >= r.end) return false;
     {
         const SpinGuard guard(&lock);
-        kept[next] = r;
-        next = (next + 1) % kKept;
+        if (epoch == seen_epoch) {
+            bool duplicate = false;
+            for (const Region& k : kept)
+                if (at >= k.begin && at < k.end) { duplicate = true; break; }
+            if (!duplicate) {
+                kept[next] = r;
+                next = (next + 1) % kKept;
+            }
+        }
     }
     *out = r;
     return true;

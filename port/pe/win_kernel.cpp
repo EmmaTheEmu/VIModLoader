@@ -80,7 +80,7 @@ void GetSystemInfo(SystemInfo* out) { *out = {9, 0x1000, 0x10000, 0x7ffffffeffff
 uint64_t GetTickCount64() { return clock_ms(); }
 uint32_t GetTickCount() { return clock_ms(); }
 
-uint32_t GetLastError() { return thread_now()->last_error; }
+uint32_t GetLastError() { return thread_last_error(); }
 void SetLastError(uint32_t e) { set_error(e); }
 void* GetCurrentProcess() { return reinterpret_cast<void*>(~0ull); }
 uint32_t GetCurrentProcessId() { return process_id(); }
@@ -116,7 +116,7 @@ wchar_t* GetEnvironmentStringsW() { return g_no_environment; }
 int FreeEnvironmentStringsW(wchar_t*) { return 1; }
 
 wchar_t* lstrcpyW(wchar_t* dst, const wchar_t* src) {
-    if (!dst || !src) return dst;
+    if (!dst || !src) return nullptr;
     wchar_t* p = dst;
     while ((*p++ = *src++) != 0) {}
     return dst;

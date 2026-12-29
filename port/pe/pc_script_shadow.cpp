@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../host/core/native_bridge.h"
+#include "../../host/core/native_call.h"
 #include "../../host/core/spawn.h"
 #include "../win32/pcimage.h"
 #include "abi.h"
@@ -64,8 +64,16 @@ uint32_t dec_u32(const uint8_t* p, int k0) {
 void enc_u32(uint8_t* p, int k0, uint32_t v) {
     for (int i = 0; i < 4; i++) p[i] = enc_op_byte(static_cast<uint8_t>(v >> (8 * i)), k0 + i);
 }
-bool is_branch32(uint16_t op) { return op == 156 || op == 159 || op == 161 || op == 162 || (op >= 164 && op <= 196); }
-bool is_token_op(uint16_t op) { return op == 47 || op == 135 || op == 136 || op == 151 || op == 377; }
+constexpr bool is_branch32(uint16_t op) { return op == 156 || op == 159 || op == 161 || op == 162 || (op >= 164 && op <= 196); }
+constexpr bool is_token_op(uint16_t op) { return op == 47 || op == 135 || op == 136 || op == 151; }
+constexpr bool check_op_lengths() {
+    if (kOpLen[139] != 8 || kOpLen[126] != 7 || kOpLen[133] != 7) return false;
+    if (kOpLen[47] != 6 || kOpLen[135] != 6 || kOpLen[136] != 6 || kOpLen[151] != 7) return false;
+    for (uint16_t op = 0; op < sizeof kOpLen; op++)
+        if (is_branch32(op) && kOpLen[op] != 6) return false;
+    return true;
+}
+static_assert(check_op_lengths(), "longitudes de opcodes traducidos");
 
 bool map_token(const ScriptProgramMap& map, uint32_t tok, Dir dir, uint32_t* out) {
     for (uint32_t i = 0; i < map.token_count; i++) {
@@ -100,7 +108,7 @@ uint32_t align_ins(const uint8_t* code, uint32_t start, uint32_t end) {
         int score = 0;
         while (pos + 2 <= end && score < 32) {
             const uint16_t op = dec_op(code + pos);
-            if (op >= 530 || kOpLen[op] < 2 || pos + kOpLen[op] > end) break;
+            if (op >= sizeof kOpLen || kOpLen[op] < 2 || pos + kOpLen[op] > end) break;
             pos += kOpLen[op];
             score++;
         }
@@ -113,7 +121,6 @@ uint32_t align_ins(const uint8_t* code, uint32_t start, uint32_t end) {
     return best;
 }
 
-// SysV->Win64 trampoline pool in pc_spare for mod-injected script NATIVE handlers.
 constexpr uint32_t kMaxTramps = 64, kTrampStride = 32;
 struct NativeTramp { uint32_t pc_rva, ps5_rva; uint64_t target; };
 NativeTramp g_tramps[kMaxTramps];
@@ -124,9 +131,8 @@ uint32_t g_shadow_lock, g_commit_lock, g_tramp_lock;
 void script_native_thunk(uint32_t slot, NativeCtx* ctx) {
     if (slot >= __atomic_load_n(&g_tramp_count, __ATOMIC_ACQUIRE)) return;
     const uint64_t target = g_tramps[slot].target;
-    if (!target) return;
+    if (!target || !thread_ensure_gs()) return;
     pc_script_sync_live();
-    if (!thread_ensure_gs()) return;
     reinterpret_cast<MsFn<void, PcNativeContext*>>(target)(reinterpret_cast<PcNativeContext*>(ctx));
 }
 
@@ -159,17 +165,25 @@ bool script_native_tramp(uint32_t pc_rva, uint32_t* ps5_rva) {
     return true;
 }
 
-void translate_insn(const ScriptProgramMap& map, const ScriptSpan& s, uint32_t pc_pos, uint8_t* insn, uint8_t ilen, Dir dir) {
+bool translate_insn(const ScriptProgramMap& map, const ScriptSpan& s, uint32_t pc_pos, uint8_t* insn, uint8_t ilen, Dir dir) {
     const uint16_t op = dec_op(insn);
     if (op == 139 && ilen == 8) {
         const uint32_t rva = dec_u32(insn + 2, 0);
         uint32_t mapped = 0;
         if (dir == Dir::Ps5ToPc) {
             if (ps5_rva_to_pc_native(rva, &mapped)) enc_u32(insn + 2, 0, mapped);
-        } else if (pc_native_to_ps5_rva(rva, &mapped) ||
-                   (rva >= kPcHeaderSize && rva < kPcSpare + kPcSpareSize && script_native_tramp(rva, &mapped))) {
-            enc_u32(insn + 2, 0, mapped);
+            return true;
         }
+        const uint64_t base = pc_base();
+        const bool valid_pc_target = base && ((rva >= kPcSpare && rva < kPcSpare + kPcSpareSize && pc_spare_holds(base + rva, 1)) ||
+                                              (rva >= kPcHeaderSize && rva < kPcSpare && pc_page_runs(base + rva)));
+        if (pc_native_to_ps5_rva(rva, &mapped) || (valid_pc_target && script_native_tramp(rva, &mapped))) {
+            enc_u32(insn + 2, 0, mapped);
+            return true;
+        }
+        static int told;
+        if (told < 16) told++, logf("[pe] native de guion sin traducir: +%#x", rva);
+        return false;
     } else if ((op == 126 || op == 133) && ilen == 7) {
         if (dec_op_byte(insn[2], 0) == 0) {
             const uint32_t tgt = dec_u32(insn + 3, 1);
@@ -192,10 +206,11 @@ void translate_insn(const ScriptProgramMap& map, const ScriptSpan& s, uint32_t p
             if (new_rel != rel) enc_u32(insn + 2, 0, static_cast<uint32_t>(new_rel));
         }
     }
+    return true;
 }
 
-constexpr uint32_t kPageReadOnly = 0x02, kPageWritable = 0x04 | 0x40;
-constexpr uint32_t kMaxProxies = 4, kMaxSpans = 32, kProgHeader = 0x180;
+constexpr uint32_t kPageReadOnly = 0x02, kPageWritable = 0x04 | 0x08 | 0x40 | 0x80;
+constexpr uint32_t kMaxProxies = 16, kMaxSpans = 32, kProgHeader = 0x180;
 constexpr uint32_t kMaxFrames = 96, kFrameSize = 0x38;
 
 struct ScriptProxy {
@@ -203,21 +218,18 @@ struct ScriptProxy {
     uint64_t real_prog, real_code;
     uint32_t real_size;
     alignas(16) uint8_t fake_prog[kProgHeader];
-    void* shadow_raw;
     uint8_t* shadow;
     uint32_t shadow_size;
     uint8_t* baseline;
+    uint32_t* page_prot;
     uint32_t base_off[kMaxSpans];
     uint32_t span_aligned[kMaxSpans];
-    uint32_t prot;
-    uint32_t commits;
 };
 ScriptProxy g_proxies[kMaxProxies];
 uint32_t g_proxy_count;
 
 struct ProxyRoot {
     uint64_t real_root;
-    uint32_t count;
     alignas(16) uint8_t fake_root[kProgHeader];
     struct { uint64_t prog; uint32_t name, pad; uint32_t t0, t1; } imports[64];
 };
@@ -225,10 +237,10 @@ static_assert(sizeof(ProxyRoot::imports[0]) == 24, "entrada de importacion");
 ProxyRoot g_proxy_roots[kMaxProxies];
 uint32_t g_proxy_root_count;
 
-struct RootCacheEntry { uint64_t real, wrapped; };
+struct RootCacheEntry { uint32_t seq, gen; uint64_t real, code, wrapped; };
 constexpr uint32_t kRootCacheSize = 64;
 RootCacheEntry g_root_cache[kRootCacheSize];
-uint32_t g_root_cache_n;
+uint32_t g_root_cache_n, g_root_cache_next, g_root_cache_gen = 1;
 
 alignas(16) uint8_t g_main_frames[kMaxFrames * kFrameSize];
 struct ThreadScriptView {
@@ -237,11 +249,11 @@ struct ThreadScriptView {
     alignas(16) uint8_t frames[kMaxFrames * kFrameSize];
 };
 
-template <uint32_t N>
 struct AddrCache {
-    uint64_t items[N];
+    static constexpr uint32_t kItems = 128;
+    uint64_t items[kItems];
     bool has(uint64_t v) const {
-        for (uint32_t i = 0; i < N; i++) {
+        for (uint32_t i = 0; i < kItems; i++) {
             const uint64_t cur = __atomic_load_n(&items[i], __ATOMIC_ACQUIRE);
             if (cur == v) return true;
             if (cur == 0) return false;
@@ -250,7 +262,7 @@ struct AddrCache {
     }
     void add(uint64_t v) {
         if (!v) return;
-        for (uint32_t i = 0; i < N; i++) {
+        for (uint32_t i = 0; i < kItems; i++) {
             uint64_t cur = __atomic_load_n(&items[i], __ATOMIC_ACQUIRE);
             if (cur == v) return;
             if (cur == 0 && __atomic_compare_exchange_n(&items[i], &cur, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -258,8 +270,12 @@ struct AddrCache {
             if (cur == v) return;
         }
     }
+    void clear() {
+        for (uint32_t i = 0; i < kItems; i++) __atomic_store_n(&items[i], 0ull, __ATOMIC_RELEASE);
+    }
 };
-AddrCache<128> g_ok_tb, g_ok_ctx, g_ok_low, g_unmapped_prog;
+AddrCache g_unmapped_prog;
+uint32_t g_last_clear_ms, g_last_sweep_ms;
 
 const ScriptProgramMap* find_map(uint32_t name) {
     for (uint32_t i = 0; i < vp_script_map_count; i++)
@@ -290,12 +306,12 @@ void populate_proxy(ScriptProxy& p) {
         p.span_aligned[si] = pos;
         while (pos + 2 <= s.pc_end) {
             const uint16_t op = dec_op(p.shadow + pos);
-            const uint8_t ilen = op < 530 ? kOpLen[op] : 0;
+            const uint8_t ilen = op < sizeof kOpLen ? kOpLen[op] : 0;
             if (ilen < 2 || pos + ilen > s.pc_end) {
                 pos = align_ins(p.shadow, pos + 1, s.pc_end);
                 if (pos + 2 > s.pc_end) break;
                 const uint16_t op2 = dec_op(p.shadow + pos);
-                if (op2 >= 530 || kOpLen[op2] < 2 || pos + kOpLen[op2] > s.pc_end) { pos++; continue; }
+                if (op2 >= sizeof kOpLen || kOpLen[op2] < 2 || pos + kOpLen[op2] > s.pc_end) { pos++; continue; }
                 continue;
             }
             translate_insn(map, s, pos, p.shadow + pos, ilen, Dir::Ps5ToPc);
@@ -305,9 +321,10 @@ void populate_proxy(ScriptProxy& p) {
     }
 }
 
-void write_real(uint64_t dst, const uint8_t* src, uint32_t n) {
-    if (!n || !host_writable(dst, n)) return;
+bool write_real(uint64_t dst, const uint8_t* src, uint32_t n) {
+    if (!n || !host_writable(dst, n)) return false;
     memcpy(reinterpret_cast<void*>(dst), src, n);
+    return true;
 }
 
 void commit_span(ScriptProxy& p, uint32_t si) {
@@ -330,20 +347,30 @@ void commit_span(ScriptProxy& p, uint32_t si) {
     dirty_lo += s.pc_start;
     dirty_hi += s.pc_start;
 
-    uint32_t pos = dirty_lo > s.pc_start + 24 ? align_ins(p.shadow, dirty_lo - 24, s.pc_end) : p.span_aligned[si];
+    uint32_t pos = p.span_aligned[si];
+    while (pos < dirty_lo && pos + 2 <= s.pc_end) {
+        const uint16_t op = dec_op(base + (pos - s.pc_start));
+        const uint8_t ilen = op < sizeof kOpLen ? kOpLen[op] : 0;
+        if (ilen < 2 || pos + ilen > s.pc_end) {
+            pos++;
+            continue;
+        }
+        if (pos + ilen > dirty_lo) break;
+        pos += ilen;
+    }
     for (uint32_t k = dirty_lo; k < pos; k++) {
-        if (p.shadow[k] != base[k - s.pc_start]) {
-            write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(k) + s.delta), &p.shadow[k], 1);
+        if (p.shadow[k] != base[k - s.pc_start] &&
+            write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(k) + s.delta), &p.shadow[k], 1)) {
             base[k - s.pc_start] = p.shadow[k];
         }
     }
 
     while (pos < dirty_hi && pos + 2 <= s.pc_end) {
         const uint16_t op = dec_op(p.shadow + pos);
-        const uint8_t ilen = op < 530 ? kOpLen[op] : 0;
+        const uint8_t ilen = op < sizeof kOpLen ? kOpLen[op] : 0;
         if (ilen < 2 || pos + ilen > s.pc_end) {
-            if (pos >= dirty_lo && p.shadow[pos] != base[pos - s.pc_start]) {
-                write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(pos) + s.delta), &p.shadow[pos], 1);
+            if (pos >= dirty_lo && p.shadow[pos] != base[pos - s.pc_start] &&
+                write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(pos) + s.delta), &p.shadow[pos], 1)) {
                 base[pos - s.pc_start] = p.shadow[pos];
             }
             pos++;
@@ -355,33 +382,53 @@ void commit_span(ScriptProxy& p, uint32_t si) {
         }
         uint8_t out[18];
         memcpy(out, p.shadow + pos, ilen);
-        translate_insn(map, s, pos, out, ilen, Dir::PcToPs5);
-        write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(pos) + s.delta), out, ilen);
-        memcpy(base + (pos - s.pc_start), p.shadow + pos, ilen);
+        if (translate_insn(map, s, pos, out, ilen, Dir::PcToPs5) &&
+            write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(pos) + s.delta), out, ilen)) {
+            memcpy(base + (pos - s.pc_start), p.shadow + pos, ilen);
+        }
         pos += ilen;
     }
-    p.commits++;
+    while (pos < dirty_hi && pos < s.pc_end) {
+        if (pos >= dirty_lo && p.shadow[pos] != base[pos - s.pc_start] &&
+            write_real(p.real_code + static_cast<uint32_t>(static_cast<int64_t>(pos) + s.delta), &p.shadow[pos], 1)) {
+            base[pos - s.pc_start] = p.shadow[pos];
+        }
+        pos++;
+    }
 }
 
-void commit_proxy(ScriptProxy& p, uint64_t off, uint64_t n) {
-    const SpinGuard guard(&g_commit_lock);
+bool span_writable(const ScriptProxy& p, const ScriptSpan& s) {
+    const uint32_t first = s.pc_start >> 12;
+    const uint32_t last = (s.pc_end - 1) >> 12;
+    const uint32_t pages = p.shadow_size >> 12;
+    for (uint32_t pg = first; pg <= last && pg < pages; pg++)
+        if (__atomic_load_n(&p.page_prot[pg], __ATOMIC_ACQUIRE) & kPageWritable) return true;
+    return false;
+}
+
+void commit_proxy_locked(ScriptProxy& p, uint64_t off, uint64_t n, bool skip_writable) {
     const ScriptProgramMap& map = *p.map;
     for (uint32_t si = 0; si < map.span_count && si < kMaxSpans; si++) {
         const ScriptSpan& s = map.spans[si];
         if (n && (off + n <= s.pc_start || off >= s.pc_end)) continue;
+        if (skip_writable && span_writable(p, s)) continue;
         commit_span(p, si);
     }
 }
 
 void bind_proxy(ScriptProxy& p, uint64_t real_prog, uint64_t real_code, uint32_t real_size) {
-    p.real_prog = real_prog;
-    p.real_code = real_code;
-    p.real_size = real_size;
-    memcpy(p.fake_prog, reinterpret_cast<const void*>(real_prog), kProgHeader);
+    __atomic_store_n(&p.real_prog, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&p.real_code, real_code, __ATOMIC_RELEASE);
+    __atomic_store_n(&p.real_size, real_size, __ATOMIC_RELEASE);
+    alignas(16) uint8_t staged[kProgHeader];
+    memcpy(staged, reinterpret_cast<const void*>(real_prog), kProgHeader);
     const uint64_t sh = reinterpret_cast<uint64_t>(p.shadow);
-    memcpy(p.fake_prog + 0xE8, &sh, 8);
-    memcpy(p.fake_prog + 0xF8, &p.map->pc_size, 4);
+    memcpy(staged + 0xE8, &sh, 8);
+    memcpy(staged + 0xF8, &p.map->pc_size, 4);
+    memcpy(p.fake_prog, staged, kProgHeader);
     populate_proxy(p);
+    __atomic_store_n(&p.real_prog, real_prog, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_root_cache_gen, 1u, __ATOMIC_RELEASE);
 }
 
 ScriptProxy* proxy_for_locked(uint64_t real_prog, uint32_t name) {
@@ -404,22 +451,24 @@ ScriptProxy* proxy_for_locked(uint64_t real_prog, uint32_t name) {
     }
     if (cnt >= kMaxProxies) return nullptr;
     const uint32_t shadow_size = (map->pc_size + 0xFFFu) & ~0xFFFu;
+    const uint32_t pages = shadow_size >> 12;
     void* const raw = malloc(shadow_size + 0x1000u);
     if (!raw) return nullptr;
     uint32_t base_total = 0;
     for (uint32_t si = 0; si < map->span_count && si < kMaxSpans; si++)
         base_total += map->spans[si].pc_end - map->spans[si].pc_start;
     uint8_t* const baseline = static_cast<uint8_t*>(malloc(base_total ? base_total : 16));
-    if (!baseline) { free(raw); return nullptr; }
+    uint32_t* const page_prot = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * (pages ? pages : 1)));
+    if (!baseline || !page_prot) { free(page_prot); free(baseline); free(raw); return nullptr; }
+    for (uint32_t pg = 0; pg < pages; pg++) page_prot[pg] = kPageReadOnly;
 
     ScriptProxy& p = g_proxies[cnt];
     memset(&p, 0, sizeof p);
     p.map = map;
-    p.shadow_raw = raw;
     p.shadow = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(raw) + 0xFFFull) & ~0xFFFull);
     p.shadow_size = shadow_size;
     p.baseline = baseline;
-    p.prot = kPageReadOnly;
+    p.page_prot = page_prot;
     uint32_t cur = 0;
     for (uint32_t si = 0; si < map->span_count && si < kMaxSpans; si++) {
         p.base_off[si] = cur;
@@ -434,92 +483,138 @@ ScriptProxy* proxy_for_locked(uint64_t real_prog, uint32_t name) {
 ScriptProxy* proxy_by_real(uint64_t real_prog) {
     const uint32_t cnt = __atomic_load_n(&g_proxy_count, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < cnt; i++)
-        if (g_proxies[i].real_prog == real_prog) return &g_proxies[i];
+        if (__atomic_load_n(&g_proxies[i].real_prog, __ATOMIC_ACQUIRE) == real_prog) return &g_proxies[i];
     return nullptr;
 }
 
-uint32_t g_last_sweep_ms;
+void write_root_cache(uint32_t idx, uint32_t gen, uint64_t real_root, uint64_t code, uint64_t wrapped) {
+    RootCacheEntry& e = g_root_cache[idx];
+    const uint32_t seq = __atomic_load_n(&e.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.seq, seq + 1u, __ATOMIC_RELEASE);
+    e.gen = gen;
+    e.real = real_root;
+    e.code = code;
+    e.wrapped = wrapped;
+    __atomic_store_n(&e.seq, seq + 2u, __ATOMIC_RELEASE);
+}
 
 }
 
 uint64_t pc_script_wrap_root(uint64_t real_root) {
-    if (!real_root || !vp_script_map_count) return real_root;
+    if (!real_root || !vp_script_map_count || !user_ptr(real_root)) return real_root;
+    uint64_t cur_code = 0;
+    if (host_readable(real_root + 0xE8, 8)) memcpy(&cur_code, reinterpret_cast<const void*>(real_root + 0xE8), 8);
+    const uint32_t cur_gen = __atomic_load_n(&g_root_cache_gen, __ATOMIC_ACQUIRE);
     const uint32_t cached = __atomic_load_n(&g_root_cache_n, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < cached; i++)
-        if (g_root_cache[i].real == real_root) return g_root_cache[i].wrapped;
+    for (uint32_t i = 0; i < cached; i++) {
+        const RootCacheEntry& e = g_root_cache[i];
+        const uint32_t s1 = __atomic_load_n(&e.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        const uint32_t g = e.gen;
+        const uint64_t r = e.real, c = e.code, w = e.wrapped;
+        const uint32_t s2 = __atomic_load_n(&e.seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2 && g == cur_gen && r == real_root && c == cur_code) return w;
+    }
 
     const SpinGuard guard(&g_shadow_lock);
+    const uint32_t gen = __atomic_load_n(&g_root_cache_gen, __ATOMIC_RELAXED);
     const uint32_t cached2 = __atomic_load_n(&g_root_cache_n, __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < cached2; i++)
-        if (g_root_cache[i].real == real_root) return g_root_cache[i].wrapped;
+        if (g_root_cache[i].gen == gen && g_root_cache[i].real == real_root && g_root_cache[i].code == cur_code)
+            return g_root_cache[i].wrapped;
 
     auto cache_result = [&](uint64_t wrapped) {
+        const uint32_t now_gen = __atomic_load_n(&g_root_cache_gen, __ATOMIC_RELAXED);
         const uint32_t n = __atomic_load_n(&g_root_cache_n, __ATOMIC_RELAXED);
-        if (n < kRootCacheSize) {
-            g_root_cache[n] = {real_root, wrapped};
-            __atomic_store_n(&g_root_cache_n, n + 1, __ATOMIC_RELEASE);
+        for (uint32_t i = 0; i < n; i++) {
+            if (g_root_cache[i].real == real_root) {
+                write_root_cache(i, now_gen, real_root, cur_code, wrapped);
+                return wrapped;
+            }
         }
+        if (n < kRootCacheSize) {
+            write_root_cache(n, now_gen, real_root, cur_code, wrapped);
+            __atomic_store_n(&g_root_cache_n, n + 1, __ATOMIC_RELEASE);
+            return wrapped;
+        }
+        uint32_t victim = g_root_cache_next++ % kRootCacheSize;
+        for (uint32_t i = 0; i < kRootCacheSize; i++) {
+            if (g_root_cache[i].gen != now_gen || !host_readable(g_root_cache[i].real, kProgHeader)) {
+                victim = i;
+                break;
+            }
+        }
+        write_root_cache(victim, now_gen, real_root, cur_code, wrapped);
         return wrapped;
     };
-    if (g_proxy_root_count >= kMaxProxies || !host_readable(real_root, kProgHeader)) return cache_result(real_root);
+    if (!host_readable(real_root, kProgHeader)) return cache_result(real_root);
     uint32_t count = 0;
     uint64_t ranges = 0;
     memcpy(&count, reinterpret_cast<const void*>(real_root + 0x144), 4);
     memcpy(&ranges, reinterpret_cast<const void*>(real_root + 0x148), 8);
     if (!count || count > 64 || !ranges || !host_readable(ranges, uint64_t{count} * 24)) return cache_result(real_root);
 
-    ProxyRoot& pr = g_proxy_roots[g_proxy_root_count];
-    memcpy(pr.fake_root, reinterpret_cast<const void*>(real_root), kProgHeader);
-    memcpy(pr.imports, reinterpret_cast<const void*>(ranges), uint64_t{count} * 24);
+    uint32_t slot = g_proxy_root_count;
+    for (uint32_t i = 0; i < g_proxy_root_count; i++)
+        if (g_proxy_roots[i].real_root == real_root) { slot = i; break; }
+    if (slot >= kMaxProxies) {
+        for (uint32_t i = 0; i < kMaxProxies; i++) {
+            if (!host_readable(g_proxy_roots[i].real_root, kProgHeader)) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot >= kMaxProxies) return cache_result(real_root);
+
+    alignas(16) uint8_t staged_root[kProgHeader];
+    decltype(ProxyRoot::imports) staged_imports;
+    memcpy(staged_root, reinterpret_cast<const void*>(real_root), kProgHeader);
+    memcpy(staged_imports, reinterpret_cast<const void*>(ranges), uint64_t{count} * 24);
     bool any = false;
     uint32_t root_name = 0;
-    memcpy(&root_name, pr.fake_root + 0x10, 4);
+    memcpy(&root_name, staged_root + 0x10, 4);
     if (ScriptProxy* const self = proxy_for_locked(real_root, root_name)) {
         const uint64_t sh = reinterpret_cast<uint64_t>(self->shadow);
-        memcpy(pr.fake_root + 0xE8, &sh, 8);
-        memcpy(pr.fake_root + 0xF8, &self->map->pc_size, 4);
+        memcpy(staged_root + 0xE8, &sh, 8);
+        memcpy(staged_root + 0xF8, &self->map->pc_size, 4);
         any = true;
     }
     for (uint32_t i = 0; i < count; i++) {
-        const uint64_t prog = pr.imports[i].prog;
-        if (!prog || !host_readable(prog + 0x10, 4)) continue;
+        const uint64_t prog = staged_imports[i].prog;
+        if (!user_ptr(prog) || !host_readable(prog + 0x10, 4)) continue;
         uint32_t name = 0;
         memcpy(&name, reinterpret_cast<const void*>(prog + 0x10), 4);
         if (ScriptProxy* const p = proxy_for_locked(prog, name)) {
-            pr.imports[i].prog = reinterpret_cast<uint64_t>(p->fake_prog);
+            staged_imports[i].prog = reinterpret_cast<uint64_t>(p->fake_prog);
             any = true;
         }
     }
     if (!any) return cache_result(real_root);
+    ProxyRoot& pr = g_proxy_roots[slot];
     const uint64_t imp_ptr = reinterpret_cast<uint64_t>(pr.imports);
-    memcpy(pr.fake_root + 0x144, &count, 4);
-    memcpy(pr.fake_root + 0x148, &imp_ptr, 8);
+    memcpy(staged_root + 0x148, &imp_ptr, 8);
+    memcpy(pr.imports, staged_imports, uint64_t{count} * 24);
+    memcpy(pr.fake_root, staged_root, kProgHeader);
     pr.real_root = real_root;
-    pr.count = count;
-    g_proxy_root_count++;
+    if (slot == g_proxy_root_count) g_proxy_root_count++;
     return cache_result(reinterpret_cast<uint64_t>(pr.fake_root));
 }
 
 void pc_script_shadow_sync(ScriptContext* main_ctx, uint64_t heap_addr, uint64_t table_addr) {
     const uint64_t tb = thread_base();
-    if (!user_ptr(tb)) return;
-    if (!g_ok_tb.has(tb)) {
-        if (!host_readable(tb - 0x180, 8)) return;
-        g_ok_tb.add(tb);
-    }
+    if (!user_ptr(tb) || !host_readable(tb - 0x180, 8)) return;
     uint64_t real_ctx = 0;
     memcpy(&real_ctx, reinterpret_cast<const void*>(tb - 0x180), 8);
-    if (!user_ptr(real_ctx) || (real_ctx & 7)) return;
-    if (!g_ok_ctx.has(real_ctx)) {
-        if (!host_readable(real_ctx, sizeof(ScriptContext))) return;
-        g_ok_ctx.add(real_ctx);
-    }
+    if (!user_ptr(real_ctx) || (real_ctx & 7) || !host_readable(real_ctx, sizeof(ScriptContext))) return;
 
     ScriptContext* ctx = main_ctx;
     uint8_t* frames = g_main_frames;
     void** view_slot = nullptr;
     void** tls_slot = nullptr;
-    if (thread_hook_script_tls(&view_slot, &tls_slot)) {
+    const HookScriptTls tls_kind = thread_hook_script_tls(&view_slot, &tls_slot);
+    if (tls_kind == HookScriptTls::Failed) return;
+    if (tls_kind == HookScriptTls::Hook) {
         auto* view = static_cast<ThreadScriptView*>(*view_slot);
         if (!view) {
             view = static_cast<ThreadScriptView*>(malloc(sizeof(ThreadScriptView)));
@@ -537,21 +632,18 @@ void pc_script_shadow_sync(ScriptContext* main_ctx, uint64_t heap_addr, uint64_t
 
     uint64_t real_root = 0;
     memcpy(&real_root, reinterpret_cast<const void*>(real_ctx + 0x20), 8);
-    if (real_root) ctx->root = pc_script_wrap_root(real_root);
+    ctx->root = real_root ? pc_script_wrap_root(real_root) : 0;
     memcpy(ctx->rest, reinterpret_cast<const void*>(real_ctx + 0x28), sizeof ctx->rest);
 
-    if (!__atomic_load_n(&g_proxy_count, __ATOMIC_ACQUIRE)) return;
+    if (!vp_script_map_count) return;
     uint64_t low = 0, top = 0;
     memcpy(&low, ctx->rest + 0x10, 8);
     memcpy(&top, ctx->rest + 0x20, 8);
     if (low < 0x10000 || (low & 7) || top < low || (top - low) % kFrameSize) return;
     const uint64_t n = (top - low) / kFrameSize + 1;
-    if (n > kMaxFrames) return;
-    if (!g_ok_low.has(low)) {
-        if (!host_readable(low, kMaxFrames * kFrameSize)) return;
-        g_ok_low.add(low);
-    }
+    if (n > kMaxFrames || !host_readable(low, n * kFrameSize)) return;
     memcpy(frames, reinterpret_cast<const void*>(low), n * kFrameSize);
+    bool any_proxy = false;
     for (uint64_t i = 0; i < n; i++) {
         uint8_t* const f = frames + i * kFrameSize;
         uint64_t ip = 0, prog = 0;
@@ -568,17 +660,22 @@ void pc_script_shadow_sync(ScriptContext* main_ctx, uint64_t heap_addr, uint64_t
             if (!p) g_unmapped_prog.add(prog);
         }
         if (p) {
+            const uint64_t rc = __atomic_load_n(&p->real_code, __ATOMIC_ACQUIRE);
+            const uint32_t rs = __atomic_load_n(&p->real_size, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&p->real_prog, __ATOMIC_ACQUIRE) != prog) continue;
+            any_proxy = true;
             const uint64_t fake_p = reinterpret_cast<uint64_t>(p->fake_prog);
             memcpy(f + 8, &fake_p, 8);
-            if (ip >= p->real_code && ip < p->real_code + p->real_size) {
+            if (ip >= rc && ip < rc + rs) {
                 uint32_t pc_off = 0;
-                if (map_offset(*p->map, static_cast<uint32_t>(ip - p->real_code), Dir::Ps5ToPc, &pc_off)) {
+                if (map_offset(*p->map, static_cast<uint32_t>(ip - rc), Dir::Ps5ToPc, &pc_off)) {
                     const uint64_t sh_ip = reinterpret_cast<uint64_t>(p->shadow) + pc_off;
                     memcpy(f, &sh_ip, 8);
                 }
             }
         }
     }
+    if (!any_proxy && !__atomic_load_n(&g_proxy_count, __ATOMIC_ACQUIRE)) return;
     const uint64_t sh_low = reinterpret_cast<uint64_t>(frames);
     const uint64_t sh_top = sh_low + (n - 1) * kFrameSize;
     memcpy(ctx->rest + 0x10, &sh_low, 8);
@@ -587,10 +684,14 @@ void pc_script_shadow_sync(ScriptContext* main_ctx, uint64_t heap_addr, uint64_t
 
 void pc_script_shadow_sweep() {
     const uint32_t now = clock_ms();
+    if (now - g_last_clear_ms >= 5000) g_last_clear_ms = now, g_unmapped_prog.clear();
     if (now - g_last_sweep_ms < 100) return;
     g_last_sweep_ms = now;
     const uint32_t cnt = __atomic_load_n(&g_proxy_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < cnt; i++) commit_proxy(g_proxies[i], 0, 0);
+    for (uint32_t i = 0; i < cnt; i++) {
+        const SpinGuard guard(&g_commit_lock);
+        commit_proxy_locked(g_proxies[i], 0, 0, true);
+    }
 }
 
 bool pc_script_query(uint64_t at, VirtualRegion* out) {
@@ -600,11 +701,30 @@ bool pc_script_query(uint64_t at, VirtualRegion* out) {
         const uint64_t sh = reinterpret_cast<uint64_t>(p.shadow);
         if (at >= sh && at - sh < p.shadow_size) {
             const uint64_t page = at & ~0xFFFull;
-            *out = {page, sh, sh + p.shadow_size - page, true, __atomic_load_n(&p.prot, __ATOMIC_ACQUIRE)};
+            const uint32_t pg = static_cast<uint32_t>((page - sh) >> 12);
+            const uint32_t pages = p.shadow_size >> 12;
+            const uint32_t prot = __atomic_load_n(&p.page_prot[pg], __ATOMIC_ACQUIRE);
+            uint32_t end_pg = pg + 1;
+            while (end_pg < pages && __atomic_load_n(&p.page_prot[end_pg], __ATOMIC_ACQUIRE) == prot) end_pg++;
+            *out = {page, sh, uint64_t{end_pg - pg} << 12, true, prot};
             return true;
         }
     }
     return false;
+}
+
+uint64_t pc_script_next_border(uint64_t at) {
+    uint64_t best = 0;
+    auto consider = [&](uint64_t b) {
+        if (b > at && (!best || b < best)) best = b;
+    };
+    const uint32_t cnt = __atomic_load_n(&g_proxy_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint64_t sh = reinterpret_cast<uint64_t>(g_proxies[i].shadow);
+        consider(sh);
+        consider(sh + g_proxies[i].shadow_size);
+    }
+    return best;
 }
 
 bool pc_script_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old) {
@@ -613,9 +733,15 @@ bool pc_script_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old) {
         ScriptProxy& p = g_proxies[i];
         const uint64_t sh = reinterpret_cast<uint64_t>(p.shadow);
         if (at >= sh && at - sh < p.shadow_size && n <= p.shadow_size - (at - sh)) {
-            const uint32_t prev = __atomic_exchange_n(&p.prot, prot, __ATOMIC_ACQ_REL);
+            const SpinGuard guard(&g_commit_lock);
+            const uint32_t first = static_cast<uint32_t>((at - sh) >> 12);
+            const uint32_t last = n ? static_cast<uint32_t>((at - sh + n - 1) >> 12) : first;
+            const uint32_t pages = p.shadow_size >> 12;
+            const uint32_t prev = __atomic_load_n(&p.page_prot[first], __ATOMIC_ACQUIRE);
+            for (uint32_t pg = first; pg <= last && pg < pages; pg++)
+                __atomic_store_n(&p.page_prot[pg], prot, __ATOMIC_RELEASE);
             if (old) *old = prev;
-            if (!(prot & kPageWritable)) commit_proxy(p, at - sh, n);
+            if (!(prot & kPageWritable)) commit_proxy_locked(p, at - sh, n, false);
             return true;
         }
     }
