@@ -9,10 +9,11 @@ constexpr int kWatchSlots = 48;
 constexpr int kWatchersPerNative = 4, kInnersPerNative = 2;
 
 enum WatchState : uint32_t { kWatchFree = 0, kWatchWanted = 1, kWatchOn = 2, kWatchFailed = 3 };
+enum WatchKind : uint32_t { kWatchFunction = 0, kWatchNative = 1, kWatchPatch = 2 };
 
 struct WatchSlot {
     uint32_t state;
-    uint32_t native;
+    uint32_t kind;
     uint64_t fn;
     uint64_t stub;
     uint64_t original;

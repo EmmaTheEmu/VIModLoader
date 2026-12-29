@@ -14,6 +14,8 @@
 #include "pc_places.h"
 #include "pc_pose.h"
 #include "pc_tuning.h"
+#include "pc_ui_bridge.h"
+#include "pc_wardrobe.h"
 #include "pc_weather.h"
 #include "pc_script.h"
 #include "pc_tick.h"
@@ -49,14 +51,16 @@ Thread* g_painter;
 
 struct HookTeb {
     uint64_t fs0;
-    uint32_t state;
+    uint32_t state; // 0 = empty, 1 = init, 2 = ready, 3 = failed tombstone
     bool own_teb;
     uint64_t scratch[4];
+    void* script_view;
     Teb teb;
     void* tls[kTlsSlots];
 };
 constexpr int kHookTebs = 128;
 HookTeb g_hook_tebs[kHookTebs];
+uint32_t g_hook_tls_lock;
 uint64_t read_fs0() {
     uint64_t v = 0;
     __asm__ volatile("movq %%fs:0, %0" : "=r"(v));
@@ -79,12 +83,17 @@ bool set_gs(Teb* teb) {
     return g_sysarch && g_sysarch(kSet, &want) == 0 && g_sysarch(kGet, &now) == 0 && now == want;
 }
 
-bool give_tls(Thread* t, int module) {
-    const Image& m = *g_images[module];
+void* alloc_tls_block(const Image& m) {
     uint8_t* const block = static_cast<uint8_t*>(malloc(m.tls_size + m.tls_zero + 16));
-    if (!block) return false;
+    if (!block) return nullptr;
     memcpy(block, m.tls_data, m.tls_size);
     memset(block + m.tls_size, 0, m.tls_zero);
+    return block;
+}
+
+bool give_tls(Thread* t, int module) {
+    void* const block = alloc_tls_block(*g_images[module]);
+    if (!block) return false;
     t->tls[module] = block;
     return true;
 }
@@ -267,18 +276,18 @@ Thread* thread_now() { return g_now ? g_now : thread_game(); }
 bool threads_add_image(const Image* image) {
     if (!image->tls_index) return true;
     if (g_image_count == kTlsModules) return false;
-    *image->tls_index = static_cast<uint32_t>(g_image_count);
-    g_images[g_image_count++] = image;
+    const SpinGuard guard(&g_hook_tls_lock);
+    const int idx = g_image_count;
+    *image->tls_index = static_cast<uint32_t>(idx);
+    g_images[idx] = image;
+    g_image_count = idx + 1;
     for (Thread* t : g_threads)
-        if (t && t->used && !give_tls(t, g_image_count - 1)) return false;
+        if (t && t->used && !give_tls(t, idx)) return false;
     for (HookTeb& h : g_hook_tebs) {
-        if (__atomic_load_n(&h.state, __ATOMIC_ACQUIRE) != 2 || !h.own_teb) continue;
-        const Image& m = *image;
-        uint8_t* const block = static_cast<uint8_t*>(malloc(m.tls_size + m.tls_zero + 16));
+        if (__atomic_load_n(&h.state, __ATOMIC_ACQUIRE) != 2u || !h.own_teb) continue;
+        void* const block = alloc_tls_block(*image);
         if (!block) return false;
-        memcpy(block, m.tls_data, m.tls_size);
-        memset(block + m.tls_size, 0, m.tls_zero);
-        h.tls[g_image_count - 1] = block;
+        h.tls[idx] = block;
     }
     return true;
 }
@@ -325,6 +334,7 @@ HookTeb* hook_teb_ensure() {
         }
         memset(&h.teb, 0, sizeof h.teb);
         memset(h.tls, 0, sizeof h.tls);
+        h.script_view = nullptr;
         h.teb.self = reinterpret_cast<uint64_t>(&h.teb);
         h.teb.process_id = process_id();
         h.teb.thread_id = 0x2000u + 4u * slot;
@@ -332,22 +342,21 @@ HookTeb* hook_teb_ensure() {
         h.teb.tls = h.tls;
         h.teb.peb = process_block();
         if (g_threads[0]) h.tls[kTlsSlots - 1] = g_threads[0]->tls[kTlsSlots - 1];
-        for (int m = 0; m < g_image_count; m++) {
-            const Image& img = *g_images[m];
-            uint8_t* const block = static_cast<uint8_t*>(malloc(img.tls_size + img.tls_zero + 16));
-            if (block) {
-                memcpy(block, img.tls_data, img.tls_size);
-                memset(block + img.tls_size, 0, img.tls_zero);
-                h.tls[m] = block;
+        int built = 0;
+        {
+            const SpinGuard guard(&g_hook_tls_lock);
+            for (; built < g_image_count; built++) h.tls[built] = alloc_tls_block(*g_images[built]);
+            h.fs0 = fs0;
+            h.own_teb = true;
+            if (!set_gs(&h.teb)) {
+                for (int m = 0; m < built; m++) free(h.tls[m]), h.tls[m] = nullptr;
+                h.own_teb = false;
+                h.fs0 = 0;
+                __atomic_store_n(&h.state, 3u, __ATOMIC_RELEASE); // tombstone preserves probe chain
+                return nullptr;
             }
+            __atomic_store_n(&h.state, 2u, __ATOMIC_RELEASE);
         }
-        h.fs0 = fs0;
-        h.own_teb = true;
-        if (!set_gs(&h.teb)) {
-            __atomic_store_n(&h.state, 0u, __ATOMIC_RELEASE);
-            return nullptr;
-        }
-        __atomic_store_n(&h.state, 2u, __ATOMIC_RELEASE);
         return &h;
     }
     return nullptr;
@@ -357,6 +366,13 @@ bool thread_ensure_gs() { return hook_teb_ensure() != nullptr; }
 uint64_t* thread_hook_scratch() {
     HookTeb* const h = hook_teb_ensure();
     return h ? h->scratch : nullptr;
+}
+bool thread_hook_script_tls(void*** out_view, void*** out_tls_slot) {
+    HookTeb* const h = hook_teb_ensure();
+    if (!h || !h->own_teb) return false;
+    *out_view = &h->script_view;
+    *out_tls_slot = &h->tls[kTlsSlots - 1];
+    return true;
 }
 
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg) {
@@ -414,6 +430,8 @@ static bool back_from(Thread* me, bool waited) {
     pc_script_frame();
     pc_natives_frame();
     pc_world_frame();
+    pc_wardrobe_frame();
+    pc_ui_bridge_frame();
     pc_places_frame();
     pc_tuning_frame();
     pc_weather_frame();

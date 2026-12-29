@@ -97,9 +97,12 @@ struct VpProbe {
 #define VP_WATCH_WANTED 1u
 #define VP_WATCH_ON 2u
 #define VP_WATCH_FAILED 3u
+#define VP_WATCH_FN 0u
+#define VP_WATCH_NATIVE 1u
+#define VP_WATCH_PATCH 2u
 struct VpWatch {
     uint32_t state;
-    uint32_t native;
+    uint32_t kind;
     uint64_t fn;
     uint64_t stub;
     uint64_t original;

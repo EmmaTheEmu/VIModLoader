@@ -188,27 +188,28 @@ static uint32_t serve_one(int pid, const struct Fetch* f) {
 
 static int patch(int pid, uint64_t fn, uint64_t dest);
 
+static int patch_game_code(int pid, uint64_t addr, const void* bytes, size_t len) {
+    if (!g_only_data) return mem_write(pid, addr, bytes, len) == 0;
+    kill(pid, SIGSTOP);
+    usleep(3000);
+    const int ok = mem_write_verify(pid, addr, bytes, len, MEM_XO_CODE) == 0;
+    kill(pid, SIGCONT);
+    return ok;
+}
+
 static uint32_t serve_watch(int pid, int n, const struct VpWatch* w) {
     uint8_t code[16], hook[HOOK_STEP], check[HOOK_STEP], jmp[PROLOGUE_MAX];
-    if (w->native == 2) {
+    if (w->kind == VP_WATCH_PATCH) {
         const size_t len = (size_t)(w->original & 0xffu);
         if (!len || len > 8) return VP_WATCH_FAILED;
         uint8_t bytes[8];
         memcpy(bytes, &w->stub, len);
-        int patched;
-        if (g_only_data) {
-            kill(pid, SIGSTOP);
-            usleep(3000);
-            patched = mem_write_verify(pid, w->fn, bytes, len, MEM_XO_CODE) == 0;
-            kill(pid, SIGCONT);
-        } else {
-            patched = mem_write(pid, w->fn, bytes, len) == 0;
-        }
+        const int patched = patch_game_code(pid, w->fn, bytes, len);
         printf("parche %d en 0x%llx (%zu bytes): %s\n", n, (unsigned long long)w->fn, len, patched ? "puesto" : "fallo");
         return patched ? VP_WATCH_ON : VP_WATCH_FAILED;
     }
-    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n), original = g_only_data && w->native ? w->fn : tramp;
-    if (g_only_data && w->native) {
+    const uint64_t tramp = tramp_va(g_near, HOOK_WATCH + n), original = g_only_data && w->kind == VP_WATCH_NATIVE ? w->fn : tramp;
+    if (g_only_data && w->kind == VP_WATCH_NATIVE) {
         const int bad = mem_write(pid, g_watches + (uint64_t)n * sizeof *w + offsetof(struct VpWatch, original), &original, sizeof original) ||
                         gate_add(pid, g_near, HOOK_WATCH + n, w->fn, w->stub);
         printf("vigia %d: 0x%llx %s\n", n, (unsigned long long)w->fn, !bad ? "puesto en la puerta" : "no pude ponerlo");
@@ -233,16 +234,7 @@ static uint32_t serve_watch(int pid, int n, const struct VpWatch* w) {
         printf("vigia %d: no pude preparar trampolin para 0x%llx\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
-    int patched;
-    if (g_only_data) {
-        kill(pid, SIGSTOP);
-        usleep(3000);
-        patched = mem_write_verify(pid, w->fn, jmp, (size_t)plen, MEM_XO_CODE) == 0;
-        kill(pid, SIGCONT);
-    } else {
-        patched = mem_write(pid, w->fn, jmp, (size_t)plen) == 0;
-    }
-    if (!patched) {
+    if (!patch_game_code(pid, w->fn, jmp, (size_t)plen)) {
         printf("vigia %d: no pude parchear 0x%llx\n", n, (unsigned long long)w->fn);
         return VP_WATCH_FAILED;
     }
@@ -257,7 +249,13 @@ static int serve_watches(int pid) {
     for (int i = 0; i < VP_WATCHES; i++) {
         if (w[i].state != VP_WATCH_WANTED) continue;
         const uint32_t state = serve_watch(pid, i, &w[i]);
-        if (mem_write(pid, g_watches + (uint64_t)i * sizeof w[0] + offsetof(struct VpWatch, state), &state, sizeof state)) return -1;
+        const uint64_t slot_va = g_watches + (uint64_t)i * sizeof w[0];
+        if (w[i].kind == VP_WATCH_PATCH && state == VP_WATCH_ON) {
+            uint64_t cur_stub = 0;
+            if (!mem_read(pid, slot_va + offsetof(struct VpWatch, stub), &cur_stub, sizeof cur_stub) && cur_stub != w[i].stub)
+                continue; // game queued a newer toggle while we were patching; keep VP_WATCH_WANTED
+        }
+        if (mem_write(pid, slot_va + offsetof(struct VpWatch, state), &state, sizeof state)) return -1;
     }
     return 0;
 }

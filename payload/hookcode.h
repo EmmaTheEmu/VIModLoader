@@ -18,6 +18,20 @@ static inline int known_entry(const uint8_t* code) {
     return 0;
 }
 
+static inline int x64_modrm_len(const uint8_t* p, int allow_reg) {
+    int n = 1;
+    const uint8_t m = p[0], mod = m >> 6, rm = m & 7;
+    if (mod == 3) return allow_reg ? n : 0;
+    if (mod == 0 && rm == 5) return 0; /* RIP-relative: refuse */
+    if (rm == 4) {
+        const uint8_t sib = p[n++];
+        if (mod == 0 && (sib & 7) == 5) return n + 4; /* [disp32 + idx*scale] */
+    }
+    if (mod == 1) return n + 1;
+    if (mod == 2) return n + 4;
+    return n;
+}
+
 static inline int x64_prologue_insn(const uint8_t* p) {
     int n = 0;
     uint8_t rex = 0;
@@ -25,45 +39,19 @@ static inline int x64_prologue_insn(const uint8_t* p) {
     const uint8_t op = p[n++];
     if (op >= 0x50 && op <= 0x57) return n; /* push reg */
     if (op == 0x89 || op == 0x8b || op == 0x85 || op == 0x31 || op == 0x39 || op == 0x29 || op == 0x01 || op == 0x63) {
-        const uint8_t m = p[n++];
-        const uint8_t mod = m >> 6, rm = m & 7;
-        if (mod == 3) return n; /* reg, reg */
-        if (mod == 0 && rm == 5) return 0; /* RIP-relative: refuse */
-        if (rm == 4) n++; /* SIB */
-        if (mod == 1) return n + 1;
-        if (mod == 2) return n + 4;
-        return n;
+        const int m = x64_modrm_len(p + n, 1);
+        return m ? n + m : 0;
     }
-    if (op == 0x83 || op == 0x81) {
-        const uint8_t m = p[n++];
-        const uint8_t mod = m >> 6, rm = m & 7;
-        if (mod == 0 && rm == 5) return 0;
-        if (mod != 3 && rm == 4) n++;
-        if (mod == 1) n += 1;
-        else if (mod == 2) n += 4;
-        return n + (op == 0x83 ? 1 : 4);
+    if (op == 0x83 || op == 0x81 || op == 0x80) {
+        const int m = x64_modrm_len(p + n, 1);
+        return m ? n + m + (op == 0x81 ? 4 : 1) : 0;
     }
     if (op == 0x8d && rex) {
-        const uint8_t m = p[n++];
-        const uint8_t mod = m >> 6, rm = m & 7;
-        if (mod == 0 && rm == 5) return 0;
-        if (mod == 3) return 0;
-        if (rm == 4) n++;
-        if (mod == 1) return n + 1;
-        if (mod == 2) return n + 4;
-        return n;
-    }
-    if (op == 0x80) {
-        const uint8_t m = p[n++];
-        const uint8_t mod = m >> 6, rm = m & 7;
-        if (mod == 0 && rm == 5) return 0;
-        if (mod != 3 && rm == 4) n++;
-        if (mod == 1) n += 1;
-        else if (mod == 2) n += 4;
-        return n + 1;
+        const int m = x64_modrm_len(p + n, 0);
+        return m ? n + m : 0;
     }
     if (op == 0x66 && !rex && p[n] == 0x85 && (p[n + 1] & 0xc0) == 0xc0) return n + 2;
-    if (op == 0xb8 || (op >= 0xb8 && op <= 0xbf && !(rex & 8))) return n + 4;
+    if (op >= 0xb8 && op <= 0xbf) return n + ((rex & 8) ? 8 : 4);
     return 0;
 }
 

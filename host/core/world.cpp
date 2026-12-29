@@ -2,11 +2,14 @@
 
 #include <string.h>
 
+#include "host_slack.h"
 #include "shelf.h"
 
 namespace vp {
 namespace {
 
+constexpr uint64_t kGameImageSpan = VP_IMAGE_END - 0x400000ull;
+volatile uint64_t g_game_home = VP_HOME;
 WorldGame g_game;
 
 template <class T> T at(uint64_t p) { T v; memcpy(&v, reinterpret_cast<const void*>(p), sizeof v); return v; }
@@ -147,14 +150,14 @@ uint32_t world_entity(const WorldRef& who) {
     return object ? at<uint32_t>(object + kEntityNumber) : kNobody;
 }
 uint64_t world_object(const WorldRef& who, uint32_t what) {
-    constexpr uint64_t kReach = 512ull << 20;
-    const auto near_game = [](uint64_t p) { return pointer(p) && p - g_game.entity_object + kReach < 2 * kReach; };
+    const uint64_t home = g_game_home;
+    const auto in_game = [home](uint64_t p) { return pointer(p) && p >= home && p - home < kGameImageSpan; };
     const uint64_t object = object_of(who);
     if (!object) return 0;
     const uint64_t vt = at<uint64_t>(object);
-    if ((vt & 7) || !near_game(vt)) return 0;
+    if ((vt & 7) || !in_game(vt)) return 0;
     const uint64_t is = at<uint64_t>(vt + kIsClass);
-    if (!near_game(is)) return 0;
+    if (!in_game(is)) return 0;
     return fn<bool(uint64_t, uint32_t)>(is)(object, what) ? object : 0;
 }
 uint32_t world_vehicle(const WorldRef& who) {

@@ -2,7 +2,7 @@
 #include "pc_world.h"
 #include "pc_menu.h"
 #include "pc_pose.h"
-#include "pc_script.h"
+#include "pc_script_shadow.h"
 #include "pc_tick.h"
 #include "pc_weather.h"
 #include "pcimage.h"
@@ -280,33 +280,26 @@ Extent extent_of(uint64_t at) {
     return e;
 }
 uint32_t module_protect(const Module* m, uint64_t at, bool writable) {
-    if (!m || !m->base) return writable ? PAGE_READWRITE : PAGE_READONLY;
+    const uint32_t fallback = writable ? PAGE_READWRITE : PAGE_READONLY;
+    if (!m || !m->base) return fallback;
     const uint64_t base = reinterpret_cast<uint64_t>(m->base);
-    if (at < base || at >= base + m->size) return writable ? PAGE_READWRITE : PAGE_READONLY;
-    const uint32_t rva = static_cast<uint32_t>(at - base);
-    if (m->size < 0x40) return writable ? PAGE_READWRITE : PAGE_READONLY;
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, m->base + 0x3C, 4);
-    if (pe_off + 24 > m->size) return writable ? PAGE_READWRITE : PAGE_READONLY;
-    uint16_t nsec = 0, opt_sz = 0;
-    memcpy(&nsec, m->base + pe_off + 6, 2);
-    memcpy(&opt_sz, m->base + pe_off + 20, 2);
-    const uint64_t sec_off = static_cast<uint64_t>(pe_off) + 24 + opt_sz;
-    for (uint16_t i = 0; i < nsec && sec_off + (i + 1) * 40 <= m->size; i++) {
-        const uint8_t* const s = m->base + sec_off + i * 40;
-        uint32_t vsize = 0, vaddr = 0, raw_sz = 0, ch = 0;
-        memcpy(&vsize, s + 8, 4);
-        memcpy(&vaddr, s + 12, 4);
-        memcpy(&raw_sz, s + 16, 4);
-        memcpy(&ch, s + 36, 4);
-        const uint32_t span = vsize > raw_sz ? vsize : raw_sz;
-        if (rva >= vaddr && rva < vaddr + span) {
-            const bool exec = (ch & 0x20000000u) != 0;
-            const bool wr = (ch & 0x80000000u) != 0;
-            return exec ? (wr ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (wr ? PAGE_READWRITE : PAGE_READONLY);
-        }
+    if (at < base || at >= base + m->size) return fallback;
+    bool exec = false, wr = false;
+    if (!image_section_flags(m->base, m->size, static_cast<uint32_t>(at - base), &exec, &wr)) return fallback;
+    return exec ? (wr ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (wr ? PAGE_READWRITE : PAGE_READONLY);
+}
+void fill_mbi(const VirtualRegion& vr, uint32_t alloc_prot, MEMORY_BASIC_INFORMATION* out) {
+    constexpr uint32_t kFree = 0x10000, kPrivate = 0x20000;
+    memset(out, 0, sizeof *out);
+    out->BaseAddress = reinterpret_cast<void*>(vr.base);
+    out->RegionSize = vr.size;
+    out->State = vr.committed ? MEM_COMMIT : kFree;
+    out->Protect = vr.committed ? vr.prot : PAGE_NOACCESS;
+    if (vr.committed) {
+        out->AllocationBase = reinterpret_cast<void*>(vr.alloc_base);
+        out->AllocationProtect = alloc_prot;
+        out->Type = kPrivate;
     }
-    return writable ? PAGE_READWRITE : PAGE_READONLY;
 }
 uint64_t VirtualQuery(const void* p, MEMORY_BASIC_INFORMATION* out, uint64_t n) {
     constexpr uint32_t kFree = 0x10000;
@@ -314,33 +307,9 @@ uint64_t VirtualQuery(const void* p, MEMORY_BASIC_INFORMATION* out, uint64_t n) 
     thread_breathe();
     const uint64_t at = reinterpret_cast<uint64_t>(p) & ~(kPage - 1);
     if (at >= kLimit || n < sizeof *out) return answer(false, kErrBadParameter);
-    uint64_t sbase = 0, salloc = 0, ssize = 0;
-    bool scommit = false;
-    uint32_t sprot = 0;
-    if (pc_spare_query(at, &sbase, &salloc, &ssize, &scommit, &sprot)) {
-        memset(out, 0, sizeof *out);
-        out->BaseAddress = reinterpret_cast<void*>(sbase);
-        out->RegionSize = ssize;
-        out->State = scommit ? MEM_COMMIT : kFree;
-        out->Protect = scommit ? sprot : PAGE_NOACCESS;
-        if (scommit) {
-            out->AllocationBase = reinterpret_cast<void*>(salloc);
-            out->AllocationProtect = PAGE_EXECUTE_READWRITE;
-            out->Type = 0x20000;
-        }
-        return sizeof *out;
-    }
-    if (pc_script_query(at, &sbase, &salloc, &ssize, &sprot)) {
-        memset(out, 0, sizeof *out);
-        out->BaseAddress = reinterpret_cast<void*>(sbase);
-        out->AllocationBase = reinterpret_cast<void*>(salloc);
-        out->AllocationProtect = PAGE_READONLY;
-        out->RegionSize = ssize;
-        out->State = MEM_COMMIT;
-        out->Protect = sprot;
-        out->Type = 0x20000;
-        return sizeof *out;
-    }
+    VirtualRegion vr{};
+    if (pc_spare_query(at, &vr)) return fill_mbi(vr, PAGE_EXECUTE_READWRITE, out), sizeof *out;
+    if (pc_script_query(at, &vr)) return fill_mbi(vr, PAGE_READONLY, out), sizeof *out;
     const Extent e = extent_of(at);
     const uint64_t end = (e.end < kLimit ? e.end : kLimit) & ~(kPage - 1);
     pc_world_look(at, end);
@@ -393,6 +362,7 @@ bool no_execute(uint32_t protection) {
 }
 void* VirtualAlloc(void* where, uint64_t n, uint32_t, uint32_t protection) {
     constexpr uint64_t kMost = 32ull << 20;
+    constexpr uint32_t kExecReservePages = 32; // keep 128 KB of pc_spare exclusively for executable trampolines
     const uint64_t at = reinterpret_cast<uint64_t>(where);
     if (where && pc_spare_in(at)) {
         if (pc_spare_holds(at, n)) {
@@ -401,12 +371,13 @@ void* VirtualAlloc(void* where, uint64_t n, uint32_t, uint32_t protection) {
             return where;
         }
         void* const got = pc_spare_take_at(at, n, protection);
-        return got ? memset(got, 0, (n + kPage - 1) & ~(kPage - 1)) : (set_error(kErrAccess), nullptr);
+        return got ? got : (set_error(kErrAccess), nullptr);
     }
-    if ((protection & kAnyExecute) || (!where && n > 0 && n <= 0x10000)) {
-        void* const spare = pc_spare_take(at, n, protection);
-        if (spare) return memset(spare, 0, (n + kPage - 1) & ~(kPage - 1));
-        if (protection & kAnyExecute) {
+    const bool wants_exec = (protection & kAnyExecute) != 0;
+    if (wants_exec || (!where && n > 0 && n <= 0x10000)) {
+        void* const spare = pc_spare_take(at, n, protection, wants_exec ? 0u : kExecReservePages);
+        if (spare) return spare;
+        if (wants_exec) {
             static bool told;
             if (!told) told = true, logf("[pe] sin paginas ejecutables para %llu bytes en %p", static_cast<unsigned long long>(n), where);
         }

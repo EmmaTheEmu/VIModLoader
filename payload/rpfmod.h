@@ -161,6 +161,15 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
     static struct RpfState init_st;
     rpf_init_state(&init_st);
 
+    /* Verify all 10 target prologues before pausing the process so unsupported versions are never SIGSTOP'd. */
+    int pre_ok = 1;
+    for (int i = 0; i < ndetours && pre_ok; i++) {
+        uint8_t cur[12];
+        pre_ok = !mem_read(pid, base + detours[i].rva, cur, detours[i].len) && !memcmp(cur, detours[i].orig, detours[i].len);
+    }
+    if (!pre_ok)
+        return printf("[rpfmod] prologos no coinciden con 01.003.001\n"), g_rpf_done = -1;
+
     kill(pid, SIGSTOP);
     usleep(5000);
 
@@ -171,7 +180,7 @@ static int rpfmod_try_patch(int pid, uint64_t born_ms, uint64_t cur_ms) {
     }
     if (!ok) {
         kill(pid, SIGCONT);
-        return printf("[rpfmod] prologos no coinciden con 01.003.001\n"), g_rpf_done = -1;
+        return printf("[rpfmod] prologos cambiaron antes de parchear\n"), g_rpf_done = -1;
     }
 
     int step = 1, sig_attempted = 0, detours_attempted = 0;

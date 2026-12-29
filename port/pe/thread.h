@@ -45,8 +45,19 @@ bool threads_add_image(const Image* image);
 Thread* thread_now();
 Thread* thread_game();
 bool thread_enter(Thread* t);
+struct SpinGuard {
+    uint32_t* lock;
+    explicit SpinGuard(uint32_t* l) : lock(l) {
+        while (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    }
+    ~SpinGuard() { __atomic_store_n(lock, 0u, __ATOMIC_RELEASE); }
+    SpinGuard(const SpinGuard&) = delete;
+    SpinGuard& operator=(const SpinGuard&) = delete;
+};
+
 bool thread_ensure_gs();
 uint64_t* thread_hook_scratch();
+bool thread_hook_script_tls(void*** out_view, void*** out_tls_slot);
 Thread* thread_create(MsFn<uint32_t, void*> start, void* arg);
 void thread_stack_limits(uint64_t* low, uint64_t* high);
 

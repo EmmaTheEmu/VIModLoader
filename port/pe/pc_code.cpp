@@ -14,6 +14,8 @@
 #include "pc_script.h"
 #include "pc_tick.h"
 #include "pc_tuning.h"
+#include "pc_ui_bridge.h"
+#include "pc_wardrobe.h"
 #include "pc_weather.h"
 #include "pc_world.h"
 #include "../../host/core/world.h"
@@ -252,17 +254,46 @@ volatile VpPcRequest g_request = kRequest;
 
 template <class T> void put(uint64_t at, T v) { memcpy(reinterpret_cast<void*>(at), &v, sizeof v); }
 
+uint64_t target_of(const Entry& e) {
+    switch (e.call) {
+    case PcCall::Native: return pc_native_register(e.rva);
+    case PcCall::Bank: case PcCall::Stash: case PcCall::Cash: case PcCall::Total: case PcCall::Hud:
+    case PcCall::InventoryCash: case PcCall::CurrencyDef: case PcCall::FindSlots: case PcCall::FindRemovals:
+    case PcCall::NewTransaction: case PcCall::MakeChange: case PcCall::AddChange: case PcCall::Commit:
+    case PcCall::FreeChange: case PcCall::ForEach: case PcCall::ItemLookup: case PcCall::Remove:
+    case PcCall::Pay: case PcCall::Free: case PcCall::Ready: case PcCall::PedEntity:
+    case PcCall::EntityFromHandle:
+        return pc_money_call(e.call);
+    case PcCall::ScriptProgram: case PcCall::Pin: case PcCall::Unpin:
+        return pc_script_call(e.call);
+    case PcCall::ScriptEnter: case PcCall::ScriptLeave: case PcCall::ScriptFind: case PcCall::PlayerRef:
+        return pc_tick_call(e.call);
+    case PcCall::WeaponOf: return pc_tuning_call();
+    case PcCall::PedsNear: return pc_crowd_call();
+    case PcCall::MenuLayout: case PcCall::MenuEvent: case PcCall::MenuButtons:
+        return pc_menu_call(e.call);
+    case PcCall::BoneIndex: case PcCall::EvalPose: case PcCall::ParentOf:
+    case PcCall::SkeletonOf: case PcCall::HandleOf: case PcCall::BoneCheck:
+        return pc_pose_call(e.call);
+    case PcCall::KitHasTag: case PcCall::OutfitOf: case PcCall::KitOf: case PcCall::SetListOf:
+    case PcCall::SetOf: case PcCall::UnlockFind: case PcCall::ItemOfId: case PcCall::VestOff:
+    case PcCall::Strip: case PcCall::FindChild: case PcCall::FindItem: case PcCall::RoomInSlot:
+    case PcCall::SlotLimit: case PcCall::SlotPending:
+        return pc_wardrobe_call(e.call);
+    case PcCall::MakeText: case PcCall::EyeTake: case PcCall::SetLabel:
+        return pc_ui_bridge_call(e.call);
+    default:
+        return pc_world_call(e.call);
+    }
+}
+
 void put_entry(uint64_t base, const Entry& e) {
     const uint8_t jump[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const uint64_t at = base + e.rva;
     memcpy(reinterpret_cast<void*>(at), e.code, e.size);
     if (e.call == PcCall::None) return;
     memcpy(reinterpret_cast<void*>(at + e.size), jump, sizeof jump);
-    put(at + e.size + sizeof jump, e.call == PcCall::Native ? pc_native_register(e.rva, e.size ? e.code[0] : 0xFF) :
-                               e.call < PcCall::Count ? pc_money_call(e.call) :
-                               e.call < PcCall::ScriptEnter ? pc_script_call(e.call) :
-                               e.call < PcCall::EntityObject ? pc_tick_call(e.call) :
-                               e.call == PcCall::WeaponOf ? pc_tuning_call() : e.call == PcCall::PedsNear ? pc_crowd_call() : e.call >= PcCall::BoneIndex ? pc_pose_call(e.call) : e.call >= PcCall::MenuLayout ? pc_menu_call(e.call) : pc_world_call(e.call));
+    put(at + e.size + sizeof jump, target_of(e));
 }
 
 void put_nothing(uint64_t base) {
@@ -352,6 +383,9 @@ bool pc_code_install() {
     pc_known(kPcUiRegistry, 8), pc_known(kPcEyeCount, 2), pc_known(kPcStock, 8);
     pc_known(kPcScriptHeap, 8), pc_known(kPcScriptHeapSize, 8);
     pc_world_install(base);
+    pc_wardrobe_install(base);
+    pc_ui_bridge_install(base);
+    pc_natives_install(base);
     pc_tick_install(base);
     pc_player_install(base);
     pc_camera_install(base);

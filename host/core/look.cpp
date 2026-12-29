@@ -34,7 +34,6 @@ uint32_t pool_number(uint64_t who) {
 }
 
 void look_install(const LookGame& game) { g_game = game; }
-const LookGame& look_game() { return g_game; }
 
 bool look_ped(const WorldRef& who) { return ped(who) != 0; }
 uint64_t look_model_of(const WorldRef& who) {

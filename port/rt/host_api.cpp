@@ -55,6 +55,16 @@ constexpr int kThisOrNext = 1;
 
 uint32_t host_ms() { return clock_ms(); }
 
+struct SpinGuard {
+    uint32_t* lock;
+    explicit SpinGuard(uint32_t* l) : lock(l) {
+        while (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    }
+    ~SpinGuard() { __atomic_store_n(lock, 0u, __ATOMIC_RELEASE); }
+    SpinGuard(const SpinGuard&) = delete;
+    SpinGuard& operator=(const SpinGuard&) = delete;
+};
+
 bool region_of(uint64_t at, Region* out) {
     constexpr int kKept = 32;
     static Region kept[kKept];
@@ -62,23 +72,20 @@ bool region_of(uint64_t at, Region* out) {
     static int next;
     static uint32_t lock;
     const uint32_t now = clock_ms();
-    auto acquire = [&]() {
-        while (__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
-    };
-    acquire();
-    if (now - when >= 16u) {
-        memset(kept, 0, sizeof kept);
-        when = now;
-        next = 0;
-    }
-    for (const Region& r : kept) {
-        if (at >= r.begin && at < r.end) {
-            *out = r;
-            __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
-            return true;
+    {
+        const SpinGuard guard(&lock);
+        if (now - when >= 16u) {
+            memset(kept, 0, sizeof kept);
+            when = now;
+            next = 0;
+        }
+        for (const Region& r : kept) {
+            if (at >= r.begin && at < r.end) {
+                *out = r;
+                return true;
+            }
         }
     }
-    __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
     Region r{};
     int failed;
     {
@@ -86,10 +93,11 @@ bool region_of(uint64_t at, Region* out) {
         failed = sceKernelVirtualQuery(reinterpret_cast<const void*>(at), 0, &r, sizeof r);
     }
     if (failed || at < r.begin || at >= r.end) return false;
-    acquire();
-    kept[next] = r;
-    next = (next + 1) % kKept;
-    __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+    {
+        const SpinGuard guard(&lock);
+        kept[next] = r;
+        next = (next + 1) % kKept;
+    }
     *out = r;
     return true;
 }

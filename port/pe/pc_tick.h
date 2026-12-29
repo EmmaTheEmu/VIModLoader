@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "pc_money.h"
+#include "pc_script_shadow.h"
 
 namespace vp {
 namespace pe {
@@ -18,12 +19,12 @@ uint64_t pc_tick_call(PcCall which);
 void pc_tick_watch();
 void pc_tick_frame();
 bool pc_tick_opens(uint64_t at, uint64_t n);
-void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot);
+void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot, uint32_t min_reserve_pages = 0);
 void* pc_spare_take_at(uint64_t exact, uint64_t n, uint32_t prot);
 bool pc_spare_give(const void* at);
 bool pc_spare_holds(uint64_t at, uint64_t n);
 bool pc_spare_in(uint64_t at);
-bool pc_spare_query(uint64_t at, uint64_t* base, uint64_t* alloc_base, uint64_t* size, bool* committed, uint32_t* prot);
+bool pc_spare_query(uint64_t at, VirtualRegion* out);
 bool pc_spare_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old);
 
 }

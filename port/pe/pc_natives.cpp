@@ -4,13 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../host/core/watch.h"
 #include "../win32/pcimage.h"
 #include "abi.h"
 #include "host_pc_natives.h"
 #include "host_slack.h"
 #include "pc_script.h"
 #include "pc_text.h"
+#include "pc_watch.h"
 #include "thread.h"
 
 namespace vp { uint64_t any_native_va(uint64_t id); }
@@ -83,27 +83,18 @@ void run(const PcNativeContext* c, uint64_t id) {
 }
 
 constexpr int kHookSlots = 24;
-struct NativeSlot {
-    uint32_t pc_rva;
-    uint8_t first_byte;
-    bool watched, logged;
-    uint64_t id, ps5_fn, orig_ps5;
-};
-NativeSlot g_slots[kHookSlots];
+PcWatchBridge g_slots[kHookSlots];
 int g_slot_count;
 
 template <int I>
 void call_orig(PcNativeContext* ctx) {
-    NativeSlot& s = g_slots[I];
-    uint64_t fn = __atomic_load_n(&s.orig_ps5, __ATOMIC_ACQUIRE);
-    if (!fn && s.ps5_fn) fn = watch_original(s.ps5_fn);
-    if (!fn) fn = s.ps5_fn ? s.ps5_fn : watch_address_of(s.id);
-    if (fn) reinterpret_cast<void (*)(NativeCtx*)>(fn)(reinterpret_cast<NativeCtx*>(ctx));
+    if (const uint64_t fn = g_slots[I].target())
+        reinterpret_cast<void (*)(NativeCtx*)>(fn)(reinterpret_cast<NativeCtx*>(ctx));
 }
 
 template <int I>
 void bridge_ps5(NativeCtx* ctx) {
-    NativeSlot& s = g_slots[I];
+    const PcWatchBridge& s = g_slots[I];
     if (s.pc_rva && pc_base()) {
         pc_script_sync_live();
         if (thread_ensure_gs()) {
@@ -111,7 +102,8 @@ void bridge_ps5(NativeCtx* ctx) {
             return;
         }
     }
-    call_orig<I>(reinterpret_cast<PcNativeContext*>(ctx));
+    if (const uint64_t fn = s.trampoline())
+        reinterpret_cast<void (*)(NativeCtx*)>(fn)(ctx);
 }
 
 #define SLOT_ORIG(i) reinterpret_cast<uint64_t>(&Ms<&call_orig<i>>::call)
@@ -145,6 +137,7 @@ bool pc_native_at(uint32_t rva, uint64_t* id) {
     return true;
 }
 uint64_t pc_ps5_game_base() { return g_game_home; }
+uint64_t pc_ps5_game_span() { return VP_IMAGE_END - 0x400000ull; }
 bool pc_native_to_ps5_rva(uint32_t pc_rva, uint32_t* ps5_rva) {
     uint64_t id = 0;
     if (!pc_native_at(pc_rva, &id)) return false;
@@ -167,37 +160,25 @@ bool ps5_rva_to_pc_native(uint32_t ps5_rva, uint32_t* pc_rva) {
     return true;
 }
 uint64_t pc_native_gate() { return reinterpret_cast<uint64_t>(&Ms<&run>::call); }
-uint64_t pc_native_register(uint32_t pc_rva, uint8_t first_byte) {
+uint64_t pc_native_register(uint32_t pc_rva) {
     uint64_t id = 0;
     if (!pc_native_at(pc_rva, &id)) return 0;
     for (int i = 0; i < g_slot_count; i++)
         if (g_slots[i].pc_rva == pc_rva) return kOrigFns[i];
     if (g_slot_count >= kHookSlots) return 0;
     const int i = g_slot_count++;
-    g_slots[i] = {pc_rva, first_byte, false, false, id, watch_address_of(id), 0};
+    g_slots[i].init(0, pc_rva, id, kBridgeFns[i], true, nullptr);
     return kOrigFns[i];
+}
+void pc_natives_install(uint64_t image) {
+    for (int i = 0; i < g_slot_count; i++) g_slots[i].snapshot(image);
 }
 void pc_natives_frame() {
     const uint64_t base = pc_base();
     if (!base) return;
     for (int i = 0; i < g_slot_count; i++) {
-        NativeSlot& s = g_slots[i];
-        if (!s.ps5_fn) s.ps5_fn = watch_address_of(s.id);
-        if (!s.ps5_fn) continue;
-        if (!s.watched) {
-            const uint8_t now = *reinterpret_cast<const uint8_t*>(base + s.pc_rva);
-            if (now == s.first_byte || (now != 0xE9 && now != 0xFF)) continue;
-            s.watched = true;
-            watch_native(s.id, kBridgeFns[i]);
-        }
-        if (s.watched && !s.logged) {
-            const uint64_t orig = watch_original(s.ps5_fn);
-            if (orig) {
-                __atomic_store_n(&s.orig_ps5, orig, __ATOMIC_RELEASE);
-                s.logged = true;
-                logf("[pe] native de PC +%#x enganchado (id %016llx)", s.pc_rva, static_cast<unsigned long long>(s.id));
-            }
-        }
+        if (g_slots[i].poll(base))
+            logf("[pe] native de PC +%#x enganchado (id %016llx)", g_slots[i].pc_rva, static_cast<unsigned long long>(g_slots[i].ps5_target));
     }
 }
 PcNativeStats pc_native_stats() { return g_stats; }

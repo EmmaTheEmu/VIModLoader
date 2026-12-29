@@ -13,7 +13,8 @@ enum Directory { kExports = 0, kImports = 1, kExceptions = 3, kRelocs = 5, kTls 
 constexpr uint16_t kRelocNone = 0, kRelocDir64 = 10;
 constexpr uint64_t kByOrdinal = 1ull << 63;
 
-struct Section { char name[8]; uint32_t virtual_size, at, raw_size, raw_at; uint8_t rest[16]; };
+struct Section { char name[8]; uint32_t virtual_size, at, raw_size, raw_at; uint8_t rest[12]; uint32_t flags; };
+static_assert(sizeof(Section) == kSectionSize, "seccion PE");
 struct Dir { uint32_t at, size; };
 struct Headers {
     uint32_t image_size, header_size, entry, optional_at, section_at;
@@ -227,6 +228,22 @@ bool file_exports(const uint8_t* file, size_t size, const char* name) {
     for (uint32_t i = 0; i < e[6] && take(file, size, names + 4 * size_t{i}, &at); i++) {
         const size_t text = place_in_file(file, size, h, at);
         if (text < size && size - text >= n && !memcmp(file + text, name, n)) return true;
+    }
+    return false;
+}
+
+bool image_section_flags(const uint8_t* base, size_t size, uint32_t rva, bool* exec, bool* writable) {
+    Headers h{};
+    if (!base || read_headers(base, size, &h) != Status::Ok) return false;
+    for (int i = 0; i < h.sections; i++) {
+        Section s;
+        if (!take(base, size, h.section_at + kSectionSize * size_t(i), &s)) break;
+        const uint32_t span = s.virtual_size > s.raw_size ? s.virtual_size : s.raw_size;
+        if (rva >= s.at && rva - s.at < span) {
+            if (exec) *exec = (s.flags & 0x20000000u) != 0;
+            if (writable) *writable = (s.flags & 0x80000000u) != 0;
+            return true;
+        }
     }
     return false;
 }

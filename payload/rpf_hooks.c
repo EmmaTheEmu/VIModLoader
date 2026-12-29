@@ -454,7 +454,10 @@ uint8_t hkAprBatchRead(void* dev, void* batch, uint64_t handle, uint64_t file_of
                 break;
             }
             spin_release(&st->pend_lock);
-            if (!queued) log_tag_hex2(st, RPF_TAG('P', 'F', 'U', 'L'), (uint32_t)handle, (uint32_t)size);
+            if (!queued) {
+                log_tag_hex2(st, RPF_TAG('P', 'F', 'U', 'L'), (uint32_t)handle, (uint32_t)size);
+                return 0u;
+            }
             return 1u;
         }
         if (__atomic_fetch_add(&st->pred_logs, 1u, __ATOMIC_RELAXED) < 8u)
@@ -489,7 +492,7 @@ uint8_t hkSubmitBatch(void* dev, void* batch) {
     if (bslot < 0) {
         log_tag_hex2(st, RPF_TAG('B', 'F', 'U', 'L'), (uint32_t)b, nlocal);
         take_batch_reads(st, b, NULL, RPF_MAX_PEND);
-        return ret;
+        return 0u;
     }
 
     volatile uint64_t* status = (volatile uint64_t*)((uint8_t*)batch + RPF_BATCH_STATUS_OFF);
@@ -500,7 +503,7 @@ uint8_t hkSubmitBatch(void* dev, void* batch) {
         log_tag_hex2(st, RPF_TAG('T', 'O', 'U', 'T'), (uint32_t)b, (uint32_t)*status);
         take_batch_reads(st, b, NULL, RPF_MAX_PEND);
         __atomic_store_n(&st->busy[bslot], 0ull, __ATOMIC_RELEASE);
-        return ret;
+        return 0u;
     }
 
     uint8_t bounce[4096];

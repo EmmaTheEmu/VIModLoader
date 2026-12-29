@@ -114,18 +114,23 @@ bool pc_tick_opens(uint64_t at, uint64_t n) {
     return pc_player_opens(at, n) || pc_camera_opens(at, n) || (g_image && at >= from && n <= 5 && at + n <= from + 5);
 }
 
-void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot) {
+void* pc_spare_take(uint64_t wanted, uint64_t n, uint32_t prot, uint32_t min_reserve_pages) {
     constexpr uint64_t kReach = 0x7fff0000;
     if (!g_image || !n || n > kPcSpareSize) return nullptr;
     const uint32_t pages = static_cast<uint32_t>((n + kPage - 1) / kPage);
-    for (uint32_t free = 0, i = 0; i < kSparePages; i++) {
-        free = g_spare[i] ? 0 : free + 1;
-        if (free < pages) continue;
+    if (min_reserve_pages) {
+        uint32_t free_pages = 0;
+        for (uint32_t i = 0; i < kSparePages; i++) free_pages += g_spare[i] == 0;
+        if (free_pages < pages + min_reserve_pages) return nullptr;
+    }
+    for (uint32_t run = 0, i = 0; i < kSparePages; i++) {
+        run = g_spare[i] ? 0 : run + 1;
+        if (run < pages) continue;
         const uint32_t first = i + 1 - pages;
         const uint64_t at = g_image + kPcSpare + uint64_t{first} * kPage;
         if (wanted && (at > wanted ? at - wanted : wanted - at) > kReach) return nullptr;
         for (uint32_t p = first; p <= i; p++) g_spare[p] = first + 1, g_spare_prot[p] = prot;
-        return reinterpret_cast<void*>(at);
+        return memset(reinterpret_cast<void*>(at), 0, uint64_t{pages} * kPage);
     }
     return nullptr;
 }
@@ -141,7 +146,7 @@ void* pc_spare_take_at(uint64_t exact, uint64_t n, uint32_t prot) {
     for (uint32_t p = first; p < first + pages; p++)
         if (g_spare[p]) return nullptr;
     for (uint32_t p = first; p < first + pages; p++) g_spare[p] = first + 1, g_spare_prot[p] = prot;
-    return reinterpret_cast<void*>(aligned);
+    return memset(reinterpret_cast<void*>(aligned), 0, total);
 }
 bool pc_spare_give(const void* p) {
     const uint64_t offset = reinterpret_cast<uint64_t>(p) - (g_image + kPcSpare);
@@ -161,7 +166,7 @@ bool pc_spare_holds(uint64_t at, uint64_t n) {
 bool pc_spare_in(uint64_t at) {
     return g_image && at >= g_image + kPcSpare && at - (g_image + kPcSpare) < kPcSpareSize;
 }
-bool pc_spare_query(uint64_t at, uint64_t* base, uint64_t* alloc_base, uint64_t* size, bool* committed, uint32_t* prot) {
+bool pc_spare_query(uint64_t at, VirtualRegion* out) {
     if (!pc_spare_in(at)) return false;
     const uint64_t page_addr = at & ~uint64_t{kPage - 1};
     const uint32_t p = static_cast<uint32_t>((page_addr - (g_image + kPcSpare)) / kPage);
@@ -169,11 +174,8 @@ bool pc_spare_query(uint64_t at, uint64_t* base, uint64_t* alloc_base, uint64_t*
     const uint32_t pr = g_spare_prot[p];
     uint32_t end = p + 1;
     while (end < kSparePages && g_spare[end] == owner && (!owner || g_spare_prot[end] == pr)) end++;
-    *base = page_addr;
-    *alloc_base = owner ? g_image + kPcSpare + uint64_t{owner - 1} * kPage : 0;
-    *size = uint64_t{end - p} * kPage;
-    *committed = owner != 0;
-    *prot = owner ? pr : 1; // PAGE_NOACCESS
+    *out = {page_addr, owner ? g_image + kPcSpare + uint64_t{owner - 1} * kPage : 0,
+            uint64_t{end - p} * kPage, owner != 0, owner ? pr : 1u};
     return true;
 }
 bool pc_spare_protect(uint64_t at, uint64_t n, uint32_t prot, uint32_t* old) {
