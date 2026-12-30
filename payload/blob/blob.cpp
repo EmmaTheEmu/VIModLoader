@@ -277,7 +277,8 @@ void install_phone() {
     vp::pose_install({VP_POSE_SKELETON_OF, VP_POSE_BONE_OF, VP_POSE_PASS, VP_POSE_PLACES_OF, VP_POSE_COMPONENT, VP_POSE_PARTS, VP_POSE_JOB,
                       static_cast<uint32_t>(VP_LOOK_PED_CLASS), *(void* (**)(size_t))VP_SLOT_malloc,
                       {VP_POSE_TREE_ENTITY_PART, VP_POSE_TREE_BLEND_METHOD, VP_POSE_BONE_OF, static_cast<uint32_t>(VP_POSE_TREE_TRACK_MOVE), static_cast<uint32_t>(VP_POSE_TREE_TRACK_TURN),
-                       static_cast<uint32_t>(VP_POSE_TREE_TRACK_SIZE), *(void* (**)(size_t))VP_SLOT_malloc, VP_POSE_TREE_CLOTH_METHOD, VP_POSE_TREE_NODE_BASES}, g_head.by_data != 0});
+                       static_cast<uint32_t>(VP_POSE_TREE_TRACK_SIZE), *(void* (**)(size_t))VP_SLOT_malloc, VP_POSE_TREE_CLOTH_METHOD, VP_POSE_TREE_NODE_BASES}, g_head.by_data != 0,
+                      VP_POSE_WORLD_POS, VP_POSE_BONE_POSE, VP_POSE_SEE_BONE, VP_POSE_MOVES, VP_POSE_MOVE_OF});
     vp::camera_install({VP_CAMERA_COMPONENTS, static_cast<uint32_t>(VP_CAMERA_KEY), VP_CAMERA_FUNCTIONS, static_cast<uint32_t>(VP_CAMERA_ACTIVE)});
     vp::look_install({static_cast<uint32_t>(VP_LOOK_PED_CLASS), VP_LOOK_MODELS, VP_LOOK_MODEL_THERE, VP_LOOK_MODEL_FILES, VP_LOOK_MODEL_APART,
                       VP_LOOK_WHOLE_KEY, VP_LOOK_WHOLE_FILE, VP_LOOK_PUT_ON, VP_LOOK_PED_INFO, VP_LOOK_PIECES, VP_LOOK_TAKE_OFF, VP_LOOK_TAKE_OFF_ITEM,

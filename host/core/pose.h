@@ -13,6 +13,7 @@ struct PoseGame {
     void* (*memory)(size_t);
     TreeGame tree;
     bool by_data;
+    uint64_t world_pos, bone_pose, see_bone, moves, move_of;
 };
 
 constexpr uint32_t kNoBone = ~0u;
@@ -40,6 +41,12 @@ void pose_install(const PoseGame& game);
 bool pose_possible();
 uint32_t pose_bones(const WorldRef& ped);
 uint32_t pose_bone_of(const WorldRef& ped, int32_t tag);
+uint32_t pose_skeleton_bone(uint64_t skeleton, int32_t tag);
+bool pose_world_pos(uint64_t skeleton, int bone, float out[4]);
+bool pose_world_rot(uint64_t skeleton, int bone, float out[4]);
+void pose_see_bone(uint64_t skeleton, int bone);
+uint64_t pose_moves();
+uint64_t pose_move_of(uint64_t table, uint32_t name);
 PoseResult pose_set(uint64_t owner, const WorldRef& ped, uint32_t bone, const int32_t* tag, const BoneWish& wish, uint32_t ms);
 int pose_clear(uint64_t owner, const WorldRef* ped, const uint32_t* bone, const int32_t* tag, uint8_t parts);
 int pose_count(uint64_t owner, const WorldRef& ped);

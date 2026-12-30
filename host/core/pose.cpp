@@ -15,10 +15,12 @@ template <class T> T at(uint64_t p) { T v; memcpy(&v, reinterpret_cast<const voi
 template <class F> F* fn(uint64_t p) { return reinterpret_cast<F*>(p); }
 bool pointer(uint64_t p) { return p >= 0x10000 && !(p >> 47); }
 
-constexpr uint64_t kBody = 0x00, kPartCount = 0x14, kParts = 0x18, kBodyBones = 0x1D8, kBodySkip = 0x30, kBodyPerBone = 0x60;
+constexpr uint64_t kBody = 0x00, kEntityMatrix = 0x08, kPartCount = 0x14, kParts = 0x18, kBoneTotal = 0x1D4, kBodyBones = 0x1D8, kBodySkip = 0x30, kBodyPerBone = 0x60;
+constexpr int32_t kMostBodyBones = 2048;
 constexpr uint64_t kRecords = 0x28, kBoneCount = 0x6C, kRecordSize = 0x50;
 constexpr uint32_t kFloatsPerBone = 12;
 struct Four { float v[4]; };
+using Vec4f = float __attribute__((vector_size(16)));
 struct Record { Four turn, move, size; };
 
 uint64_t skeleton_of(const WorldRef& ped) {
@@ -160,6 +162,27 @@ constexpr Four kStill = {{0, 0, 0, 1}};
 Four whole(const Four& q) {
     const float n = dot(q, q);
     return n > 0 ? mix(q, (q.v[3] < 0 ? -1.f : 1.f) / root(n), q, 0) : kStill;
+}
+Four matrix_turn(const float m[16]) {
+    const float r00 = m[0], r10 = m[1], r20 = m[2];
+    const float r01 = m[4], r11 = m[5], r21 = m[6];
+    const float r02 = m[8], r12 = m[9], r22 = m[10];
+    const float tr = r00 + r11 + r22;
+    Four q;
+    if (tr > 0.f) {
+        const float s = root(tr + 1.f) * 2.f;
+        q = {{(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25f * s}};
+    } else if (r00 > r11 && r00 > r22) {
+        const float d = 1.f + r00 - r11 - r22, s = root(d > 1e-6f ? d : 1e-6f) * 2.f;
+        q = {{0.25f * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s}};
+    } else if (r11 > r22) {
+        const float d = 1.f + r11 - r00 - r22, s = root(d > 1e-6f ? d : 1e-6f) * 2.f;
+        q = {{(r01 + r10) / s, 0.25f * s, (r12 + r21) / s, (r02 - r20) / s}};
+    } else {
+        const float d = 1.f + r22 - r00 - r11, s = root(d > 1e-6f ? d : 1e-6f) * 2.f;
+        q = {{(r02 + r20) / s, (r12 + r21) / s, 0.25f * s, (r10 - r01) / s}};
+    }
+    return whole(q);
 }
 Four between(const Four& from, const Four& to, float t) {
     constexpr float kClose = 0.9995f;
@@ -501,6 +524,46 @@ uint32_t pose_bones(const WorldRef& ped) {
     return s ? skeleton_bones(s) : 0;
 }
 uint32_t pose_bone_of(const WorldRef& ped, int32_t tag) { return known() ? bone_in(skeleton_of(ped), tag) : kNoBone; }
+uint32_t pose_skeleton_bone(uint64_t skeleton, int32_t tag) { return g_game.bone_of && pointer(skeleton) ? bone_in(skeleton, tag) : kNoBone; }
+bool pose_world_pos(uint64_t skeleton, int bone, float out[4]) {
+    if (!g_game.world_pos || !pointer(skeleton) || bone < 0 || !out) return false;
+    const Vec4f v = fn<Vec4f(uint64_t, int)>(g_game.world_pos)(skeleton, bone);
+    memcpy(out, &v, sizeof v);
+    return true;
+}
+bool pose_world_rot(uint64_t skeleton, int bone, float out[4]) {
+    if (!pointer(skeleton) || bone < 0 || !out) return false;
+    const uint64_t buf = at<uint64_t>(skeleton + kBody);
+    const uint32_t count = at<uint32_t>(skeleton + kBoneTotal);
+    const int32_t n = at<int32_t>(skeleton + kBodyBones);
+    if (!pointer(buf) || n <= 0 || n > kMostBodyBones || static_cast<uint32_t>(bone) >= count) return false;
+    const int16_t slot = at<int16_t>(posed_at(skeleton) + static_cast<uint64_t>(bone) * 2);
+    alignas(16) float pose[kFloatsPerBone] = {0.f, 0.f, 0.f, 1.f};
+    if (slot >= 0 && slot < n) memcpy(pose, reinterpret_cast<const void*>(buf + static_cast<uint64_t>(n + 1 + slot) * kBodySkip), sizeof pose);
+    else if (g_game.bone_pose) fn<void(void*, uint64_t, int)>(g_game.bone_pose)(pose, skeleton, bone);
+    else return false;
+    const uint64_t mat_ptr = at<uint64_t>(skeleton + kEntityMatrix);
+    if (!pointer(mat_ptr)) return memcpy(out, pose, 16), true;
+    float m[16];
+    Four bone_q;
+    memcpy(m, reinterpret_cast<const void*>(mat_ptr), sizeof m);
+    memcpy(bone_q.v, pose, sizeof bone_q.v);
+    const Four q = whole(times(matrix_turn(m), bone_q));
+    memcpy(out, q.v, sizeof q.v);
+    return true;
+}
+void pose_see_bone(uint64_t skeleton, int bone) {
+    if (g_game.see_bone && pointer(skeleton) && bone >= 0) fn<void(uint64_t, int)>(g_game.see_bone)(skeleton, bone);
+}
+uint64_t pose_moves() {
+    const uint64_t m = g_game.moves ? at<uint64_t>(g_game.moves) : 0;
+    return pointer(m) ? m : 0;
+}
+uint64_t pose_move_of(uint64_t table, uint32_t name) {
+    if (!g_game.move_of || !pointer(table)) return 0;
+    const uint64_t m = fn<uint64_t(uint64_t, uint32_t)>(g_game.move_of)(table, name);
+    return pointer(m) ? m : 0;
+}
 
 PoseResult pose_set(uint64_t owner, const WorldRef& ped, uint32_t bone, const int32_t* tag, const BoneWish& wish, uint32_t ms) {
     if (!known()) return PoseResult::Off;

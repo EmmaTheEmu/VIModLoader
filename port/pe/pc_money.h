@@ -14,7 +14,7 @@ enum class PcCall : uint8_t {
     HidePiece,
     WeaponOf,
     MenuLayout, MenuEvent, MenuButtons,
-    BoneIndex, EvalPose, ParentOf, SkeletonOf, HandleOf,
+    BoneIndex, EvalPose, ParentOf, SkeletonOf, HandleOf, SkeletonBone, SeeBone, BoneWorldPos, BoneWorldRot, MoveOf,
     PedsNear,
     Native,
     Ahead0, Ahead1, Ahead2, Ahead3, Ahead4, Ahead5
