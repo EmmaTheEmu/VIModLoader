@@ -4,6 +4,7 @@
 #include "compat.h"
 #include "controls.h"
 #include "console_host.h"
+#include "damage.h"
 #include "events.h"
 #include "game_clock.h"
 #include "host_draw.h"
@@ -11,6 +12,7 @@
 #include "host_look.h"
 #include "host_camera.h"
 #include "host_places.h"
+#include "host_damage.h"
 #include "host_doors.h"
 #include "host_lists.h"
 #include "host_loose.h"
@@ -269,6 +271,7 @@ void install_phone() {
     vp::paint_install({VP_PAINT_NATIVE_ID, VP_PAINT_NATIVE_VA, VP_WORLD_ITEM_CATALOG, VP_PAINT_COLOUR_CATALOG, static_cast<uint32_t>(VP_PAINT_LINK_TYPE)});
     vp::places_install({VP_PLACES_MISSION_FLAG, VP_PLACES_PROPERTIES, VP_PLACES_INTERIORS, VP_PLACES_ACTIONS, static_cast<uint32_t>(VP_PLACES_ACTION_COUNT)});
     vp::lists_install({{VP_LOOK_PED_POOL, VP_LISTS_CAR_POOL, VP_OBJECT_POOL}, VP_LISTS_NAME_OF, VP_LISTS_AIR_NAMES, VP_LISTS_AIR_VALUES, VP_LISTS_AIR_PUSH, VP_LABEL_TEXT_FN});
+    vp::damage_install({VP_DAMAGE_BULLETS, VP_DAMAGE_LIMBS, VP_DAMAGE_TAKE, VP_DAMAGE_MAY, VP_DAMAGE_DEATH, VP_DAMAGE_CLOCK, static_cast<uint32_t>(VP_LOOK_PED_CLASS)});
     vp::tuning_install({VP_TUNING_RELATIONSHIP, VP_TUNING_WEAPON_OF, VP_TUNING_SHEET, VP_TUNING_SPREAD, VP_TUNING_BLOOM, VP_TUNING_RECOVERY, VP_TUNING_SHOT, VP_TUNING_STORY_FLAG});
     vp::menuhooks_install({VP_MENU_LAYOUT, VP_MENU_EVENT, VP_LOOSE_GET_DEVICE, *(void* (**)(size_t))VP_SLOT_malloc, g_head.by_data != 0,
                             {VP_MENU_TOLD_FN, VP_MENU_TOLD_SCOPE, VP_MENU_TOLD_EVENT, static_cast<uint32_t>(VP_MENU_TOLD_AT), VP_MENU_LATE_EVENT,
@@ -277,7 +280,8 @@ void install_phone() {
     vp::pose_install({VP_POSE_SKELETON_OF, VP_POSE_BONE_OF, VP_POSE_PASS, VP_POSE_PLACES_OF, VP_POSE_COMPONENT, VP_POSE_PARTS, VP_POSE_JOB,
                       static_cast<uint32_t>(VP_LOOK_PED_CLASS), *(void* (**)(size_t))VP_SLOT_malloc,
                       {VP_POSE_TREE_ENTITY_PART, VP_POSE_TREE_BLEND_METHOD, VP_POSE_BONE_OF, static_cast<uint32_t>(VP_POSE_TREE_TRACK_MOVE), static_cast<uint32_t>(VP_POSE_TREE_TRACK_TURN),
-                       static_cast<uint32_t>(VP_POSE_TREE_TRACK_SIZE), *(void* (**)(size_t))VP_SLOT_malloc, VP_POSE_TREE_CLOTH_METHOD, VP_POSE_TREE_NODE_BASES}, g_head.by_data != 0});
+                       static_cast<uint32_t>(VP_POSE_TREE_TRACK_SIZE), *(void* (**)(size_t))VP_SLOT_malloc, VP_POSE_TREE_CLOTH_METHOD, VP_POSE_TREE_NODE_BASES}, g_head.by_data != 0,
+                      VP_POSE_WORLD_POS, VP_POSE_BONE_POSE, VP_POSE_SEE_BONE, VP_POSE_MOVES, VP_POSE_MOVE_OF});
     vp::camera_install({VP_CAMERA_COMPONENTS, static_cast<uint32_t>(VP_CAMERA_KEY), VP_CAMERA_FUNCTIONS, static_cast<uint32_t>(VP_CAMERA_ACTIVE)});
     vp::look_install({static_cast<uint32_t>(VP_LOOK_PED_CLASS), VP_LOOK_MODELS, VP_LOOK_MODEL_THERE, VP_LOOK_MODEL_FILES, VP_LOOK_MODEL_APART,
                       VP_LOOK_WHOLE_KEY, VP_LOOK_WHOLE_FILE, VP_LOOK_PUT_ON, VP_LOOK_PED_INFO, VP_LOOK_PIECES, VP_LOOK_TAKE_OFF, VP_LOOK_TAKE_OFF_ITEM,

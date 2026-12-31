@@ -47,6 +47,29 @@ int parent_of(uint64_t skeleton, int bone) {
     return list ? at<int16_t>(list + static_cast<uint64_t>(bone < own ? bone : bone - own) * 2) : -1;
 }
 uint64_t nothing(uint64_t, float*, const void*, uint64_t) { return 0; }
+uint8_t skeleton_bone(uint64_t skeleton, uint32_t hash, int32_t* out) {
+    if (!skeleton || !out) return 0;
+    const uint32_t bone = pose_skeleton_bone(skeleton, static_cast<int32_t>(hash));
+    if (bone == kNoBone) return *out = -1, 0;
+    *out = static_cast<int32_t>(bone);
+    return 1;
+}
+void bone_world_pos(uint64_t skeleton, float* out, int32_t bone) {
+    if (!out) return;
+    float v[4] = {};
+    pose_world_pos(skeleton, bone, v);
+    memcpy(out, v, sizeof v);
+}
+void bone_world_rot(uint64_t skeleton, float* out, int32_t bone) {
+    if (!out) return;
+    float q[4] = {0.f, 0.f, 0.f, 1.f};
+    pose_world_rot(skeleton, bone, q);
+    memcpy(out, q, sizeof q);
+}
+void show_moves() {
+    const uint64_t moves = pose_moves();
+    memcpy(reinterpret_cast<void*>(g_image + kPcMoves), &moves, sizeof moves);
+}
 
 struct PcPlace { uint16_t move, turn, size, link[3]; };
 static_assert(sizeof(PcPlace) == 12, "como los lee el juego de PC");
@@ -101,7 +124,11 @@ void run() {
 
 }
 
-void pc_pose_install(uint64_t image) { g_image = image, g_running = false; }
+void pc_pose_install(uint64_t image) {
+    g_image = image, g_running = false;
+    show_moves();
+    pc_known(kPcMoves, sizeof(uint64_t));
+}
 uint64_t pc_pose_call(PcCall which) {
     switch (which) {
     case PcCall::BoneIndex: return reinterpret_cast<uint64_t>(&Ms<&bone_index>::call);
@@ -109,6 +136,11 @@ uint64_t pc_pose_call(PcCall which) {
     case PcCall::ParentOf: return reinterpret_cast<uint64_t>(&Ms<&parent_of>::call);
     case PcCall::SkeletonOf: return reinterpret_cast<uint64_t>(&Ms<&skeleton_of>::call);
     case PcCall::HandleOf: return reinterpret_cast<uint64_t>(&Ms<&handle_of_object>::call);
+    case PcCall::SkeletonBone: return reinterpret_cast<uint64_t>(&Ms<&skeleton_bone>::call);
+    case PcCall::SeeBone: return reinterpret_cast<uint64_t>(&Ms<&pose_see_bone>::call);
+    case PcCall::BoneWorldPos: return reinterpret_cast<uint64_t>(&Ms<&bone_world_pos>::call);
+    case PcCall::BoneWorldRot: return reinterpret_cast<uint64_t>(&Ms<&bone_world_rot>::call);
+    case PcCall::MoveOf: return reinterpret_cast<uint64_t>(&Ms<&pose_move_of>::call);
     default: return 0;
     }
 }
@@ -117,6 +149,7 @@ bool pc_pose_opens(uint64_t at, uint64_t size) {
     return g_image && at >= from && size <= kPcEvalEntry && at + size <= from + kPcEvalEntry;
 }
 void pc_pose_frame() {
+    if (g_image) show_moves();
     static bool told;
     if (g_running || !changed() || (g_running = host_start_script(&run)) || told) return;
     told = true;
