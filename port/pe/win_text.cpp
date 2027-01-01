@@ -61,10 +61,22 @@ int LCMapStringW(uint32_t, uint32_t how, const wchar_t* s, int n, wchar_t* out, 
 constexpr uint32_t kEnglish = 0x409;
 uint32_t GetUserDefaultLCID() { return kEnglish; }
 int IsValidLocale(uint32_t id, uint32_t) { return id == kEnglish; }
+int NormalizeString(int, const wchar_t* src, int src_len, wchar_t* dst, int dst_len) {
+    if (!src || src_len < -1 || dst_len < 0) return set_error(kErrBadParameter), 0;
+    if (src_len == 0) {
+        if (dst && dst_len > 0) dst[0] = 0;
+        return set_error(kErrNone), 0;
+    }
+    const int n = src_len < 0 ? length_of(src, -1) : src_len;
+    if (dst_len == 0) return set_error(kErrNone), n;
+    if (!dst || dst_len < n) return set_error(kErrTooSmall), -n;
+    for (int i = 0; i < n; i++) dst[i] = src[i];
+    return set_error(kErrNone), n;
+}
 
 const Row kRows[] = {
     VP_ROW(GetACP), VP_ROW_AS("GetOEMCP", GetACP), VP_ROW(IsValidCodePage), VP_ROW(GetCPInfo), VP_ROW(GetStringTypeW),
-    VP_ROW(LCMapStringEx), VP_ROW(LCMapStringW), VP_ROW(GetUserDefaultLCID), VP_ROW(IsValidLocale),
+    VP_ROW(LCMapStringEx), VP_ROW(LCMapStringW), VP_ROW(GetUserDefaultLCID), VP_ROW(IsValidLocale), VP_ROW(NormalizeString),
 };
 const Table kTable = table_of(kRows);
 

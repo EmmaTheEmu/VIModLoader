@@ -183,10 +183,22 @@ int SetFilePointerEx(void* h, int64_t move, int64_t* now, uint32_t from) {
     if (now) *now = at;
     return 1;
 }
+void* CreateFileA(const char* name, uint32_t access, uint32_t share, void* security, uint32_t how, uint32_t flags, void* template_file) {
+    wchar_t w[2 * kPathMax];
+    if (!name || MultiByteToWideChar(CP_UTF8, 0, name, -1, w, static_cast<int>(sizeof w / sizeof w[0])) <= 0)
+        return set_error(kErrPathNotFound), reinterpret_cast<void*>(kBadHandle);
+    return CreateFileW(w, access, share, security, how, flags, template_file);
+}
 int GetFileSizeEx(void* h, int64_t* out) {
     const File* const f = handle_as<File>(h, Kind::File);
     if (f) *out = static_cast<int64_t>(size_of(f));
     return answer(f != nullptr, kErrBadHandle);
+}
+uint32_t GetFileSize(void* h, uint32_t* high) {
+    int64_t size = 0;
+    if (!GetFileSizeEx(h, &size)) return 0xffffffffu;
+    if (high) *high = static_cast<uint32_t>(static_cast<uint64_t>(size) >> 32);
+    return set_error(kErrNone), static_cast<uint32_t>(size);
 }
 int FlushFileBuffers(void* h) {
     if (File* const f = handle_as<File>(h, Kind::File)) settle(f);
@@ -306,8 +318,8 @@ int SetEndOfFile(void* h) {
 }
 
 const Row kRows[] = {
-    VP_ROW(CreateFileW), VP_ROW(NtReadFile), VP_ROW(NtWriteFile), VP_ROW(ReadFile), VP_ROW(WriteFile), VP_ROW(RtlNtStatusToDosError),
-    VP_ROW(SetFilePointerEx), VP_ROW(GetFileSizeEx), VP_ROW(FlushFileBuffers), VP_ROW(LockFileEx), VP_ROW(UnlockFileEx), VP_ROW(SetFileTime),
+    VP_ROW(CreateFileW), VP_ROW(CreateFileA), VP_ROW(NtReadFile), VP_ROW(NtWriteFile), VP_ROW(ReadFile), VP_ROW(WriteFile), VP_ROW(RtlNtStatusToDosError),
+    VP_ROW(SetFilePointerEx), VP_ROW(GetFileSizeEx), VP_ROW(GetFileSize), VP_ROW(FlushFileBuffers), VP_ROW(LockFileEx), VP_ROW(UnlockFileEx), VP_ROW(SetFileTime),
     VP_ROW(GetFileType), VP_ROW(GetFileInformationByHandle), VP_ROW(GetFileInformationByHandleEx), VP_ROW(SetFileInformationByHandle),
     VP_ROW(SetEndOfFile), VP_ROW(GetFinalPathNameByHandleW),
 };

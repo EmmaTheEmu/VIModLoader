@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "app_icons.h"
+#include "d3d_overlay.h"
 #include "extra.h"
 #include "flat.h"
 #include "gradient.h"
@@ -42,6 +43,7 @@ bool g_extra;
 bool g_late;
 bool g_synced;
 bool g_painting;
+uint32_t g_size_ticks;
 
 bool rect_usable() { return sprite_tex_set(g_rect_tex) && nat_usable(Nat::SpriteDict); }
 
@@ -244,13 +246,16 @@ void ui_refresh_screen_size() {
     const UiCaps c = ui_caps();
     ScreenSize s = screen_size();
     if (c.resolution) {
-        int32_t w = 0, h = 0;
-        const uint64_t a[2] = {cell_p(&w), cell_p(&h)};
-        if (nat_call(Nat::GetActualScreenResolution, a, 2, nullptr) == CallStatus::Ok &&
-            w > 0 && h > 0 && static_cast<uint32_t>(w) <= kMaxPlausiblePx &&
-            static_cast<uint32_t>(h) <= kMaxPlausiblePx) {
-            screen_set_size({static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
-            return;
+        uint64_t w_cell = 0, h_cell = 0;
+        const uint64_t a[2] = {cell_p(&w_cell), cell_p(&h_cell)};
+        if (nat_call(Nat::GetActualScreenResolution, a, 2, nullptr) == CallStatus::Ok) {
+            const int32_t w = static_cast<int32_t>(w_cell & 0xffffffffu);
+            const int32_t h = static_cast<int32_t>(h_cell & 0xffffffffu);
+            if (w >= 320 && h >= 200 && static_cast<uint32_t>(w) <= kMaxPlausiblePx &&
+                static_cast<uint32_t>(h) <= kMaxPlausiblePx) {
+                screen_set_size({static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+                return;
+            }
         }
     }
     if (c.aspect) {
@@ -283,6 +288,7 @@ static bool paint_screen() {
     if (g_extra) extra_begin();
     g_sprites_left = g_extra ? kExtraMax : kMaxSprites;
     screen_repaint();
+    d3d_overlay_paint(&paint_surface);
     surface_paint(&paint_surface);
     if (!g_extra) return false;
     extra_end();
@@ -346,6 +352,7 @@ void ui_stop() { g_running = false; }
 bool ui_running() { return g_running; }
 
 void ui_frame() {
+    if ((g_size_ticks++ % 60u) == 0u && vp::in_tick()) ui_refresh_screen_size();
     screen_begin();
     if (vp::tick_after_stall()) pad_ignore_held();
     pad_poll();
@@ -355,6 +362,7 @@ void ui_frame() {
 
 void ui_reset() {
     g_running = g_late = g_extra = g_synced = false;
+    g_size_ticks = 0;
     extra_reset();
     memset(&g_nb, 0, sizeof g_nb);
     g_rect_tex = SpriteTex{0, 0};
@@ -374,6 +382,7 @@ void ui_reset() {
     overlay_reset();
     phone_screen_reset();
     page_sheet_reset();
+    d3d_overlay_reset();
     surface_reset();
     natives_reset();
 }

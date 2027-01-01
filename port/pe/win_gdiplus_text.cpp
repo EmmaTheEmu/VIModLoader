@@ -11,6 +11,18 @@ extern "C" const uint8_t vp_letters_400[], vp_letters_600[], vp_letters_700[], v
 
 namespace vp {
 namespace pe {
+namespace {
+
+bool has(const wchar_t* name, const char* what) {
+    for (; name && *name; name++) {
+        int i = 0;
+        while (what[i] && name[i] && (name[i] | 32) == what[i]) i++;
+        if (!what[i]) return true;
+    }
+    return false;
+}
+
+}
 namespace gdip {
 namespace {
 
@@ -20,32 +32,13 @@ struct Family : Thing { uint16_t weight; bool mono; web::Cut cut; };
 struct Font : Thing { web::Style style; };
 struct Format : Thing { int align = 0, line_align = 0, flags = 0, trimming = 1; };
 
-void letters_ready() {
-    static bool done;
-    if (done) return;
-    done = true;
-    web::font_add(400, vp_letters_400), web::font_add(600, vp_letters_600), web::font_add(700, vp_letters_700);
-    web::font_add(600, vp_letters_narrow, web::Cut::Narrow), web::font_add(400, vp_letters_poster, web::Cut::Poster);
-}
-bool has(const wchar_t* name, const char* what) {
-    for (; *name; name++) {
-        int i = 0;
-        while (what[i] && (name[i] | 32) == what[i]) i++;
-        if (!what[i]) return true;
-    }
-    return false;
-}
-
 int GdipCreateFontFamilyFromName(const wchar_t* name, void*, void** out) {
     if (!name || !out) return kBadParameter;
     *out = nullptr;
     if (has(name, "mdl") || has(name, "icons") || has(name, "symbol") || has(name, "emoji")) return kNoFamily;
-    letters_ready();
+    gdi_letters_ready();
     Family* const f = new Family;
-    f->weight = has(name, "semibold") || has(name, "demi") ? 600 : has(name, "bold") || has(name, "black") ? 700 : 400;
-    const bool poster = has(name, "impact") || has(name, "haettenschweiler") || has(name, "anton") || has(name, "bebas") || has(name, "league gothic");
-    f->cut = poster ? web::Cut::Poster : has(name, "condensed") || has(name, "narrow") ? web::Cut::Narrow : web::Cut::Plain;
-    f->mono = has(name, "consol") || has(name, "mono") || has(name, "courier");
+    gdi_font_face(name, &f->weight, &f->mono, &f->cut);
     return give(f, Is::Family, out);
 }
 int GdipDeleteFontFamily(void* p) { return drop<Family>(p, Is::Family); }
@@ -337,6 +330,23 @@ const Row kRows[] = {
 const Table kTable = table_of(kRows);
 
 }
+}
+
+void gdi_font_face(const wchar_t* name, uint16_t* weight, bool* mono, web::Cut* cut) {
+    if (weight) *weight = has(name, "semibold") || has(name, "demi") ? 600 : has(name, "bold") || has(name, "black") ? 700 : 400;
+    if (mono) *mono = has(name, "consol") || has(name, "mono") || has(name, "courier");
+    if (cut) {
+        const bool poster = has(name, "impact") || has(name, "haettenschweiler") || has(name, "anton") || has(name, "bebas") || has(name, "league gothic");
+        *cut = poster ? web::Cut::Poster : has(name, "condensed") || has(name, "narrow") ? web::Cut::Narrow : web::Cut::Plain;
+    }
+}
+
+void gdi_letters_ready() {
+    static bool done;
+    if (done) return;
+    done = true;
+    web::font_add(400, vp_letters_400), web::font_add(600, vp_letters_600), web::font_add(700, vp_letters_700);
+    web::font_add(600, vp_letters_narrow, web::Cut::Narrow), web::font_add(400, vp_letters_poster, web::Cut::Poster);
 }
 
 const Table* gdiplus_text_table() { return &gdip::kTable; }

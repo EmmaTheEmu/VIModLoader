@@ -8,6 +8,7 @@
 #include "abi.h"
 #include "host_api.h"
 #include "pc_code.h"
+#include "pc_ironman.h"
 #include "pc_world.h"
 #include "thread.h"
 
@@ -22,11 +23,18 @@ constexpr uint8_t kJump = 0xE9;
 uint64_t g_image;
 bool g_running;
 
-bool changed() { return g_image && (pc_hooked(kPcEvalPose) || *reinterpret_cast<const uint8_t*>(g_image + kPcEvalPose) == kJump); }
+static_assert(kPcIronSkel5 == 0x048B3530u, "rules");
+bool rules_patched() { return g_image && *reinterpret_cast<const volatile uint8_t*>(g_image + kPcIronSkel5) == kJump; }
+bool changed() { return g_image && (pc_hooked(kPcEvalPose) || *reinterpret_cast<const volatile uint8_t*>(g_image + kPcEvalPose) == kJump || rules_patched()); }
 
 uint64_t skeleton_of(uint64_t person) {
     WorldRef who;
     if (!pc_world_who(person, &who)) return 0;
+    if (!who.a && !who.b) {
+        uint32_t number = 0;
+        if (person == pc_world_player(&number)) pc_world_who(person, &who);
+        if (!who.a && !who.b) return 0;
+    }
     if (g_running) pose_sit(who, kLookedMs);
     return pose_skeleton(who);
 }
@@ -50,9 +58,25 @@ uint64_t nothing(uint64_t, float*, const void*, uint64_t) { return 0; }
 
 struct PcPlace { uint16_t move, turn, size, link[3]; };
 static_assert(sizeof(PcPlace) == 12, "como los lee el juego de PC");
+struct IronPlaces { uint8_t hdr[0x20]; PcPlace items[kMostPlaces]; };
+static_assert(offsetof(IronPlaces, items) == 0x20, "cabecera de sitios");
 using EvalPose = MsFn<uint64_t, uint64_t, float*, const PcPlace*, const float*>;
 uint64_t g_until;
 bool brush(const PoseSheet& s) {
+    if (rules_patched()) {
+        static IronPlaces iron_places;
+        memset(iron_places.hdr, 0, sizeof iron_places.hdr);
+        for (uint32_t i = 0; i < s.bones; i++) iron_places.items[i] = {s.places[i].move, s.places[i].turn, s.places[i].size, {0, 0, 0}};
+        uint64_t skel_holder[9] = {};
+        skel_holder[8] = s.skeleton;
+        void* places_ptr = &iron_places;
+        uint64_t ctx[10] = {};
+        ctx[5] = reinterpret_cast<uint64_t>(s.values);
+        ctx[8] = reinterpret_cast<uint64_t>(skel_holder);
+        ctx[9] = reinterpret_cast<uint64_t>(&places_ptr);
+        reinterpret_cast<MsFn<void, void*>>(g_image + kPcIronSkel5)(ctx);
+        return __builtin_ia32_rdtsc() < g_until;
+    }
     static PcPlace places[kMostPlaces];
     alignas(16) static const float kRest[12] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0};
     for (uint32_t i = 0; i < s.bones; i++) places[i] = {s.places[i].move, s.places[i].turn, s.places[i].size, {0, 0, 0}};
@@ -83,7 +107,7 @@ void tell_kept() {
 void run() {
     if (!thread_enter(thread_game())) return;
     logf("[pe] un mod retoca la postura de los personajes%s", pose_possible() ? "" : ", pero aqui no se puede");
-    uint32_t told = 0, tells = 0, painted = 0, before = 0;
+    uint32_t told = 0, tells = 0, painted = 0, before = 0, last_sit_ms = 0;
     constexpr uint32_t kTell[] = {60, 600, 6000};
     Cost cost = {};
     do {
@@ -92,6 +116,15 @@ void run() {
         const uint32_t now = pose_stats().painted;
         if (now != before && tells < sizeof kTell / sizeof *kTell && ++painted == kTell[tells]) tells++, tell_kept();
         before = now;
+        if (rules_patched()) {
+            const uint32_t now_ms = clock_ms();
+            if (pose_stats().sat == 0 || now_ms - last_sit_ms >= 1000u) {
+                last_sit_ms = now_ms;
+                WorldRef me_ref{};
+                const uint64_t me = pc_world_player(nullptr);
+                if (me && pc_world_who(me, &me_ref) && (me_ref.a || me_ref.b)) pose_sit(me_ref, kLookedMs);
+            }
+        }
         if (changed()) pose_retouch(&brush);
         const PoseStats s = pose_stats();
         if (s.sat) measure(&cost, __builtin_ia32_rdtsc() - from, s.sat);

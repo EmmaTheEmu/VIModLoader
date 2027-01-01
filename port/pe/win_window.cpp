@@ -108,10 +108,23 @@ int UnregisterClassW(const wchar_t* name, void*) {
         if (c.name[0] && reinterpret_cast<uint64_t>(name) >= 0x10000 && same(c.name, name)) return c = {}, 1;
     return answer(false, kErrNoClass);
 }
+int64_t DefWindowProcW(void* h, uint32_t what, uint64_t, int64_t);
+Class g_builtin_classes[] = {
+    {L"STATIC", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"BUTTON", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"EDIT", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"LISTBOX", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"COMBOBOX", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"SCROLLBAR", &Ms<&DefWindowProcW>::call, nullptr},
+    {L"MDICLIENT", &Ms<&DefWindowProcW>::call, nullptr},
+};
 Class* class_of(const wchar_t* name) {
     const uint64_t atom = reinterpret_cast<uint64_t>(name);
     for (Class& c : g_classes)
         if (c.name[0] && (atom < 0x10000 ? atom == 0xC000u + static_cast<uint64_t>(&c - g_classes) : same(c.name, name))) return &c;
+    if (atom >= 0x10000)
+        for (Class& c : g_builtin_classes)
+            if (same(c.name, name)) return &c;
     return nullptr;
 }
 void* SetCursor(void* cursor);

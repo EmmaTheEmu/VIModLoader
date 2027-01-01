@@ -53,11 +53,12 @@ struct Module {
     const uint8_t* file = nullptr;
     size_t file_size = 0;
 };
-constexpr int kModules = 32;
+constexpr int kModules = 48;
 bool module_add(const Module& m);
 void module_change(const Module* was, const Module& now);
 const Module* module_find(const char* name);
 const Module* module_at(const void* address);
+const Module* module_main();
 int module_plugins();
 const Module* module_plugin(int index);
 void module_note_script(const void* address);
@@ -91,6 +92,8 @@ const Table* uikit_table();
 const Table* crt_table();
 const Table* misc_table();
 const Table* text_table();
+const Table* usp10_table();
+const Table* d3d12_table();
 const Table* except_table();
 const Table* vicehook_table();
 

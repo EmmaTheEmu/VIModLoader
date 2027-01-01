@@ -2,6 +2,7 @@
 // https://github.com/flashierpeak/VIModLoader
 #include "host_api.h"
 #include "pc_ahead.h"
+#include "pc_ironman.h"
 #include "pc_world.h"
 #include "pc_map.h"
 #include "pc_menu.h"
@@ -161,7 +162,7 @@ uint32_t GetModuleFileNameA(void* handle, char* out, uint32_t cap) {
     return n;
 }
 
-struct Snapshot : Object { int next; };
+struct Snapshot : Object { int next; uint32_t what; };
 struct ModuleEntry {
     uint32_t size, id, process, usage, process_usage;
     uint8_t* base;
@@ -171,15 +172,17 @@ struct ModuleEntry {
 };
 static_assert(sizeof(ModuleEntry) == 1080, "MODULEENTRY32W");
 void* CreateToolhelp32Snapshot(uint32_t what, uint32_t) {
-    constexpr uint32_t kModulesToo = 0x18;
-    Snapshot* const s = what & kModulesToo ? make_object<Snapshot>(Kind::Snapshot) : nullptr;
-    if (!s) logf("[pe] lista de procesos o hilos sin hacer (%#x)", what);
+    constexpr uint32_t kSupported = 0x1c;
+    Snapshot* const s = what & kSupported ? make_object<Snapshot>(Kind::Snapshot) : nullptr;
+    if (s) s->what = what;
+    else logf("[pe] lista de procesos o hilos sin hacer (%#x)", what);
     return s ? handle_of(s) : reinterpret_cast<void*>(kBadHandle);
 }
 int next_module(void* h, ModuleEntry* out, const void* caller) {
     Snapshot* const s = handle_as<Snapshot>(h, Kind::Snapshot);
-    while (s && s->next < g_module_count && hidden(g_modules[s->next], caller)) s->next++;
-    if (!s || s->next >= g_module_count) return answer(false, kErrNoMoreFiles);
+    if (!s || !(s->what & 0x18)) return answer(false, kErrNoMoreFiles);
+    while (s->next < g_module_count && hidden(g_modules[s->next], caller)) s->next++;
+    if (s->next >= g_module_count) return answer(false, kErrNoMoreFiles);
     const Module& m = g_modules[s->next++];
     char path[kPathMax];
     full_path(m, path);
@@ -370,7 +373,7 @@ int VirtualProtect(void* p, uint64_t n, uint32_t protection, uint32_t* old) {
         if (old) *old = PAGE_EXECUTE_READ;
         return 1;
     }
-    if (pc_weather_opens(at, n) || pc_ahead_opens(at, n) || pc_menu_opens(at, n) || pc_pose_opens(at, n)) return old ? (*old = PAGE_EXECUTE_READ, 1) : 1;
+    if (pc_weather_opens(at, n) || pc_ahead_opens(at, n) || pc_menu_opens(at, n) || pc_pose_opens(at, n) || pc_ironman_opens(at, n)) return old ? (*old = PAGE_EXECUTE_READ, 1) : 1;
     if (in_pc_image(at)) return note_pc_address("permisos", at, n), answer(false, kErrAccess);
     if (!host_writable(at, n) || (no_execute(protection) && !module_at(p))) return answer(false, kErrAccess);
     if (old) *old = PAGE_READWRITE;
@@ -409,6 +412,8 @@ void module_change(const Module* was, const Module& now) {
 const Module* module_find(const char* name) {
     const char *want, *have;
     const size_t n = stem(name, &want);
+    if (n >= 11 && (!strncasecmp(want, "api-ms-win-", 11) || !strncasecmp(want, "ext-ms-win-", 11)))
+        return module_find("kernelbase.dll");
     for (int i = 0; i < g_module_count; i++)
         if (stem(g_modules[i].name, &have) == n && !strncasecmp(want, have, n)) return &g_modules[i];
     return nullptr;
@@ -419,6 +424,7 @@ const Module* module_at(const void* address) {
         if (p - reinterpret_cast<uint64_t>(g_modules[i].base) < g_modules[i].size) return &g_modules[i];
     return nullptr;
 }
+const Module* module_main() { return g_module_count ? &g_modules[0] : nullptr; }
 void module_note_script(const void* address) {
     if (const Module* const m = module_at(address)) g_scripted[m - g_modules] = true;
 }
@@ -446,8 +452,8 @@ template <typename Fn>
 void* each_windows(Fn fn) {
     static const Table* const kTables[] = {sync_table(), file_table(), module_table(), kernel_table(),
                                            except_table(), vectored_table(), crt_table(), misc_table(), text_table(),
-                                           window_table(), input_table(), gdi_table(), gdiplus_table(), gdiplus_text_table(),
-                                           path_table(), shell_table(), stdio_table(), crt_text_table(), crt_file_table(), crt_time_table(), locale_table(), ini_table(), resource_table(), map_table(), hash_table(), sound_table(), xaudio_table(), env_table(), outside_table(), once_table(), absent_table()};
+                                           window_table(), input_table(), gdi_table(), gdiplus_table(), gdiplus_text_table(), usp10_table(),
+                                           path_table(), shell_table(), stdio_table(), crt_text_table(), crt_file_table(), crt_time_table(), locale_table(), ini_table(), resource_table(), map_table(), hash_table(), sound_table(), xaudio_table(), d3d12_table(), env_table(), outside_table(), once_table(), absent_table()};
     for (const Table* t : kTables)
         if (void* const found = fn(*t)) return found;
     return nullptr;

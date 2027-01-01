@@ -4,6 +4,10 @@
 
 #include "shelf.h"
 
+#ifdef VP_PS5
+#include "host_world.h"
+#endif
+
 namespace vp {
 namespace {
 
@@ -135,6 +139,24 @@ uint64_t police_of(uint32_t entity) {
     const uint64_t police = fn<uint64_t(uint32_t)>(g_game.police_of)(entity);
     return pointer(police) ? police : 0;
 }
+WorldKeepAnimDiag g_keep_anim_last{};
+#if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_HOOK_SLOT) && defined(VP_WORLD_PED_ANIM_HOOK_ORIG) && defined(VP_WORLD_PED_ANIM_COMP6)
+WorldAnimLodHookState g_anim_lod_hook{};
+uint32_t g_anim_lod_hook_installed = 0;
+
+bool on_ped_anim_lod(uint64_t lod_node) {
+    uint64_t va_comp6 = VP_WORLD_PED_ANIM_COMP6;
+    uint64_t va_orig = VP_WORLD_PED_ANIM_HOOK_ORIG;
+    __asm__("" : "+r"(va_comp6), "+r"(va_orig));
+    const auto get_comp6 = [va_comp6](uint32_t eid) -> uint64_t {
+        return va_comp6 ? fn<uint64_t(uint32_t)>(va_comp6)(eid) : 0;
+    };
+    const auto orig = [va_orig](uint64_t node) -> bool {
+        return va_orig ? fn<bool(uint64_t)>(va_orig)(node) : false;
+    };
+    return world_ped_anim_lod_dispatch(&g_anim_lod_hook, lod_node, get_comp6, orig);
+}
+#endif
 }
 
 void world_install(const WorldGame& game) {
@@ -288,6 +310,228 @@ bool world_police_change(uint32_t entity, uint64_t id, uint32_t where, uint32_t 
         return false;
     });
     return done;
+}
+
+bool world_update_render_mask(uint64_t real_entity) {
+#if defined(VP_PS5) && defined(VP_WORLD_UPDATE_RENDER_MASK)
+    uint64_t va = VP_WORLD_UPDATE_RENDER_MASK;
+    if (!va || !pointer(real_entity)) return false;
+    __asm__("" : "+r"(va));
+    fn<void(uint64_t)>(va)(real_entity);
+    return true;
+#else
+    (void)real_entity;
+    return false;
+#endif
+}
+
+uint32_t world_entity_attached_props(uint64_t real_entity, uint64_t* out, uint32_t room) {
+#if defined(VP_PS5)
+    uint64_t va_attach = 0;
+#if defined(VP_WORLD_ENTITY_ATTACH)
+    va_attach = VP_WORLD_ENTITY_ATTACH;
+#endif
+    uint64_t va_sub = 0;
+#if defined(VP_WORLD_ENTITY_SUBENTITIES)
+    va_sub = VP_WORLD_ENTITY_SUBENTITIES;
+#endif
+    if ((!va_attach && !va_sub) || !pointer(real_entity) || !out || !room) return 0;
+    __asm__("" : "+r"(va_attach), "+r"(va_sub));
+    const auto get_attach = [va_attach](uint32_t eid) -> uint64_t {
+        return va_attach ? fn<uint64_t(uint32_t)>(va_attach)(eid) : 0;
+    };
+    const auto get_sub = [va_sub](uint32_t eid) -> uint64_t {
+        return va_sub ? fn<uint64_t(uint32_t)>(va_sub)(eid) : 0;
+    };
+    return world_collect_attached_props(real_entity, out, room, get_attach, get_sub);
+#else
+    (void)real_entity;
+    (void)out;
+    (void)room;
+    return 0;
+#endif
+}
+
+bool world_ped_keep_anim(uint32_t entity_id, bool on) {
+#if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_COMP6)
+    if (entity_id == kNobody) return false;
+    uint64_t comp6 = 0;
+    uint64_t va = VP_WORLD_PED_ANIM_COMP6;
+    if (va) {
+        __asm__("" : "+r"(va));
+        comp6 = fn<uint64_t(uint32_t)>(va)(entity_id);
+        if (!pointer(comp6)) comp6 = 0;
+    }
+    uint64_t ped_flags = 0;
+#if defined(VP_WORLD_PED_FLAGS)
+    uint64_t va_flags = VP_WORLD_PED_FLAGS;
+    if (va_flags) {
+        __asm__("" : "+r"(va_flags));
+        ped_flags = fn<uint64_t(uint32_t)>(va_flags)(entity_id);
+        if (!pointer(ped_flags)) ped_flags = 0;
+    }
+#endif
+    if (!comp6 && !ped_flags) return false;
+    const uint8_t c_before = comp6 ? at<uint8_t>(comp6 + kPedComp6AnimFlagOff) : 0;
+    const uint8_t f_before = ped_flags ? at<uint8_t>(ped_flags + kPedFlagsKeepAnimOff) : 0;
+    world_ped_apply_keep_anim(comp6, ped_flags, on);
+    const uint8_t c_after = comp6 ? at<uint8_t>(comp6 + kPedComp6AnimFlagOff) : 0;
+    const uint8_t f_after = ped_flags ? at<uint8_t>(ped_flags + kPedFlagsKeepAnimOff) : 0;
+    g_keep_anim_last.comp6 = comp6;
+    g_keep_anim_last.ped_flags = ped_flags;
+    g_keep_anim_last.comp6_before = c_before;
+    g_keep_anim_last.comp6_after = c_after;
+    g_keep_anim_last.ped_flags_before = f_before;
+    g_keep_anim_last.ped_flags_after = f_after;
+    return true;
+#else
+    (void)entity_id;
+    (void)on;
+    return false;
+#endif
+}
+
+bool world_ped_keep_anim_target(uint64_t real_entity) {
+    if (real_entity && !pointer(real_entity)) return false;
+#if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_HOOK_SLOT) && defined(VP_WORLD_PED_ANIM_HOOK_ORIG) && defined(VP_WORLD_PED_ANIM_COMP6)
+    uint64_t va_slot = VP_WORLD_PED_ANIM_HOOK_SLOT;
+    uint64_t va_orig = VP_WORLD_PED_ANIM_HOOK_ORIG;
+    uint64_t va_comp6 = VP_WORLD_PED_ANIM_COMP6;
+    __asm__("" : "+r"(va_slot), "+r"(va_orig), "+r"(va_comp6));
+    if (!va_slot || !va_orig || !va_comp6) return false;
+
+    if (!real_entity) {
+        __atomic_store_n(&g_anim_lod_hook.target_entity, uint64_t{0}, __ATOMIC_RELEASE);
+        return __atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) != 0u;
+    }
+
+    const uint64_t prev_target = __atomic_load_n(&g_anim_lod_hook.target_entity, __ATOMIC_ACQUIRE);
+    if (prev_target != real_entity) {
+        __atomic_store_n(&g_anim_lod_hook.hits, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.reasserted, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.last_prev, uint8_t{0}, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_anim_lod_hook.target_entity, real_entity, __ATOMIC_RELEASE);
+
+    if (__atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) == 0u) {
+        const uint64_t rep = reinterpret_cast<uint64_t>(&on_ped_anim_lod);
+        if (world_swap_fn_slot(va_slot, va_orig, rep) || at<uint64_t>(va_slot) == rep) {
+            __atomic_store_n(&g_anim_lod_hook_installed, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return __atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) != 0u;
+#else
+    (void)real_entity;
+    return false;
+#endif
+}
+
+void world_ped_keep_anim_uninstall() {
+#if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_HOOK_SLOT) && defined(VP_WORLD_PED_ANIM_HOOK_ORIG) && defined(VP_WORLD_PED_ANIM_COMP6)
+    __atomic_store_n(&g_anim_lod_hook.target_entity, uint64_t{0}, __ATOMIC_RELEASE);
+    uint64_t va_slot = VP_WORLD_PED_ANIM_HOOK_SLOT;
+    uint64_t va_orig = VP_WORLD_PED_ANIM_HOOK_ORIG;
+    __asm__("" : "+r"(va_slot), "+r"(va_orig));
+    if (va_slot && va_orig && __atomic_exchange_n(&g_anim_lod_hook_installed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        const uint64_t rep = reinterpret_cast<uint64_t>(&on_ped_anim_lod);
+        world_swap_fn_slot(va_slot, rep, va_orig);
+        for (uint32_t spins = 0; spins < 100000u && __atomic_load_n(&g_anim_lod_hook.inflight, __ATOMIC_ACQUIRE) != 0u; spins++)
+            __builtin_ia32_pause();
+    }
+#endif
+}
+
+WorldKeepAnimDiag world_ped_keep_anim_diag() {
+    WorldKeepAnimDiag d = g_keep_anim_last;
+#if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_HOOK_SLOT) && defined(VP_WORLD_PED_ANIM_HOOK_ORIG) && defined(VP_WORLD_PED_ANIM_COMP6)
+    uint64_t va_slot = VP_WORLD_PED_ANIM_HOOK_SLOT;
+    uint64_t va_orig = VP_WORLD_PED_ANIM_HOOK_ORIG;
+    __asm__("" : "+r"(va_slot), "+r"(va_orig));
+    d.target_entity = __atomic_load_n(&g_anim_lod_hook.target_entity, __ATOMIC_ACQUIRE);
+    d.hook_slot = va_slot;
+    d.hook_slot_val = va_slot ? at<uint64_t>(va_slot) : 0;
+    d.hook_orig = va_orig;
+    d.hook_hits = __atomic_load_n(&g_anim_lod_hook.hits, __ATOMIC_RELAXED);
+    d.hook_reasserted = __atomic_load_n(&g_anim_lod_hook.reasserted, __ATOMIC_RELAXED);
+    d.hook_last_prev = __atomic_load_n(&g_anim_lod_hook.last_prev, __ATOMIC_RELAXED);
+    d.hook_installed = __atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) != 0u;
+#endif
+    return d;
+}
+
+bool world_ped_flight_step(uint64_t real_entity, const float cmd_vel[4], bool set_in_air) {
+#if defined(VP_PS5) && defined(VP_WORLD_PED_MOTION)
+    uint64_t va = VP_WORLD_PED_MOTION;
+    if (!va || !pointer(real_entity) || !cmd_vel) return false;
+    __asm__("" : "+r"(va));
+    const uint64_t phys = at<uint64_t>(real_entity + 0x38);
+    if (pointer(phys)) {
+        uint64_t flags = at<uint64_t>(phys + 0x18);
+        flags |= 0x40ull;
+        memcpy(reinterpret_cast<void*>(phys + 0x18), &flags, sizeof flags);
+    }
+    const uint32_t entity_id = at<uint32_t>(real_entity + kEntityNumber);
+    if (entity_id == kNobody) return false;
+    const uint64_t motion = fn<uint64_t(uint32_t)>(va)(entity_id);
+    if (!pointer(motion)) return false;
+    uint32_t f214 = at<uint32_t>(motion + 0x214);
+    f214 |= 0x1000u;
+    memcpy(reinterpret_cast<void*>(motion + 0x214), &f214, sizeof f214);
+    uint32_t f228 = at<uint32_t>(motion + 0x228);
+    f228 |= 0x10000000u;
+    if (set_in_air) {
+        f228 |= 0x10u;
+        f228 &= ~0x20u;
+    }
+    memcpy(reinterpret_cast<void*>(motion + 0x228), &f228, sizeof f228);
+    const float v[4] = {cmd_vel[0], cmd_vel[1], cmd_vel[2], 0.0f};
+    memcpy(reinterpret_cast<void*>(motion + 0x610), v, sizeof v);
+    memcpy(reinterpret_cast<void*>(motion + 0x620), v, sizeof v);
+    return true;
+#else
+    (void)real_entity;
+    (void)cmd_vel;
+    (void)set_in_air;
+    return false;
+#endif
+}
+
+void world_ped_flight_end(uint64_t real_entity) {
+#if defined(VP_PS5) && defined(VP_WORLD_PED_MOTION)
+    uint64_t va = VP_WORLD_PED_MOTION;
+    if (!va || !pointer(real_entity)) return;
+    __asm__("" : "+r"(va));
+    const uint64_t phys = at<uint64_t>(real_entity + 0x38);
+    if (pointer(phys)) {
+        uint64_t flags = at<uint64_t>(phys + 0x18);
+        flags &= ~0x40ull;
+        memcpy(reinterpret_cast<void*>(phys + 0x18), &flags, sizeof flags);
+    }
+    const uint32_t entity_id = at<uint32_t>(real_entity + kEntityNumber);
+    if (entity_id == kNobody) return;
+    const uint64_t motion = fn<uint64_t(uint32_t)>(va)(entity_id);
+    if (!pointer(motion)) return;
+    uint32_t f214 = at<uint32_t>(motion + 0x214);
+    f214 &= ~0x1000u;
+    memcpy(reinterpret_cast<void*>(motion + 0x214), &f214, sizeof f214);
+    uint32_t f228 = at<uint32_t>(motion + 0x228);
+    f228 &= ~0x10000000u;
+    memcpy(reinterpret_cast<void*>(motion + 0x228), &f228, sizeof f228);
+#else
+    (void)real_entity;
+#endif
+}
+
+uint64_t world_ui_mgr() {
+#if defined(VP_PS5) && defined(VP_WORLD_UI_MGR)
+    uint64_t va = VP_WORLD_UI_MGR;
+    if (!va) return 0;
+    __asm__("" : "+r"(va));
+    const uint64_t mgr = at<uint64_t>(va);
+    return pointer(mgr) ? mgr : 0;
+#else
+    return 0;
+#endif
 }
 
 }

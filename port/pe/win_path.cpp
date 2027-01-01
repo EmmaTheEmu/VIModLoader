@@ -29,6 +29,7 @@ void put_times(uint64_t time, uint32_t (&out)[6]) {
 struct FileData { uint32_t attributes; uint32_t times[6]; uint32_t size_high, size_low; };
 static_assert(sizeof(FileData) == 36, "WIN32_FILE_ATTRIBUTE_DATA");
 int GetFileAttributesExW(const wchar_t* name, int, FileData* out) {
+    if (!out) return answer(false, kErrBadParameter);
     const uint32_t a = GetFileAttributesW(name);
     if (a == kNoAttributes) return 0;
     char path[kVfsName];
@@ -37,6 +38,13 @@ int GetFileAttributesExW(const wchar_t* name, int, FileData* out) {
     *out = {a, {}, static_cast<uint32_t>(s.size >> 32), static_cast<uint32_t>(s.size)};
     put_times(shown_time(s.time), out->times);
     return 1;
+}
+int GetFileAttributesExA(const char* name, int info_level, FileData* out) {
+    if (!out) return answer(false, kErrBadParameter);
+    wchar_t w[2 * kPathMax];
+    if (!name || MultiByteToWideChar(CP_UTF8, 0, name, -1, w, static_cast<int>(sizeof w / sizeof w[0])) <= 0)
+        return answer(false, kErrPathNotFound);
+    return GetFileAttributesExW(w, info_level, out);
 }
 int CreateDirectoryW(const wchar_t* name, void*) {
     char path[kVfsName];
@@ -106,7 +114,38 @@ void* FindFirstFileExW(const wchar_t* pattern, int, FindData* out, int, void*, u
     handle_drop(h);
     return set_error(kErrFileNotFound), bad;
 }
+struct FindDataA {
+    uint32_t attributes, times[6], size_high, size_low, reserved[2];
+    char name[kPathMax], short_name[14];
+};
+static_assert(sizeof(FindDataA) == 320, "WIN32_FIND_DATAA");
+void find_to_ansi(const FindData& in, FindDataA* out) {
+    memset(out, 0, sizeof *out);
+    out->attributes = in.attributes;
+    memcpy(out->times, in.times, sizeof out->times);
+    out->size_high = in.size_high, out->size_low = in.size_low;
+    WideCharToMultiByte(CP_UTF8, 0, in.name, -1, out->name, kPathMax, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, in.short_name, -1, out->short_name, sizeof out->short_name, nullptr, nullptr);
+}
+int FindNextFileA(void* h, FindDataA* out) {
+    if (!out) return answer(false, kErrBadParameter);
+    FindData w{};
+    if (!FindNextFileW(h, &w)) return 0;
+    find_to_ansi(w, out);
+    return 1;
+}
 void* FindFirstFileW(const wchar_t* pattern, FindData* out) { return FindFirstFileExW(pattern, 0, out, 0, nullptr, 0); }
+void* FindFirstFileA(const char* pattern, FindDataA* out) {
+    void* const bad = reinterpret_cast<void*>(kBadHandle);
+    wchar_t wp[kPathMax];
+    if (!pattern || !out || MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wp, kPathMax) <= 0)
+        return set_error(kErrPathNotFound), bad;
+    FindData w{};
+    void* const h = FindFirstFileW(wp, &w);
+    if (h == bad) return bad;
+    find_to_ansi(w, out);
+    return h;
+}
 
 uint32_t put_wide(const char* text, wchar_t* out, uint32_t cap) {
     const uint32_t n = static_cast<uint32_t>(strlen(text));
@@ -137,8 +176,8 @@ uint32_t GetSystemDirectoryW(wchar_t* out, uint32_t cap) { return put_wide("C:\\
 uint32_t GetWindowsDirectoryW(wchar_t* out, uint32_t cap) { return put_wide("C:\\Windows", out, cap); }
 
 const Row kRows[] = {
-    VP_ROW(GetFileAttributesW), VP_ROW(GetFileAttributesExW), VP_ROW(CreateDirectoryW), VP_ROW(DeleteFileW), VP_ROW(MoveFileExW),
-    VP_ROW(MoveFileW), VP_ROW(CopyFileW), VP_ROW(FindFirstFileExW), VP_ROW(FindFirstFileW), VP_ROW(FindNextFileW), VP_ROW(FindClose),
+    VP_ROW(GetFileAttributesW), VP_ROW(GetFileAttributesExW), VP_ROW(GetFileAttributesExA), VP_ROW(CreateDirectoryW), VP_ROW(DeleteFileW), VP_ROW(MoveFileExW),
+    VP_ROW(MoveFileW), VP_ROW(CopyFileW), VP_ROW(FindFirstFileExW), VP_ROW(FindFirstFileW), VP_ROW(FindFirstFileA), VP_ROW(FindNextFileW), VP_ROW(FindNextFileA), VP_ROW(FindClose),
     VP_ROW(GetCurrentDirectoryW), VP_ROW(GetFullPathNameW), VP_ROW(GetSystemDirectoryW), VP_ROW(GetWindowsDirectoryW),
 };
 const Table kTable = table_of(kRows);

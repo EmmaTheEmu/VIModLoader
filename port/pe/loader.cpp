@@ -12,6 +12,7 @@
 #include "host_tables.h"
 #include "labels.h"
 #include "pc_code.h"
+#include "pc_ironman.h"
 #include "pc_script.h"
 #include "pcimage.h"
 #include "phone_app.h"
@@ -19,6 +20,7 @@
 #include "vfs_disk.h"
 #include "vise_core.h"
 #include "win.h"
+#include "win_d3d12.h"
 
 namespace vp {
 namespace pe {
@@ -36,8 +38,8 @@ Image g_images[kDlls];
 struct Room { uint8_t* at; size_t size; } g_rooms[kDlls];
 const Module* g_out[kDlls];
 char g_paths[kDlls][kVfsName + 8];
-const char* const kWindows[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdiplus.dll", "winmm.dll", "ucrtbase.dll", "xinput1_4.dll", "bcrypt.dll",
-                                 "advapi32.dll", "shell32.dll", "gdi32.dll", "xaudio2_9.dll", "xaudio2_8.dll"};
+const char* const kWindows[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdiplus.dll", "winmm.dll", "ucrtbase.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "bcrypt.dll",
+                                 "advapi32.dll", "shell32.dll", "ole32.dll", "gdi32.dll", "usp10.dll", "xaudio2_9.dll", "xaudio2_8.dll", "dxgi.dll", "d3d12.dll"};
 constexpr int kWindowsCount = sizeof kWindows / sizeof kWindows[0];
 uint8_t g_bases[2 + kWindowsCount];
 int g_count;
@@ -148,8 +150,8 @@ int loaded_as(const char* module) {
     return -1;
 }
 void forget_all(const Gone& g) {
-    vicehook_forget(g), input_forget(g), menu_forget(g), native_watch_forget(g), vectored_forget(g), windows_forget(g), sound_forget(g), xaudio_forget(g);
-    once_forget(g), pc_tick_forget(g), pc_code_forget(g), pc_sites_forget(g);
+    vicehook_forget(g), input_forget(g), menu_forget(g), native_watch_forget(g), vectored_forget(g), windows_forget(g), sound_forget(g), xaudio_forget(g), d3d12_forget(g);
+    once_forget(g), pc_tick_forget(g), pc_code_forget(g), pc_sites_forget(g), pc_ironman_forget(g);
 }
 bool unload(int i, const char* name) {
     constexpr int kTurns = 300;

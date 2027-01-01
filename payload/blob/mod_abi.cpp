@@ -216,6 +216,23 @@ void* getGameBase() { return nullptr; }
 #endif
 uint32_t getGameVersion() { return 0; }
 uint32_t getHookVersion() { return 0x002300; }
+}
+
+namespace {
+int g_trig_handle = -1;
+uint32_t g_trig_state = 0;
+}
+
+extern "C" {
+void vp_pad_triggers_note(int handle, uint8_t l2, uint8_t r2, bool connected) {
+    if (connected) {
+        __atomic_store_n(&g_trig_handle, handle, __ATOMIC_RELAXED);
+        const uint32_t packed = static_cast<uint32_t>(l2) | (static_cast<uint32_t>(r2) << 8) | (1u << 16);
+        __atomic_store_n(&g_trig_state, packed, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&g_trig_handle, __ATOMIC_RELAXED) == handle) {
+        __atomic_store_n(&g_trig_state, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 struct VhPadCells { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; };
 int getPadState(void* out) {
@@ -225,6 +242,8 @@ int getPadState(void* out) {
         {0x800, 0x0010}, {0x100, 0x0020}, {0x200, 0x0040}, {0x400, 0x0080},
         {0x4, 0x0100}, {0x8, 0x0200}, {0x40, 0x1000}, {0x20, 0x2000}, {0x80, 0x4000}, {0x10, 0x8000}};
     const uint32_t now = vp::pad_physical();
+    const uint32_t raw_btns = vp::pad_raw();
+    const uint32_t muted = raw_btns & ~now;
     VhPadCells p{};
     for (const auto& m : kMap)
         if (now & m.game) p.buttons |= m.x;
@@ -232,8 +251,16 @@ int getPadState(void* out) {
     auto stick = [](float v) { return static_cast<int16_t>((v < -1.f ? -1.f : v > 1.f ? 1.f : v) * 32767.f); };
     p.lx = stick(axis[0]), p.ly = stick(-axis[1]);
     p.rx = stick(axis[2]), p.ry = stick(-axis[3]);
-    p.lt = now & 0x1 ? 255 : 0;
-    p.rt = now & 0x2 ? 255 : 0;
+    const uint32_t trig = __atomic_load_n(&g_trig_state, __ATOMIC_ACQUIRE);
+    if (trig & (1u << 16)) {
+        const uint8_t l2 = static_cast<uint8_t>(trig & 0xffu);
+        const uint8_t r2 = static_cast<uint8_t>((trig >> 8) & 0xffu);
+        p.lt = (muted & vp::kPadL2) ? 0 : ((now & vp::kPadL2) && l2 == 0 ? 255 : l2);
+        p.rt = (muted & vp::kPadR2) ? 0 : ((now & vp::kPadR2) && r2 == 0 ? 255 : r2);
+    } else {
+        p.lt = now & vp::kPadL2 ? 255 : 0;
+        p.rt = now & vp::kPadR2 ? 255 : 0;
+    }
     memcpy(out, &p, sizeof p);
     return 1;
 }

@@ -61,6 +61,7 @@
 #include "padgate.h"
 #include "probe.h"
 #include "own_tex.h"
+#include "d3d_overlay.h"
 #include "page_sheet.h"
 #include "soft_sheet.h"
 #include "surface.h"
@@ -97,6 +98,7 @@ VP_HIDDEN void vp_blob_turn();
 VP_HIDDEN void vp_logo_stub();
 VP_HIDDEN uint64_t vp_blob_measure(uint64_t to, uint64_t image, float* size, uint64_t from);
 VP_HIDDEN int vp_blob_pad(int handle, void* data);
+VP_HIDDEN void vp_pad_triggers_note(int handle, uint8_t l2, uint8_t r2, bool connected);
 VP_HIDDEN extern uint8_t vp_turn_due;
 VP_HIDDEN extern uint64_t g_watches;
 VP_HIDDEN void vp_watch_stub_0();
@@ -334,10 +336,17 @@ void own_sheets() {
     static bool used;
     if (!vp::ui::own_tex_ready() || used || vp::ui::page_sheet_shown()) return;
     vp::ui::SpriteTex tex[vp::ui::kSurfaceTextures];
-    static_assert(vp::ui::kOwnTextures == vp::ui::kSurfaceTextures + 4 && vp::ui::kOwnSmall == vp::ui::kSurfaceSmall, "las de mas: la primera grande, para los recortes suaves, otra, para las demas imagenes, y las dos ultimas, para las letras");
+    static_assert(vp::ui::kOwnD3dBase == vp::ui::kSurfaceTextures + 4 &&
+                  vp::ui::kOwnTextures == vp::ui::kOwnD3dBase + vp::ui::kOwnD3dCount &&
+                  vp::ui::kOwnD3dCount == vp::ui::kD3dOverlayTextures &&
+                  vp::ui::kOwnSmall == vp::ui::kSurfaceSmall,
+                  "las de mas: recortes suaves, imagenes, letras, y las texturas dedicadas D3D12");
     for (int t = 0; t < vp::ui::kSurfaceTextures; t++) tex[t] = vp::ui::own_tex(t < vp::ui::kSurfaceSmall ? t : t + 1);
     use_sheets(tex, vp::ui::own_tex(vp::ui::kSurfaceSmall));
     vp::ui::ui_set_image_texture(vp::ui::own_tex(vp::ui::kOwnPlain));
+    vp::ui::SpriteTex d3d_tex[vp::ui::kD3dOverlayTextures];
+    for (int i = 0; i < vp::ui::kD3dOverlayTextures; i++) d3d_tex[i] = vp::ui::own_tex(vp::ui::kOwnD3dBase + i);
+    vp::ui::d3d_overlay_install(d3d_tex);
     used = true;
 }
 void paint_all() { own_sheets(), vp::ui::ui_repaint(); }
@@ -348,6 +357,7 @@ int ask_letters(const uint32_t* wants) { return vp::disk_ask(vp::disk_find(VP_LE
 void start_ui() {
     vp::ui::ui_start();
     vp::ui::nat_force(vp::ui::Nat::SpriteDict, true);
+    vp::ui::nat_force(vp::ui::Nat::GetActualScreenResolution, true);
     vp::ui::ui_set_rect_texture({VP_TEX_WHITE_DICT, VP_TEX_WHITE_NAME});
     vp::ui::ui_set_font({VP_TEX_FONT_DICT, VP_TEX_FONT_NAME}, &find_texture);
     vp::ui::ui_set_image_texture({VP_TEX_IMAGES_DICT, VP_TEX_IMAGES_NAME});
@@ -448,8 +458,17 @@ static void start_all() {
     __atomic_store_n(&g_head.init_state, VP_INIT_WAIT, __ATOMIC_RELEASE);
 }
 
+static int pad_real_with_triggers(int handle, void* data) {
+    const int rc = ((vp::PadRead)g_head.pad_real)(handle, data);
+    if (rc == 0 && data) {
+        const uint8_t* const raw = static_cast<const uint8_t*>(data);
+        vp_pad_triggers_note(handle, raw[8], raw[9], raw[0x4c] != 0);
+    }
+    return rc;
+}
+
 static void start_mod() {
-    vp::padgate_install((vp::PadRead)g_head.pad_real);
+    vp::padgate_install(&pad_real_with_triggers);
     vp::ime_install();
     if (starts_mod(g_head.mode)) DllMain(nullptr, 1, nullptr);
 #ifdef VP_HAS_PORT
@@ -535,5 +554,5 @@ int vp_blob_pad(int handle, void* data) {
         if (!done || __atomic_exchange_n(&vp_turn_due, 1, __ATOMIC_ACQ_REL)) frame_alone();
     }
     if (__atomic_load_n(&g_head.init_state, __ATOMIC_ACQUIRE) == VP_INIT_DONE) return vp::padgate_read(handle, data);
-    return ((vp::PadRead)g_head.pad_real)(handle, data);
+    return pad_real_with_triggers(handle, data);
 }

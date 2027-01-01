@@ -62,6 +62,11 @@ uint32_t FormatMessageA(uint32_t, const void*, uint32_t code, uint32_t, char* ou
     const int n = out && cap ? snprintf(out, cap, "error %u", code) : 0;
     return n > 0 && static_cast<uint32_t>(n) < cap ? static_cast<uint32_t>(n) : 0;
 }
+uint32_t GetRawInputBuffer(void* data, uint32_t* size, uint32_t header) {
+    if (!size || header == 0) return set_error(kErrBadParameter), ~0u;
+    if (!data) *size = 0;
+    return set_error(kErrNone), 0u;
+}
 
 const Row kRows[] = {
     VP_ROW(GetProcessTimes), VP_ROW(GetTempPathW), VP_ROW_AS("GetTempPath2W", GetTempPathW), VP_ROW(GetFileAttributesA), VP_ROW(SetFileAttributesW),
@@ -77,7 +82,7 @@ const Row kRows[] = {
     VP_ROW_AS("GetShortPathNameW", unsupported), VP_ROW_AS("K32GetMappedFileNameW", unsupported),
     VP_ROW_AS("GetWindow", nothing), VP_ROW_AS("GetClassNameA", bad_handle), VP_ROW_AS("GetClipboardSequenceNumber", nothing), VP_ROW_AS("GetOpenClipboardWindow", nothing),
     VP_ROW_AS("GetCursorInfo", refused), VP_ROW_AS("PrintWindow", unsupported), VP_ROW_AS("GetRawInputDeviceList", nothing), VP_ROW_AS("GetRawInputDeviceInfoW", bad_handle),
-    VP_ROW_AS("GetRawInputData", no_data), VP_ROW_AS("GetClassLongPtrW", nothing), VP_ROW_AS("CreateRectRgn", nothing), VP_ROW_AS("CombineRgn", nothing), VP_ROW_AS("EqualRgn", nothing),
+    VP_ROW_AS("GetRawInputData", no_data), VP_ROW(GetRawInputBuffer), VP_ROW_AS("GetClassLongPtrW", nothing), VP_ROW_AS("CreateRectRgn", nothing), VP_ROW_AS("CombineRgn", nothing), VP_ROW_AS("EqualRgn", nothing),
 };
 const Table kTable = table_of(kRows);
 

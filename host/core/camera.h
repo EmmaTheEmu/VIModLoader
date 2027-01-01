@@ -21,4 +21,13 @@ constexpr int32_t kViewNone = -1, kViewThird = 0, kViewFirst = 2;
 uint64_t camera_component(bool (*readable)(uint64_t at, uint64_t n));
 bool camera_ask(uint64_t component, uint32_t field, int32_t was, int32_t view);
 
+struct CameraViewport {
+    float right[4];
+    float up[4];
+    float back[4];
+    float pos[4];
+    float frustum[4]; // {near, far, fovY_deg, aspect}
+};
+bool camera_viewport(CameraViewport* out, bool (*readable)(uint64_t at, uint64_t n));
+
 }

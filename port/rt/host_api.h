@@ -66,4 +66,32 @@ void host_surface_raise(int id);
 void host_surface_place(int id, float x, float y, float w, float h, float opacity);
 bool host_surface_put(int id, const uint32_t* px, int w, int h, int stride, void (*breathe)());
 bool host_surface_pending(int id);
+
+// Real PS5 OS worker threads (scePthreadCreate / scePthreadSetprio / sceKernelUsleep).
+// Worker entry MUST NOT call std::mutex, std::condition_variable, malloc/free, %gs/TEB,
+// or GTA VI natives; synchronize with C++11 atomics + pre-allocated scratch + host_os_usleep().
+bool host_os_thread(void (*fn)(void*), void* arg, const char* name, int prio = 700);
+void host_os_usleep(uint32_t us);
+
+// Dedicated triple-buffered full-resolution BC7 D3D12 overlay (64x64 SW_4KB_S tiles).
+constexpr int kHostD3dOverlayTile = 64;
+constexpr int kHostD3dOverlaySlots = 3;
+constexpr uint32_t kHostD3dOverlayPremul = 0u;
+constexpr uint32_t kHostD3dOverlayStraight = 1u;
+
+struct HostD3dOverlayInfo {
+    int width, height;
+    int tiles_x, tiles_y;
+    int ready;
+};
+
+bool host_d3d_overlay_configure(int width, int height);
+HostD3dOverlayInfo host_d3d_overlay_info();
+int host_d3d_overlay_acquire();
+bool host_d3d_overlay_write_tile(int slot, int tx, int ty, const uint32_t* px, int stride_px,
+                                 uint32_t flags = kHostD3dOverlayPremul);
+void host_d3d_overlay_clear_tile(int slot, int tx, int ty);
+void host_d3d_overlay_commit(int slot, bool visible, float opacity = 1.0f);
+void host_d3d_overlay_cancel(int slot);
+void host_d3d_overlay_hide();
 }

@@ -273,7 +273,7 @@ const Row kRows[] = {
     VP_ROW(Sleep), VP_ROW(SleepEx), VP_ROW(SwitchToThread), VP_ROW(CreateEventW), VP_ROW(OpenEventW), VP_ROW(CreateMutexW), VP_ROW(SetEvent), VP_ROW(ResetEvent),
     VP_ROW(CreateMutexA), VP_ROW(ReleaseMutex), VP_ROW(CreateWaitableTimerExW), VP_ROW(SetWaitableTimer),
     VP_ROW(WaitOnAddress), VP_ROW(WakeByAddressSingle), VP_ROW(WakeByAddressAll), VP_ROW(FlsAlloc), VP_ROW(FlsFree),
-    VP_ROW(FlsSetValue), VP_ROW(FlsGetValue), VP_ROW_AS("TlsAlloc", FlsAlloc), VP_ROW_AS("TlsFree", FlsFree),
+    VP_ROW(FlsSetValue), VP_ROW(FlsGetValue), VP_ROW_AS("FlsGetValue2", FlsGetValue), VP_ROW_AS("TlsAlloc", FlsAlloc), VP_ROW_AS("TlsFree", FlsFree),
     VP_ROW_AS("TlsSetValue", FlsSetValue), VP_ROW_AS("TlsGetValue", FlsGetValue), VP_ROW(InitializeSListHead),
     VP_ROW(InterlockedFlushSList), VP_ROW(AcquireSRWLockExclusive), VP_ROW(ReleaseSRWLockExclusive), VP_ROW(TryAcquireSRWLockExclusive), VP_ROW(TryAcquireSRWLockShared), VP_ROW_AS("InitializeSRWLock", zero_word),
     VP_ROW_AS("InitializeConditionVariable", zero_word), VP_ROW_AS("InitOnceInitialize", zero_word), VP_ROW(CreateEventA),

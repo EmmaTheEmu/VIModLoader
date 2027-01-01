@@ -27,6 +27,12 @@ uint64_t GlobalSize(void* p) { return p ? (static_cast<Block*>(p) - 1)->size : 0
 
 void* CoTaskMemAlloc(uint64_t n) { return malloc(n ? n : 1); }
 void CoTaskMemFree(void* p) { free(p); }
+int32_t CoInitializeEx(void*, uint32_t) { return 0; }
+void CoUninitialize() {}
+int32_t CoCreateInstance(const void*, void*, uint32_t, const void*, void** out) {
+    if (out) *out = nullptr;
+    return static_cast<int32_t>(0x80040154u); // REGDB_E_CLASSNOTREG
+}
 
 struct SystemTime { uint16_t year, month, week_day, day, hour, minute, second, ms; };
 SystemTime split_time(uint64_t time) {
@@ -71,7 +77,7 @@ uint32_t SHGetKnownFolderPath(const Guid* id, uint32_t, void*, wchar_t** out) {
 
 const Row kRows[] = {
     VP_ROW(GlobalAlloc), VP_ROW(GlobalFree), VP_ROW(GlobalLock), VP_ROW(GlobalUnlock), VP_ROW(GlobalSize),
-    VP_ROW(CoTaskMemAlloc), VP_ROW(CoTaskMemFree), VP_ROW(GetLocalTime), VP_ROW(SHGetKnownFolderPath),
+    VP_ROW(CoTaskMemAlloc), VP_ROW(CoTaskMemFree), VP_ROW(CoInitializeEx), VP_ROW(CoUninitialize), VP_ROW(CoCreateInstance), VP_ROW(GetLocalTime), VP_ROW(SHGetKnownFolderPath),
 };
 const Table kTable = table_of(kRows);
 

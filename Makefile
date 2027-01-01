@@ -1,5 +1,7 @@
+ifneq ($(MAKECMDGOALS),test)
 ifeq ($(PS5_PAYLOAD_SDK),)
 $(error set PS5_PAYLOAD_SDK to your ps5-payload-sdk folder)
+endif
 endif
 BUILD := $(or $(TMPDIR),/tmp)
 
@@ -8,4 +10,7 @@ all:
 	$(MAKE) -C payload vimodloader PS5_PAYLOAD_SDK="$(abspath $(PS5_PAYLOAD_SDK))" TMPDIR="$(BUILD)"
 	@ls -l out/consola/vimodloader/*.elf
 
-.PHONY: all
+test:
+	$(MAKE) -C tests run
+
+.PHONY: all test

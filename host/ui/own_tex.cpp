@@ -56,7 +56,7 @@ bool make(uint64_t like) {
         put(o, kView, reinterpret_cast<uint64_t>(o) + kViewAt), put(o, kTexCard, reinterpret_cast<uint64_t>(g_cards[n]));
         put(o, kTexWidth, static_cast<uint16_t>(side)), put(o, kTexHeight, static_cast<uint16_t>(side)), put(o, kTexBytes, bytes_of(n));
         if (n == kOwnPlain) put(o, kTexFormat, kFormatBc1);
-        if (n >= kOwnLetters) put(o, kTexFormat, kFormatBc3);
+        if (n == kOwnLetters || n == kOwnSharp) put(o, kTexFormat, kFormatBc3);
         put(o, kTexPixels, uint64_t{0});
         g_names[n] = name_of(n), g_textures[n] = reinterpret_cast<uint64_t>(o);
     }
@@ -73,8 +73,13 @@ bool fill(int n) {
     void* const pixels = aligned(bytes);
     if (!pixels) return false;
     memset(pixels, 0, bytes);
+    if (n >= kOwnD3dBase) {
+        uint8_t* const p = static_cast<uint8_t*>(pixels);
+        for (uint32_t i = 0; i < bytes; i += 16) p[i] = 0x40;
+    }
     tex_publish(pixels, bytes);
-    card_blocks(g_cards[n], reinterpret_cast<uint64_t>(pixels), side_of(n), n == kOwnPlain ? kCardBc1 : n >= kOwnLetters ? kCardBc3 : kCardBc7);
+    const uint32_t card_fmt = n == kOwnPlain ? kCardBc1 : (n == kOwnLetters || n == kOwnSharp) ? kCardBc3 : kCardBc7;
+    card_blocks(g_cards[n], reinterpret_cast<uint64_t>(pixels), side_of(n), card_fmt);
     tex_publish(g_cards[n], sizeof g_cards[n]);
     put(o, kTexPixels, reinterpret_cast<uint64_t>(pixels));
     return true;

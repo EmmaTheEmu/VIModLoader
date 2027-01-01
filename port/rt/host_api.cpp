@@ -9,7 +9,9 @@
 #include "assets.h"
 #include "bc7.h"
 #include "controls.h"
+#include "d3d_overlay.h"
 #include "game_clock.h"
+#include "host_slots.h"
 #include "images.h"
 #include "made_images.h"
 #include "keyask.h"
@@ -254,4 +256,73 @@ bool host_surface_put(int id, const uint32_t* px, int w, int h, int stride, void
     return ok;
 }
 bool host_surface_pending(int id) { return ui::surface_pending(id); }
+
+namespace {
+template <class F> F* slot_fn(uint64_t slot) { return *reinterpret_cast<F* const*>(slot); }
+bool slot_valid(uint64_t slot) {
+    const uint64_t fn = *reinterpret_cast<const uint64_t*>(slot);
+    return fn > 0xffffull && !(fn >> 47);
+}
+
+struct OsThreadStart {
+    void (*fn)(void*);
+    void* arg;
+    uint32_t claimed;
+};
+constexpr int kMaxOsThreadStarts = 16;
+OsThreadStart g_os_starts[kMaxOsThreadStarts];
+
+void* os_thread_entry(void* p) {
+    OsThreadStart* const s = static_cast<OsThreadStart*>(p);
+    void (*const fn)(void*) = s->fn;
+    void* const arg = s->arg;
+    __atomic_store_n(&s->claimed, 0u, __ATOMIC_RELEASE);
+    if (fn) fn(arg);
+    return nullptr;
+}
+}
+
+bool host_os_thread(void (*fn)(void*), void* arg, const char* name, int prio) {
+    if (!fn) return false;
+    if (!slot_valid(VP_SLOT_scePthreadCreate) || !slot_valid(VP_SLOT_scePthreadSetprio)) return false;
+    OsThreadStart* start = nullptr;
+    for (OsThreadStart& s : g_os_starts) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&s.claimed, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            start = &s;
+            break;
+        }
+    }
+    if (!start) return false;
+    start->fn = fn;
+    start->arg = arg;
+    void* thread = nullptr;
+    const int rc = slot_fn<int(void**, const void*, void* (*)(void*), void*, const char*)>(VP_SLOT_scePthreadCreate)(
+        &thread, nullptr, &os_thread_entry, start, name ? name : "vp_worker");
+    if (rc != 0) {
+        __atomic_store_n(&start->claimed, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    slot_fn<int(void*, int)>(VP_SLOT_scePthreadSetprio)(thread, prio > 0 ? prio : 700);
+    return true;
+}
+
+void host_os_usleep(uint32_t us) {
+    if (!slot_valid(VP_SLOT_sceKernelUsleep)) return;
+    slot_fn<int(uint32_t)>(VP_SLOT_sceKernelUsleep)(us);
+}
+
+bool host_d3d_overlay_configure(int width, int height) { return ui::d3d_overlay_configure(width, height); }
+HostD3dOverlayInfo host_d3d_overlay_info() {
+    const ui::D3dOverlayInfo i = ui::d3d_overlay_info();
+    return {i.width, i.height, i.tiles_x, i.tiles_y, i.ready};
+}
+int host_d3d_overlay_acquire() { return ui::d3d_overlay_acquire(); }
+bool host_d3d_overlay_write_tile(int slot, int tx, int ty, const uint32_t* px, int stride_px, uint32_t flags) {
+    return ui::d3d_overlay_write_tile(slot, tx, ty, px, stride_px, flags);
+}
+void host_d3d_overlay_clear_tile(int slot, int tx, int ty) { ui::d3d_overlay_clear_tile(slot, tx, ty); }
+void host_d3d_overlay_commit(int slot, bool visible, float opacity) { ui::d3d_overlay_commit(slot, visible, opacity); }
+void host_d3d_overlay_cancel(int slot) { ui::d3d_overlay_cancel(slot); }
+void host_d3d_overlay_hide() { ui::d3d_overlay_hide(); }
 }

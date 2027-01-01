@@ -12,6 +12,7 @@
 #include "gone.h"
 #include "hitch.h"
 #include "pc_ahead.h"
+#include "pc_ironman.h"
 #include "pc_menu.h"
 #include "pc_places.h"
 #include "pc_pose.h"
@@ -23,6 +24,7 @@
 #include "pc_world.h"
 #include "turn.h"
 #include "win.h"
+#include "win_d3d12.h"
 #include "win_gdi.h"
 
 extern "C" int gettimeofday(void* tv, void* zone);
@@ -402,8 +404,10 @@ static bool back_from(Thread* me, bool waited, ui::Cost was) {
     pc_weather_frame();
     pc_menu_frame();
     pc_pose_frame();
+    pc_ironman_frame();
     pc_ahead_frame();
     pc_tick_frame();
+    d3d12_frame();
     vicehook_frame();
     const bool in = thread_enter(me);
     count_from(me, was);

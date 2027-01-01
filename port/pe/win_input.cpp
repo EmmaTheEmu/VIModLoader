@@ -11,8 +11,11 @@ namespace pe {
 namespace {
 
 int16_t GetAsyncKeyState(int vk) {
-    if (vk == 0x10 || vk == 0xA0) return static_cast<int16_t>(window_shift() ? 0x8000 : 0);
-    return static_cast<int16_t>(vk == 1 || vk == 2 ? window_mouse_button(vk) : host_key(static_cast<uint32_t>(vk)));
+    if (vk == 0x10 || vk == 0xA0 || vk == 0xA1)
+        return static_cast<int16_t>((window_shift() ? 0x8000 : 0) | host_key(static_cast<uint32_t>(vk)));
+    if (vk == 1 || vk == 2)
+        return static_cast<int16_t>(window_mouse_button(vk) | host_key(static_cast<uint32_t>(vk)));
+    return static_cast<int16_t>(host_key(static_cast<uint32_t>(vk)));
 }
 void* GetKeyboardLayout(uint32_t) { return reinterpret_cast<void*>(0x04090409ull); }
 uint32_t MapVirtualKeyW(uint32_t code, uint32_t how) {
@@ -21,6 +24,48 @@ uint32_t MapVirtualKeyW(uint32_t code, uint32_t how) {
     return static_cast<uint8_t>(c >= 'a' && c <= 'z' ? c - 32 : c);
 }
 uint32_t MapVirtualKeyExW(uint32_t code, uint32_t how, void*) { return MapVirtualKeyW(code, how); }
+int16_t VkKeyScanA(char ch) {
+    const uint8_t c = static_cast<uint8_t>(ch);
+    if (c >= 'a' && c <= 'z') return static_cast<int16_t>(c - 32);
+    if (c >= 'A' && c <= 'Z') return static_cast<int16_t>(0x100 | c);
+    if (c >= '0' && c <= '9') return static_cast<int16_t>(c);
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\b') return static_cast<int16_t>(c);
+    switch (c) {
+    case ')': return static_cast<int16_t>(0x130);
+    case '!': return static_cast<int16_t>(0x131);
+    case '@': return static_cast<int16_t>(0x132);
+    case '#': return static_cast<int16_t>(0x133);
+    case '$': return static_cast<int16_t>(0x134);
+    case '%': return static_cast<int16_t>(0x135);
+    case '^': return static_cast<int16_t>(0x136);
+    case '&': return static_cast<int16_t>(0x137);
+    case '*': return static_cast<int16_t>(0x138);
+    case '(': return static_cast<int16_t>(0x139);
+    case ';': return static_cast<int16_t>(0xBA);
+    case ':': return static_cast<int16_t>(0x1BA);
+    case '=': return static_cast<int16_t>(0xBB);
+    case '+': return static_cast<int16_t>(0x1BB);
+    case ',': return static_cast<int16_t>(0xBC);
+    case '<': return static_cast<int16_t>(0x1BC);
+    case '-': return static_cast<int16_t>(0xBD);
+    case '_': return static_cast<int16_t>(0x1BD);
+    case '.': return static_cast<int16_t>(0xBE);
+    case '>': return static_cast<int16_t>(0x1BE);
+    case '/': return static_cast<int16_t>(0xBF);
+    case '?': return static_cast<int16_t>(0x1BF);
+    case '`': return static_cast<int16_t>(0xC0);
+    case '~': return static_cast<int16_t>(0x1C0);
+    case '[': return static_cast<int16_t>(0xDB);
+    case '{': return static_cast<int16_t>(0x1DB);
+    case '\\': return static_cast<int16_t>(0xDC);
+    case '|': return static_cast<int16_t>(0x1DC);
+    case ']': return static_cast<int16_t>(0xDD);
+    case '}': return static_cast<int16_t>(0x1DD);
+    case '\'': return static_cast<int16_t>(0xDE);
+    case '"': return static_cast<int16_t>(0x1DE);
+    default: return -1;
+    }
+}
 uint32_t SendInput(uint32_t, void*, int) { return set_error(kErrAccess), 0; }
 
 constexpr uint32_t kNotConnected = 1167;
@@ -38,8 +83,10 @@ uint32_t XInputGetState(uint32_t player, PadState* out) {
     Pad now{};
     getPadState(&now);
     if (memcmp(&now, &last.pad, sizeof now)) {
-        if (now.buttons & ~last.pad.buttons) input_note();
-        else if (triggers(now) & ~triggers(last.pad)) page_pressed(window_front());
+        if (window_has_focus()) {
+            if (now.buttons & ~last.pad.buttons) input_note();
+            else if (triggers(now) & ~triggers(last.pad)) page_pressed(window_front());
+        }
         last.pad = now, last.packet++;
     }
     *out = last;
@@ -62,7 +109,7 @@ void* SetClipboardData(uint32_t, void*) { return nullptr; }
 uint32_t DragQueryFileW(void*, uint32_t, wchar_t*, uint32_t) { return 0; }
 
 const Row kRows[] = {
-    VP_ROW(GetAsyncKeyState), VP_ROW_AS("GetKeyState", GetAsyncKeyState), VP_ROW(SendInput), VP_ROW(GetKeyboardLayout), VP_ROW(MapVirtualKeyW), VP_ROW(MapVirtualKeyExW), VP_ROW(XInputGetState), VP_ROW(XInputSetState), VP_ROW(XInputGetCapabilities),
+    VP_ROW(GetAsyncKeyState), VP_ROW_AS("GetKeyState", GetAsyncKeyState), VP_ROW(SendInput), VP_ROW(GetKeyboardLayout), VP_ROW(MapVirtualKeyW), VP_ROW(MapVirtualKeyExW), VP_ROW(VkKeyScanA), VP_ROW(XInputGetState), VP_ROW(XInputSetState), VP_ROW(XInputGetCapabilities),
     VP_ROW(OpenClipboard), VP_ROW(CloseClipboard), VP_ROW(EmptyClipboard), VP_ROW(GetClipboardData), VP_ROW(SetClipboardData), VP_ROW(DragQueryFileW),
 };
 const Table kTable = table_of(kRows);

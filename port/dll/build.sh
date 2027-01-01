@@ -26,8 +26,16 @@ PORT_FLAGS="$(echo "$PORT_FLAGS" | sed 's/x86_64-sie-ps5/x86_64-unknown-freebsd/
  -msse4.1 -fshort-wchar -fdeclspec -I$VP/ref/vise/sdk/include -I$VP/ref/vise/core/include -I$VP/port/win32 -I$VP/port/pe -I$GAME -Wall -Wextra"
 for f in "$VP"/port/pe/*.cpp; do
   case "$f" in */._*) continue;; esac
-  quick=; case "$f" in */win_gdiplus.cpp) quick=-O2;; */loader.cpp) quick=-DVP_DLL_ROOM=$DLL_ROOM;; esac
+  quick=; case "$f" in
+    */win_gdiplus.cpp|*/win_gdiplus_text.cpp|*/win_gdi.cpp|*/win_usp10.cpp|*/fine_bits.cpp|*/win_window.cpp|*/pc_ironman.cpp|*/win_d3d12.cpp) quick=-O2;;
+    */loader.cpp) quick=-DVP_DLL_ROOM=$DLL_ROOM;;
+  esac
   port_cc "$f" "pe_$(basename "${f%.cpp}")" -fno-builtin-malloc $quick
+done
+for f in "$VP"/port/pe/d3d12/*.cpp; do
+  [ -f "$f" ] || continue
+  case "$f" in */._*) continue;; esac
+  port_cc "$f" "pe_d3d12_$(basename "${f%.cpp}")" -fno-builtin-malloc -O2
 done
 port_cc "$VP/port/win32/win32.cpp" p_win32 -fno-builtin
 port_cc "$VP/port/win32/pcimage.cpp" p_pcimage

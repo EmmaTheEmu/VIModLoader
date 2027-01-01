@@ -30,8 +30,12 @@ compile_wait() {
 }
 for f in "$VP"/host/core/*.cpp "$VP"/host/ui/*.cpp "$VP"/payload/blob/*.cpp; do
   case "$f" in *test*|*lock_scan*) continue;; esac
-  mod=; case "$f" in */payload/blob/blob.cpp) mod="-DVP_MOD_SOURCE=\"$MOD\"";; esac
-  compile "$OUT/$(basename "${f%.cpp}").o" $CLANG $FLAGS ${mod:+"$mod"} -c "$f"
+  extra=
+  case "$f" in
+    */payload/blob/blob.cpp) extra="-DVP_MOD_SOURCE=\"$MOD\"";;
+    */host/ui/bc7.cpp|*/host/ui/d3d_overlay.cpp) extra="-msse4.1";;
+  esac
+  compile "$OUT/$(basename "${f%.cpp}").o" $CLANG $FLAGS ${extra:+"$extra"} -c "$f"
 done
 wait
 $CLANG --target=x86_64-unknown-freebsd -c "$VP/host/core/native_call_x64.S" -o "$OUT/native_call_x64.o"
