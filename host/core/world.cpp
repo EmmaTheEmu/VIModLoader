@@ -655,4 +655,23 @@ uint64_t world_ui_mgr() {
 #endif
 }
 
+bool world_entity_set_orientation(uint64_t real_entity, const float right[4], const float fwd[4], const float up[4]) {
+#if defined(VP_PS5) && defined(VP_WORLD_ENTITY_SET_MATRIX)
+    uint64_t va_expected = VP_WORLD_ENTITY_SET_MATRIX;
+    if (!va_expected || !pointer(real_entity)) return false;
+    __asm__("" : "+r"(va_expected));
+    return world_entity_apply_orientation(
+        real_entity, right, fwd, up, va_expected,
+        [](uint64_t vfn, uint64_t ent, const float mat[16]) {
+            fn<void(uint64_t, const float*, uint8_t, uint8_t, uint8_t)>(vfn)(ent, mat, 1, 1, 0);
+        });
+#else
+    (void)real_entity;
+    (void)right;
+    (void)fwd;
+    (void)up;
+    return false;
+#endif
+}
+
 }

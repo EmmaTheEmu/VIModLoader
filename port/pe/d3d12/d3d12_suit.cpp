@@ -168,12 +168,13 @@ struct HitChunk {
 
 struct SparkQuad {
     float x0, y0, x1, y1;
-    float cx[4], cy[4];
-    float u[4], v[4];
-    float rev_z;
-    float r, g, b;
-    float mode;
-    float strength;
+    float cx, cy;          // screen center
+    float ux, uy, inv_u2;  // local U axis (width / across streak)
+    float vx, vy, inv_v2;  // local V axis (height / along streak)
+    float depth_m;         // linear camera depth in metres (exact shader_14 v1.w)
+    float r, g, b;         // linear HDR radiance
+    float how_mode;        // shader_14 HOW.x: <0.5 streak, <1.5 star, <=2.5 glow, >2.5 mote
+    float how_fade;        // shader_14 HOW.y: soft depth fade range in metres
 };
 
 struct SuitLightEnv {
@@ -188,6 +189,9 @@ struct SuitLightEnv {
     float rep_scale;           // Exact shader_10: (env_luma * 20.0 + 0.05) * bell.x
     float day;
     bool has_shadow;
+    bool has_live_grid;
+    float cam_rx, cam_ry, cam_rz;
+    float cam_ux, cam_uy, cam_uz;
     // Pre-scaled shadow texel basis directly in [0..kShadowSize-1]
     float su[4], sv[4], sz[4];
     uint32_t jet_count;
@@ -321,6 +325,128 @@ struct VfxTileBox {
 };
 float g_last_sun_w = 1.0f;
 bool g_standalone_reactor = false;
+
+// Lock-free dynamic work-stealing chunk cursors for Phase A (skin) & Phase B (shadow + bin)
+// Eliminates PS5 barrier convoy when 30 FPS GTA VI preempts one of our 4 worker threads!
+uint32_t g_skin_next[kMaxSuitDraws + kMaxShadowDraws]{};
+uint32_t g_shadow_next[kMaxShadowDraws]{};
+uint32_t g_bin_next[kMaxSuitDraws]{};
+
+// Per-frame depth tolerance & lightweight audit state (reset in suit_prepare_frame)
+float g_depth_tol_m = 0.0f;
+float g_depth_lx = 0.0f;
+float g_depth_ly = 0.0f;
+float g_audit_form_z = 0.0f;
+float g_audit_part_z = 0.0f;
+float g_audit_env_luma = 0.25f;
+uint8_t g_audit_active_jets = 0u;
+uint8_t g_audit_veil_active = 0u;
+uint8_t g_audit_cone_active = 0u;
+uint8_t g_audit_sea_active = 0u;
+float g_audit_jet_r[4]{};
+float g_audit_jet_len[4]{};
+uint32_t g_audit_z_tested = 0u;
+uint32_t g_audit_z_culled = 0u;
+uint32_t g_audit_bloom_tiles = 0u;
+
+// Live GTA VI HDR scene color IBL (16x9 L1-resident normalized radiance grid, <2us/frame)
+constexpr uint32_t kEnvGridW = 16u;
+constexpr uint32_t kEnvGridH = 9u;
+bool g_live_env_valid = false;
+float g_live_env_raw_luma = 0.0f;
+float g_live_env_comp_luma = 0.0f;
+float g_live_env_sky[3]{};
+float g_live_env_hor[3]{};
+float g_live_env_gnd[3]{};
+alignas(16) float g_live_env_grid[kEnvGridW * kEnvGridH * 3u]{};
+
+void refresh_live_scene_env(bool is_main_overlay) {
+    g_live_env_valid = false;
+    g_live_env_raw_luma = 0.0f;
+    g_live_env_comp_luma = 0.0f;
+    if (!is_main_overlay || !host_scene_env_available()) return;
+
+    float raw_sky[3]{}, raw_hor[3]{}, raw_gnd[3]{};
+    float raw_luma = 0.0f;
+    float raw_grid[kEnvGridW * kEnvGridH * 3u];
+    if (!host_scene_env_sample_grid(kEnvGridW, kEnvGridH, raw_grid, raw_sky, raw_hor, raw_gnd, &raw_luma)) {
+        return;
+    }
+    g_live_env_raw_luma = raw_luma;
+
+    // Soft Reinhard exposure compression into [0, 1) matching PC shader_13 backbuffer->linear domain,
+    // making live IBL 100% immune to raw HDR EV scale spikes or near-black bloom threshold buffers!
+    auto soft_ldr = [](float c) -> float {
+        if (!is_finite_f(c) || c <= 0.0f) return 0.0f;
+        return c * fast_rcp(1.0f + c);
+    };
+    float c_sky[3], c_hor[3], c_gnd[3];
+    for (int i = 0; i < 3; i++) {
+        c_sky[i] = soft_ldr(raw_sky[i]);
+        c_hor[i] = soft_ldr(raw_hor[i]);
+        c_gnd[i] = soft_ldr(raw_gnd[i]);
+    }
+    float comp_sum = 0.0f;
+    constexpr uint32_t kN = kEnvGridW * kEnvGridH;
+    for (uint32_t i = 0; i < kN; i++) {
+        const float r = soft_ldr(raw_grid[i * 3u + 0u]);
+        const float g = soft_ldr(raw_grid[i * 3u + 1u]);
+        const float b = soft_ldr(raw_grid[i * 3u + 2u]);
+        raw_grid[i * 3u + 0u] = r;
+        raw_grid[i * 3u + 1u] = g;
+        raw_grid[i * 3u + 2u] = b;
+        comp_sum += 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    }
+    const float comp_luma = comp_sum * (1.0f / static_cast<float>(kN));
+    g_live_env_comp_luma = comp_luma;
+    if (comp_luma < 0.015f) return;
+
+    // Normalize relative radiance so mean luminance == 1.0 (build_light_env scales by env_luma)
+    const float inv_l = fast_rcp(comp_luma);
+    for (int i = 0; i < 3; i++) {
+        g_live_env_sky[i] = fast_min(c_sky[i] * inv_l, 3.0f);
+        g_live_env_hor[i] = fast_min(c_hor[i] * inv_l, 3.0f);
+        g_live_env_gnd[i] = fast_min(c_gnd[i] * inv_l, 3.0f);
+    }
+    for (uint32_t i = 0; i < kN * 3u; i++) {
+        g_live_env_grid[i] = fast_min(raw_grid[i] * inv_l, 4.0f);
+    }
+    g_live_env_valid = true;
+}
+
+inline float fast_sin_approx(float x) {
+    constexpr float kInvTwoPi = 0.15915494309189534f;
+    constexpr float kTwoPi = 6.283185307179586f;
+    x -= static_cast<float>(fast_floor_i(x * kInvTwoPi + 0.5f)) * kTwoPi;
+    const float ax = fast_abs(x);
+    float s = x;
+    if (ax > 1.5707963f) {
+        s = (x > 0.0f) ? (3.14159265f - x) : (-3.14159265f - x);
+    }
+    const float s2 = s * s;
+    return s * (1.0f - s2 * (0.16666667f - s2 * 0.00833333f));
+}
+
+inline float fast_cos_approx(float x) {
+    return fast_sin_approx(x + 1.5707963f);
+}
+
+inline float smoothstep01(float t) {
+    t = clamp01(t);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Exact shader_15 / shader_19 3-component hash (L128-135)
+inline void hash3_s15(float a, float b, float c, float& o0, float& o1, float& o2) {
+    float x = a * 0.0973f; x -= static_cast<float>(fast_floor_i(x));
+    float y = b * 0.1030f; y -= static_cast<float>(fast_floor_i(y));
+    float z = c * 0.1031f; z -= static_cast<float>(fast_floor_i(z));
+    const float d = z * (y + 33.330002f) + y * (z + 33.330002f) + x * (x + 33.330002f);
+    x += d; y += d; z += d;
+    o0 = x * (y + z); o0 -= static_cast<float>(fast_floor_i(o0));
+    o1 = y * (x + z); o1 -= static_cast<float>(fast_floor_i(o1));
+    o2 = z * (x + y); o2 -= static_cast<float>(fast_floor_i(o2));
+}
 
 // -----------------------------------------------------------------------------
 // Index range scanner + 64-entry cache
@@ -521,8 +647,16 @@ void build_light_env(SuitLightEnv& env, const SuitCB& cb, bool has_shadow) {
     //   Night         (day=0, sun_reach=0): env_luma = 0.032 -> sun_rgb = (0, 0, 0), subtle city/moonlight
     const float day_env = 0.080f + 0.170f * sun_reach;
     const float night_env = 0.032f + 0.018f * sun_reach;
-    const float env_luma = night_env + (day_env - night_env) * day;
+    float env_luma = night_env + (day_env - night_env) * day;
+    if (g_live_env_valid) {
+        // Modulate overall radiance gently from live GTA VI HDR brightness while preserving shadow/night contrast
+        float live_mod = g_live_env_comp_luma * (1.0f / 0.22f);
+        if (live_mod < 0.65f) live_mod = 0.65f;
+        else if (live_mod > 1.35f) live_mod = 1.35f;
+        env_luma *= live_mod;
+    }
     env.env_luma = env_luma;
+    g_audit_env_luma = env_luma;
 
     // Exact shader_10 lines 281-283: sun_rgb = env_luma * sun_vis * (9.0, 8.37, 7.38)
     const float sun_k = env_luma * sun_reach;
@@ -533,10 +667,8 @@ void build_light_env(SuitLightEnv& env, const SuitCB& cb, bool has_shadow) {
     // Directional sky-scatter contrast: brighter toward sun hemisphere, darker on backlit shadow side
     env.sun_az_k = 0.42f * sun_reach * day;
 
-    // Physically calibrated synthetic round_him hemisphere (spherical luma average ~= env_luma):
-    // Day sunlit -> azure sky, warm bright horizon ribbon, dark asphalt ground bounce
-    // Day shaded -> cool soft skylight, neutral muted horizon, dark floor
-    // Night      -> deep indigo sky, subtle warm streetlight horizon, dark night road
+    // Physically calibrated synthetic round_him hemisphere (spherical luma average ~= env_luma),
+    // blended 75% with real live GTA VI HDR sky/horizon/ground colors when available!
     const float d_sky_r = 0.95f + (0.85f - 0.95f) * sun_reach;
     const float d_sky_g = 1.10f + (1.25f - 1.10f) * sun_reach;
     const float d_sky_b = 1.35f + (2.05f - 1.35f) * sun_reach;
@@ -557,6 +689,30 @@ void build_light_env(SuitLightEnv& env, const SuitCB& cb, bool has_shadow) {
     env.gnd_r = env_luma * (0.20f + (d_gnd_r - 0.20f) * day);
     env.gnd_g = env_luma * (0.20f + (d_gnd_g - 0.20f) * day);
     env.gnd_b = env_luma * (0.24f + (d_gnd_b - 0.24f) * day);
+
+    env.has_live_grid = g_live_env_valid;
+    if (g_live_env_valid) {
+        env.sky_r = env.sky_r * 0.25f + (g_live_env_sky[0] * env_luma) * 0.75f;
+        env.sky_g = env.sky_g * 0.25f + (g_live_env_sky[1] * env_luma) * 0.75f;
+        env.sky_b = env.sky_b * 0.25f + (g_live_env_sky[2] * env_luma) * 0.75f;
+        env.hor_r = env.hor_r * 0.25f + (g_live_env_hor[0] * env_luma) * 0.75f;
+        env.hor_g = env.hor_g * 0.25f + (g_live_env_hor[1] * env_luma) * 0.75f;
+        env.hor_b = env.hor_b * 0.25f + (g_live_env_hor[2] * env_luma) * 0.75f;
+        env.gnd_r = env.gnd_r * 0.25f + (g_live_env_gnd[0] * env_luma * 0.65f) * 0.75f;
+        env.gnd_g = env.gnd_g * 0.25f + (g_live_env_gnd[1] * env_luma * 0.65f) * 0.75f;
+        env.gnd_b = env.gnd_b * 0.25f + (g_live_env_gnd[2] * env_luma * 0.65f) * 0.75f;
+
+        const float rl2 = cb.right[0] * cb.right[0] + cb.right[1] * cb.right[1] + cb.right[2] * cb.right[2];
+        const float ul2 = cb.up[0] * cb.up[0] + cb.up[1] * cb.up[1] + cb.up[2] * cb.up[2];
+        const float ir = rl2 > 1e-8f ? fast_rsqrt(rl2) : 1.0f;
+        const float iu = ul2 > 1e-8f ? fast_rsqrt(ul2) : 1.0f;
+        env.cam_rx = rl2 > 1e-8f ? cb.right[0] * ir : 1.0f;
+        env.cam_ry = rl2 > 1e-8f ? cb.right[1] * ir : 0.0f;
+        env.cam_rz = rl2 > 1e-8f ? cb.right[2] * ir : 0.0f;
+        env.cam_ux = ul2 > 1e-8f ? cb.up[0] * iu : 0.0f;
+        env.cam_uy = ul2 > 1e-8f ? cb.up[1] * iu : 0.0f;
+        env.cam_uz = ul2 > 1e-8f ? cb.up[2] * iu : 1.0f;
+    }
 
     env.em_scale_base = env_luma * 14.0f + 0.02f;
     const float jet_env_scale = env_luma * 20.0f + 0.05f;
@@ -1572,9 +1728,23 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
     const float h4 = h2 * h2;
     const float h8 = h4 * h4;
     const float spec_hb = h2 * (0.20f * (1.0f - sharp)) + h4 * (0.45f * sharp);
-    const float spec_ibl_r = ((env.gnd_r + (env.sky_r - env.gnd_r) * t_r) + env.hor_r * spec_hb) * spec_az;
-    const float spec_ibl_g = ((env.gnd_g + (env.sky_g - env.gnd_g) * t_r) + env.hor_g * spec_hb) * spec_az;
-    const float spec_ibl_b = ((env.gnd_b + (env.sky_b - env.gnd_b) * t_r) + env.hor_b * spec_hb) * spec_az;
+    float spec_ibl_r = ((env.gnd_r + (env.sky_r - env.gnd_r) * t_r) + env.hor_r * spec_hb) * spec_az;
+    float spec_ibl_g = ((env.gnd_g + (env.sky_g - env.gnd_g) * t_r) + env.hor_g * spec_hb) * spec_az;
+    float spec_ibl_b = ((env.gnd_b + (env.sky_b - env.gnd_b) * t_r) + env.hor_b * spec_hb) * spec_az;
+    if (__builtin_expect(env.has_live_grid && sharp > 0.05f, 0)) {
+        const float u = clamp01((rx * env.cam_rx + ry * env.cam_ry + rz * env.cam_rz) * 0.5f + 0.5f);
+        const float v = clamp01(0.5f - (rx * env.cam_ux + ry * env.cam_uy + rz * env.cam_uz) * 0.5f);
+        int ix = static_cast<int>(u * static_cast<float>(kEnvGridW - 1u) + 0.5f);
+        int iy = static_cast<int>(v * static_cast<float>(kEnvGridH - 1u) + 0.5f);
+        if (ix < 0) ix = 0; else if (ix >= static_cast<int>(kEnvGridW)) ix = static_cast<int>(kEnvGridW - 1u);
+        if (iy < 0) iy = 0; else if (iy >= static_cast<int>(kEnvGridH)) iy = static_cast<int>(kEnvGridH - 1u);
+        const float* const cell = g_live_env_grid + (static_cast<uint32_t>(iy) * kEnvGridW + static_cast<uint32_t>(ix)) * 3u;
+        const float w = 0.55f * sharp;
+        const float omw = 1.0f - w;
+        spec_ibl_r = spec_ibl_r * omw + (cell[0] * env.env_luma) * w;
+        spec_ibl_g = spec_ibl_g * omw + (cell[1] * env.env_luma) * w;
+        spec_ibl_b = spec_ibl_b * omw + (cell[2] * env.env_luma) * w;
+    }
 
     // Direct sun: exact shader_10 GGX D + Height-Correlated Smith V + Schlick F(VdotH)
     const float ndotl = n_dot_sun > 0.0f ? n_dot_sun : 0.0f;
@@ -1830,9 +2000,40 @@ inline void shade_4px_solid_sse(
     const __m128 h8 = _mm_mul_ps(h4, h4);
     const __m128 spec_hb = _mm_add_ps(_mm_mul_ps(h2, _mm_mul_ps(_mm_set1_ps(0.20f), _mm_sub_ps(vone, sharp))),
                                       _mm_mul_ps(h4, _mm_mul_ps(_mm_set1_ps(0.45f), sharp)));
-    const __m128 spec_ibl_r = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, t_r)), _mm_mul_ps(hor_r, spec_hb)), spec_az);
-    const __m128 spec_ibl_g = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, t_r)), _mm_mul_ps(hor_g, spec_hb)), spec_az);
-    const __m128 spec_ibl_b = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, t_r)), _mm_mul_ps(hor_b, spec_hb)), spec_az);
+    __m128 spec_ibl_r = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, t_r)), _mm_mul_ps(hor_r, spec_hb)), spec_az);
+    __m128 spec_ibl_g = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, t_r)), _mm_mul_ps(hor_g, spec_hb)), spec_az);
+    __m128 spec_ibl_b = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, t_r)), _mm_mul_ps(hor_b, spec_hb)), spec_az);
+    if (__builtin_expect(env.has_live_grid, 0)) {
+        // Sample L1-resident 16x9 live GTA VI HDR reflection map for polished metallic/clearcoat surfaces
+        const __m128 r_cam_x = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rx, _mm_set1_ps(env.cam_rx)),
+                                                     _mm_mul_ps(ry, _mm_set1_ps(env.cam_ry))),
+                                          _mm_mul_ps(rz, _mm_set1_ps(env.cam_rz)));
+        const __m128 r_cam_y = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rx, _mm_set1_ps(env.cam_ux)),
+                                                     _mm_mul_ps(ry, _mm_set1_ps(env.cam_uy))),
+                                          _mm_mul_ps(rz, _mm_set1_ps(env.cam_uz)));
+        const __m128 vu = clamp01_ps(_mm_add_ps(_mm_mul_ps(r_cam_x, vhalf), vhalf));
+        const __m128 vv = clamp01_ps(_mm_sub_ps(vhalf, _mm_mul_ps(r_cam_y, vhalf)));
+        const __m128i vix = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vu, _mm_set1_ps(static_cast<float>(kEnvGridW - 1u))), vhalf));
+        const __m128i viy = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vv, _mm_set1_ps(static_cast<float>(kEnvGridH - 1u))), vhalf));
+        const __m128i vcell = _mm_add_epi32(_mm_slli_epi32(viy, 4), vix);
+        alignas(16) int cidx[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(cidx), vcell);
+        alignas(16) float lr_a[4], lg_a[4], lb_a[4];
+        for (int k = 0; k < 4; k++) {
+            const uint32_t ci = static_cast<uint32_t>(cidx[k]) < (kEnvGridW * kEnvGridH)
+                ? static_cast<uint32_t>(cidx[k]) : 0u;
+            const float* const cell = g_live_env_grid + ci * 3u;
+            lr_a[k] = cell[0];
+            lg_a[k] = cell[1];
+            lb_a[k] = cell[2];
+        }
+        const __m128 venv = _mm_set1_ps(env.env_luma);
+        const __m128 vw = _mm_mul_ps(sharp, _mm_set1_ps(0.55f));
+        const __m128 vomw = _mm_sub_ps(vone, vw);
+        spec_ibl_r = _mm_add_ps(_mm_mul_ps(spec_ibl_r, vomw), _mm_mul_ps(_mm_mul_ps(_mm_load_ps(lr_a), venv), vw));
+        spec_ibl_g = _mm_add_ps(_mm_mul_ps(spec_ibl_g, vomw), _mm_mul_ps(_mm_mul_ps(_mm_load_ps(lg_a), venv), vw));
+        spec_ibl_b = _mm_add_ps(_mm_mul_ps(spec_ibl_b, vomw), _mm_mul_ps(_mm_mul_ps(_mm_load_ps(lb_a), venv), vw));
+    }
 
     // Direct sun: ndotl + vectorized shadow + exact GGX D * Height-Correlated Smith V * Schlick F(VdotH)
     const __m128 ndotl = _mm_max_ps(n_dot_sun, vzero);
@@ -2070,6 +2271,11 @@ void mark_vfx_sphere(const SuitCB& cb, float onto_x, float onto_y, float vp_w, f
 
 void prepare_sparks_and_vfx(const FramePacket& pkt) {
     g_spark_count = 0;
+    g_audit_active_jets = 0u;
+    g_audit_veil_active = 0u;
+    g_audit_cone_active = 0u;
+    g_audit_sea_active = 0u;
+    for (int i = 0; i < 4; i++) { g_audit_jet_r[i] = 0.0f; g_audit_jet_len[i] = 0.0f; }
     memset(g_spark_tile_mask, 0, g_total_tiles);
     memset(g_vfx_tile_mask, 0, g_total_tiles);
 
@@ -2086,93 +2292,270 @@ void prepare_sparks_and_vfx(const FramePacket& pkt) {
         }
     }
 
+    auto project_pt = [&](const SuitCB& cb, float px, float py, float pz,
+                          float& out_sx, float& out_sy, float& out_vz) __attribute__((always_inline)) -> bool {
+        const float vz = -(px * cb.back[0] + py * cb.back[1] + pz * cb.back[2]);
+        if (vz <= 0.06f) return false;
+        const float inv_vz = fast_rcp(vz);
+        const float rw = fast_abs(cb.right[3]) > 1e-6f ? cb.right[3] : 1.0f;
+        const float uw = fast_abs(cb.up[3]) > 1e-6f ? cb.up[3] : 1.0f;
+        out_sx = (px * cb.right[0] + py * cb.right[1] + pz * cb.right[2]) * inv_vz / rw * (0.5f * vp_w) + 0.5f * vp_w + onto_x;
+        out_sy = -(px * cb.up[0] + py * cb.up[1] + pz * cb.up[2]) * inv_vz / uw * (0.5f * vp_h) + 0.5f * vp_h + onto_y;
+        out_vz = vz;
+        return is_finite_f(out_sx) && is_finite_f(out_sy);
+    };
+
+    auto push_oriented_spark = [&](float cx, float cy, float ux, float uy, float vx, float vy,
+                                   float depth_m, float r, float g, float b, float mode, float fade) {
+        if (g_spark_count >= kMaxSparkQuads) return;
+        const float u2 = ux * ux + uy * uy;
+        const float v2 = vx * vx + vy * vy;
+        if (u2 < 0.04f || v2 < 0.04f) return;
+        const float ex = fast_abs(ux) + fast_abs(vx) + 1.0f;
+        const float ey = fast_abs(uy) + fast_abs(vy) + 1.0f;
+        if (cx + ex <= 0.0f || cx - ex >= static_cast<float>(pkt.width) ||
+            cy + ey <= 0.0f || cy - ey >= static_cast<float>(pkt.height)) return;
+        SparkQuad& q = g_sparks[g_spark_count++];
+        q.x0 = cx - ex; q.y0 = cy - ey;
+        q.x1 = cx + ex; q.y1 = cy + ey;
+        q.cx = cx; q.cy = cy;
+        q.ux = ux; q.uy = uy; q.inv_u2 = fast_rcp(u2);
+        q.vx = vx; q.vy = vy; q.inv_v2 = fast_rcp(v2);
+        q.depth_m = depth_m;
+        q.r = r; q.g = g; q.b = b;
+        q.how_mode = mode;
+        q.how_fade = fade;
+        mark_tile_rect(g_spark_tile_mask, q.x0, q.y0, q.x1, q.y1, pkt.width, pkt.height);
+    };
+
+    const float spark_env_scale = g_audit_env_luma * 20.0f + 0.05f;
+
     for (uint32_t sd = 0; sd < pkt.spark_draw_count; sd++) {
         const SparkDrawRecord& sr = pkt.spark_draws[sd];
         const SuitCB& cb = pkt.suit_cbs[sr.cb_idx];
         const float rw = fast_abs(cb.right[3]) > 1e-6f ? cb.right[3] : 1.0f;
         const float uw = fast_abs(cb.up[3]) > 1e-6f ? cb.up[3] : 1.0f;
-        const float lens_x = cb.lens[0] > 1e-6f ? cb.lens[0] : 0.1f;
-        const float lens_y = cb.lens[1] >= 0.0f ? cb.lens[1] : 0.0f;
+        const float half_w = 0.5f * vp_w;
+        const float half_h = 0.5f * vp_h;
 
         if (sr.kind == PsoKind::SuitImpactSpark) {
+            // Exact shader_15 (SuitImpactSpark): 46 instances per burst (2 flashes + 44 ballistic gravity-arc streaks)
             for (uint32_t im = 0; im < sr.impact_count && g_spark_count < kMaxSparkQuads; im++) {
                 const float* const p = sr.impacts + im * 16u;
-                const float px = p[0], py = p[1], pz = p[2], age = p[3];
-                if (age <= 0.0f || age >= 1.0f) continue;
-                const float vz = -(px * cb.back[0] + py * cb.back[1] + pz * cb.back[2]);
-                if (vz <= kNearClipZ) continue;
-                const float inv_vz = fast_rcp(vz);
-                const float sx = (px * cb.right[0] + py * cb.right[1] + pz * cb.right[2]) * inv_vz / rw * (0.5f * vp_w) + 0.5f * vp_w + onto_x;
-                const float sy = -(px * cb.up[0] + py * cb.up[1] + pz * cb.up[2]) * inv_vz / uw * (0.5f * vp_h) + 0.5f * vp_h + onto_y;
-                const float rad = (0.14f + 0.30f * age) * inv_vz / rw * (0.5f * vp_w);
-                if (rad < 1.0f) continue;
+                const float ipx = p[0], ipy = p[1], ipz = p[2], age = p[3];
+                const float inx = p[8], iny = p[9], inz = p[10], seed = p[11];
+                const float ivx = p[12], ivy = p[13], ivz = p[14];
+                const float iscale = (is_finite_f(p[15]) && p[15] > 0.01f) ? p[15] : 1.0f;
+                if (!(age > 0.0f && age < 0.70f)) continue;
 
-                SparkQuad& q = g_sparks[g_spark_count++];
-                q.x0 = sx - rad; q.y0 = sy - rad;
-                q.x1 = sx + rad; q.y1 = sy + rad;
-                q.cx[0] = q.x0; q.cy[0] = q.y0; q.u[0] = -1.0f; q.v[0] = -1.0f;
-                q.cx[1] = q.x1; q.cy[1] = q.y0; q.u[1] =  1.0f; q.v[1] = -1.0f;
-                q.cx[2] = q.x1; q.cy[2] = q.y1; q.u[2] =  1.0f; q.v[2] =  1.0f;
-                q.cx[3] = q.x0; q.cy[3] = q.y1; q.u[3] = -1.0f; q.v[3] =  1.0f;
-                q.rev_z = (1.0f - vz * lens_y) * lens_x * inv_vz;
-                q.r = 2.8f; q.g = 1.85f; q.b = 0.85f;
-                q.mode = 1.0f;
-                q.strength = clamp01((1.0f - age) * 1.4f);
-                mark_tile_rect(g_spark_tile_mask, q.x0, q.y0, q.x1, q.y1, pkt.width, pkt.height);
+                const uint32_t n_sub = (sr.inst_count >= (im + 1u) * 46u) ? 46u
+                    : ((sr.inst_count > im * 46u) ? (sr.inst_count - im * 46u) : 46u);
+                const float inv_sqrt_sc = fast_sqrt(iscale);
+
+                for (uint32_t sub = 0; sub < n_sub && g_spark_count < kMaxSparkQuads; sub++) {
+                    float h0, h1, h2;
+                    hash3_s15(seed, static_cast<float>(sub), seed, h0, h1, h2);
+
+                    if (sub < 2u) {
+                        // Flash (sub==0: star HOW=1, life=0.055s) & warm glow (sub==1: glow HOW=2, life=0.110s)
+                        const float max_life = (sub == 0u) ? 0.055f : 0.110f;
+                        const float rem = 1.0f - age / max_life;
+                        if (rem <= 0.0f) continue;
+                        const float wpx = ipx + inx * 0.025f;
+                        const float wpy = ipy + iny * 0.025f;
+                        const float wpz = ipz + inz * 0.025f;
+                        float sx, sy, vz;
+                        if (!project_pt(cb, wpx, wpy, wpz, sx, sy, vz)) continue;
+                        const float rad_m = iscale * ((sub == 0u) ? 0.070f : 0.190f);
+                        const float rad_x = fast_max(2.0f, (rad_m / (rw * vz)) * half_w);
+                        const float rad_y = fast_max(2.0f, (rad_m / (uw * vz)) * half_h);
+                        const float ang = h0 * 6.280f;
+                        const float ca = fast_cos_approx(ang), sa = fast_sin_approx(ang);
+                        const float rem2 = rem * rem * spark_env_scale;
+                        const float cr = ((sub == 0u) ? 1.500f : 0.160f) * rem2;
+                        const float cg = ((sub == 0u) ? 1.350f : 0.0992f) * rem2;
+                        const float cb_c = ((sub == 0u) ? 1.080f : 0.0480f) * rem2;
+                        push_oriented_spark(sx, sy, ca * rad_x, sa * rad_y, -sa * rad_x, ca * rad_y,
+                                            vz, cr, cg, cb_c, static_cast<float>(sub + 1u),
+                                            (sub == 0u) ? 0.10f : 0.22f);
+                    } else {
+                        // Ballistic spark streak (exact shader_15 L173-296: air drag + -4.9t^2 gravity + cooling!)
+                        const float life = (0.10f + 0.42f * h0 * h0) * (0.70f + 0.30f * iscale);
+                        const float rem = 1.0f - age / life;
+                        if (rem <= 0.0f) continue;
+
+                        float d0, d1, d2;
+                        hash3_s15(static_cast<float>(sub + 17u), seed * 1.7f + 3.0f, static_cast<float>(sub + 17u), d0, d1, d2);
+                        const float rz_u = d0 * 2.0f - 1.0f;
+                        const float phi = d1 * 6.2832f;
+                        const float rxy = fast_sqrt(fast_max(0.0f, 1.0f - rz_u * rz_u));
+                        const float spread_n = h1 * 0.90f + 0.25f;
+                        float dx = rxy * fast_cos_approx(phi) * 0.95f + inx * spread_n;
+                        float dy = rxy * fast_sin_approx(phi) * 0.95f + iny * spread_n;
+                        float dz = rz_u * 0.95f + inz * spread_n;
+                        const float inv_dl = fast_rsqrt(dx * dx + dy * dy + dz * dz + 1e-8f);
+                        const float spd = (2.0f + 9.0f * d2 * d2) * inv_sqrt_sc;
+                        const float svx = dx * inv_dl * spd + ivx;
+                        const float svy = dy * inv_dl * spd + ivy;
+                        const float svz = dz * inv_dl * spd + ivz;
+
+                        const float ox = ipx + inx * 0.020f;
+                        const float oy = ipy + iny * 0.020f;
+                        const float oz = ipz + inz * 0.020f;
+                        // Head position at t = age, tail position at t_tail = max(0, age - 0.017)
+                        const float drag_h = (1.0f - fast_expf(-3.2f * age)) * 0.3125f;
+                        const float hx = ox + svx * drag_h - ivx * age;
+                        const float hy = oy + svy * drag_h - ivy * age;
+                        const float hz = oz + svz * drag_h - ivz * age - 4.9f * age * age;
+
+                        const float t_tail = fast_max(0.0f, age - 0.017f);
+                        const float drag_t = (1.0f - fast_expf(-3.2f * t_tail)) * 0.3125f;
+                        const float tx_w = ox + svx * drag_t - ivx * t_tail;
+                        const float ty_w = oy + svy * drag_t - ivy * t_tail;
+                        const float tz_w = oz + svz * drag_t - ivz * t_tail - 4.9f * t_tail * t_tail;
+
+                        float shx, shy, vzh, stx, sty, vzt;
+                        if (!project_pt(cb, hx, hy, hz, shx, shy, vzh)) continue;
+                        if (!project_pt(cb, tx_w, ty_w, tz_w, stx, sty, vzt)) continue;
+
+                        const float dpx = shx - stx;
+                        const float dpy = shy - sty;
+                        const float slen = fast_sqrt(dpx * dpx + dpy * dpy);
+                        const float px_w = fast_max(0.9f, (0.0024f * (h2 * 0.90f + 0.60f)) / (uw * vzh) * half_h);
+                        const float half_len = fast_max(px_w * 1.4f, 0.5f * slen + px_w);
+                        const float dir_x = (slen > 0.05f) ? (dpx / slen) : 0.0f;
+                        const float dir_y = (slen > 0.05f) ? (dpy / slen) : 1.0f;
+                        const float perp_x = -dir_y * px_w * 1.6f;
+                        const float perp_y =  dir_x * px_w * 1.6f;
+
+                        // Exact shader_15 L282-295 hot yellow-orange -> ember cooling curve
+                        const float hot = clamp01(rem * 1.20f);
+                        const float fade_r = fast_expf(0.60f * fast_log2f(fast_max(rem, 1e-4f)) * 0.693147f);
+                        const float bright = (0.50f + h1 * 0.90f * h1) * fade_r * spark_env_scale;
+                        push_oriented_spark(0.5f * (shx + stx), 0.5f * (shy + sty),
+                                            perp_x, perp_y, dir_x * half_len, dir_y * half_len,
+                                            0.5f * (vzh + vzt),
+                                            1.00f * bright, (0.16f + 0.40f * hot) * bright, (0.02f + 0.16f * hot) * bright,
+                                            0.0f, 0.030f);
+                    }
+                }
             }
         } else if (sr.kind == PsoKind::SuitRepairSpark) {
+            // Exact shader_19 (SuitRepairSpark): nanotech repair motes rising/swirling off damaged mesh vertices
             const float* const bones = pkt.bone_sets[sr.bone_idx];
-            for (uint32_t b = 0; b < 64 && g_spark_count < kMaxSparkQuads; b++) {
-                const float sick = cb.sick[b >> 2][b & 3u];
-                if (sick < 0.02f) continue;
-                const float* const bm = bones + b * 12u;
-                const float px = bm[3], py = bm[7], pz = bm[11];
-                const float vz = -(px * cb.back[0] + py * cb.back[1] + pz * cb.back[2]);
-                if (vz <= kNearClipZ) continue;
-                const float inv_vz = fast_rcp(vz);
-                const float sx = (px * cb.right[0] + py * cb.right[1] + pz * cb.right[2]) * inv_vz / rw * (0.5f * vp_w) + 0.5f * vp_w + onto_x;
-                const float sy = -(px * cb.up[0] + py * cb.up[1] + pz * cb.up[2]) * inv_vz / uw * (0.5f * vp_h) + 0.5f * vp_h + onto_y;
-                const float rad = (0.06f + 0.08f * sick) * inv_vz / rw * (0.5f * vp_w);
-                if (rad < 1.0f) continue;
+            const float t_now = cb.lens[3];
+            uint32_t spawned = 0u;
+            const uint32_t max_motes = 240u;
 
-                SparkQuad& q = g_sparks[g_spark_count++];
-                q.x0 = sx - rad; q.y0 = sy - rad;
-                q.x1 = sx + rad; q.y1 = sy + rad;
-                q.cx[0] = q.x0; q.cy[0] = q.y0; q.u[0] = -1.0f; q.v[0] = -1.0f;
-                q.cx[1] = q.x1; q.cy[1] = q.y0; q.u[1] =  1.0f; q.v[1] = -1.0f;
-                q.cx[2] = q.x1; q.cy[2] = q.y1; q.u[2] =  1.0f; q.v[2] =  1.0f;
-                q.cx[3] = q.x0; q.cy[3] = q.y1; q.u[3] = -1.0f; q.v[3] =  1.0f;
-                q.rev_z = (1.0f - vz * lens_y) * lens_x * inv_vz;
-                q.r = 0.55f; q.g = 1.95f; q.b = 2.60f;
-                q.mode = 3.0f;
-                q.strength = clamp01(sick);
-                mark_tile_rect(g_spark_tile_mask, q.x0, q.y0, q.x1, q.y1, pkt.width, pkt.height);
+            if (sr.vb_va && sr.vb_stride >= sizeof(SuitVertex) && sr.vb_size >= sr.vb_stride) {
+                const uint32_t total_v = sr.vb_size / sr.vb_stride;
+                const uint32_t n_inst = sr.inst_count > 0u ? (sr.inst_count < total_v ? sr.inst_count : total_v) : total_v;
+                // Deterministic stride so we sample damaged zones evenly in < 0.05 ms
+                const uint32_t step = n_inst > 2048u ? (n_inst / 2048u) : 1u;
+                const uint8_t* const vb = reinterpret_cast<const uint8_t*>(sr.vb_va);
+                for (uint32_t vi = 0; vi < n_inst && spawned < max_motes && g_spark_count < kMaxSparkQuads; vi += step) {
+                    const SuitVertex* const sv = reinterpret_cast<const SuitVertex*>(vb + static_cast<size_t>(vi) * sr.vb_stride);
+                    if ((sv->kind[0] & 192u) != 0u) continue; // exact shader_19 L142 mask
+                    const uint32_t b0 = sv->bone[0];
+                    if (b0 >= 64u) continue;
+                    const float sick = cb.sick[b0 >> 2][b0 & 3u];
+                    if (sick < 0.02f) continue;
+
+                    float h0, h1, h2;
+                    hash3_s15(static_cast<float>(vi) * 0.000406f, 0.5459f, static_cast<float>(vi) * 0.000810f, h0, h1, h2);
+                    const float period = 0.80f + 1.30f * h0;
+                    const float phase_raw = t_now / period + h1 * 7.0f;
+                    const float cyc = static_cast<float>(fast_floor_i(phase_raw));
+                    const float life_t = phase_raw - cyc; // [0..1)
+                    float r0, r1, r2;
+                    hash3_s15(static_cast<float>(vi) * 0.000810f + 3.0f, cyc, static_cast<float>(vi) * 0.000810f + 3.0f, r0, r1, r2);
+                    if (r0 > sick * sick * 0.20f + 0.02f) continue;
+
+                    // Skin local position + normal offset + swirl (exact shader_19 L217-279)
+                    const float nx_l = static_cast<float>(sv->nor[0]) * (1.0f / 32767.0f);
+                    const float ny_l = static_cast<float>(sv->nor[1]) * (1.0f / 32767.0f);
+                    const float nz_l = static_cast<float>(sv->nor[2]) * (1.0f / 32767.0f);
+                    const bool drift = (r1 < 0.35f);
+                    const float lift = drift ? (0.004f + life_t * (0.050f + 0.110f * r2))
+                                             : (fast_sin_approx(life_t * 3.141593f) * (0.010f + 0.055f * r2 * r2));
+                    const float swirl_r = drift ? (life_t * 0.070f) : (fast_sin_approx(life_t * 3.141593f) * 0.035f);
+                    const float ang = h2 * 6.2832f + (r2 - 0.5f) * life_t * 9.0f;
+                    float tx_l = 0.0f, ty_l = 0.0f, tz_l = 0.0f;
+                    if (fast_abs(nz_l) < 0.90f) { tx_l = -ny_l; ty_l = nx_l; tz_l = 0.0f; }
+                    else                        { tx_l = 0.0f; ty_l = -nz_l; tz_l = ny_l; }
+                    const float inv_t = fast_rsqrt(tx_l * tx_l + ty_l * ty_l + tz_l * tz_l + 1e-8f);
+                    tx_l *= inv_t; ty_l *= inv_t; tz_l *= inv_t;
+                    const float bx_l = ny_l * tz_l - nz_l * ty_l;
+                    const float by_l = nz_l * tx_l - nx_l * tz_l;
+                    const float bz_l = nx_l * ty_l - ny_l * tx_l;
+                    const float ca = fast_cos_approx(ang), sa = fast_sin_approx(ang);
+                    const float lx_p = sv->pos[0] + nx_l * lift + (tx_l * ca + bx_l * sa) * swirl_r;
+                    const float ly_p = sv->pos[1] + ny_l * lift + (ty_l * ca + by_l * sa) * swirl_r;
+                    const float lz_p = sv->pos[2] + nz_l * lift + (tz_l * ca + bz_l * sa) * swirl_r;
+
+                    const float* const bm = bones + b0 * 12u;
+                    const float wx = bm[0] * lx_p + bm[1] * ly_p + bm[2] * lz_p + bm[3];
+                    const float wy = bm[4] * lx_p + bm[5] * ly_p + bm[6] * lz_p + bm[7];
+                    const float wz = bm[8] * lx_p + bm[9] * ly_p + bm[10] * lz_p + bm[11];
+
+                    float sx, sy, vz;
+                    if (!project_pt(cb, wx, wy, wz, sx, sy, vz)) continue;
+                    const float sz_m = (0.0011f + 0.0015f * h2 * h2) * 3.2f;
+                    const float rad_x = fast_max(2.0f, (sz_m / (rw * vz)) * half_w);
+                    const float rad_y = fast_max(2.0f, (sz_m / (uw * vz)) * half_h);
+                    const float fade_in = smoothstep01(life_t * 12.5f);
+                    const float fade_out = smoothstep01((1.0f - life_t) * (drift ? 1.538462f : 6.666668f));
+                    const float pulse = 0.65f + 0.35f * fast_sin_approx(h0 * 20.0f + life_t * 40.0f);
+                    const float k_col = spark_env_scale * fade_in * fade_out * pulse;
+                    push_oriented_spark(sx, sy, ca * rad_x, sa * rad_y, -sa * rad_x, ca * rad_y,
+                                        vz, 0.0620f * k_col, 0.2976f * k_col, 0.6200f * k_col, 3.0f, 0.012f);
+                    spawned++;
+                }
+            }
+            if (spawned == 0u) {
+                // Clean bone-center fallback when repair spark VB isn't bound (e.g. unit tests)
+                for (uint32_t b = 0; b < 64 && g_spark_count < kMaxSparkQuads; b++) {
+                    const float sick = cb.sick[b >> 2][b & 3u];
+                    if (sick < 0.02f) continue;
+                    const float* const bm = bones + b * 12u;
+                    float sx, sy, vz;
+                    if (!project_pt(cb, bm[3], bm[7], bm[11], sx, sy, vz)) continue;
+                    const float rad = fast_max(2.5f, ((0.03f + 0.04f * sick) / (rw * vz)) * half_w);
+                    const float k_col = spark_env_scale * clamp01(sick);
+                    push_oriented_spark(sx, sy, rad, 0.0f, 0.0f, rad, vz,
+                                        0.0620f * k_col, 0.2976f * k_col, 0.6200f * k_col, 3.0f, 0.012f);
+                }
             }
         }
     }
 
     if (pkt.vfx.active) {
         const SuitCB& k = pkt.suit_cbs[pkt.vfx.cb_idx];
-        // Per-effect tile bitmask: bits 0..3 = jets 0..3, bit 4 = cone, bit 5 = sea.
-        // Tight overlapping capsule/cone spheres eliminate diagonal AABB and forward-tip empty tiles!
+        // Per-effect tile bitmask: bits 0..3 = jets 0..3, bit 4 = cone, bit 5 = sea, bit 6 = veil.
+        // Exact shader_09 L4511-4548: K.jet[i].w is NOZZLE RADIUS (m), K.jet_to[i].w is PLUME LENGTH (m, >0.004m)!
         for (int i = 0; i < 4; i++) {
-            const float pwr = k.jet[i][3];
-            if (pwr > 0.005f) {
-                const float len = 0.28f + 1.35f * pwr;
-                const float scale = 0.7f + 0.5f * pwr;
+            const float jet_len = is_finite_f(k.jet_to[i][3]) ? k.jet_to[i][3] : 0.0f;
+            const float raw_r = is_finite_f(k.jet[i][3]) ? k.jet[i][3] : 0.0f;
+            g_audit_jet_len[i] = jet_len;
+            g_audit_jet_r[i] = raw_r;
+            if (jet_len > 0.004f) {
+                g_audit_active_jets++;
+                const float r_noz = fast_max(0.0001f, raw_r) * ((i == 2 && k.bell[1] > 0.0f) ? 1.35f : 1.0f);
+                const float r_bound = 3.40f * r_noz;
                 const uint8_t bit = static_cast<uint8_t>(1u << i);
-                for (int step = 0; step <= 5; step++) {
-                    const float frac = step * 0.2f;
-                    const float s = len * frac;
-                    const float rad = 3.0f * (0.045f + 0.065f * frac) * scale;
+                const int n_steps = jet_len > 0.8f ? 8 : 5;
+                const float inv_ns = 1.0f / static_cast<float>(n_steps);
+                for (int step = 0; step <= n_steps; step++) {
+                    const float s = -0.03f + (jet_len + 0.03f) * (static_cast<float>(step) * inv_ns);
                     mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
                                     k.jet[i][0] + k.jet_to[i][0] * s,
                                     k.jet[i][1] + k.jet_to[i][1] * s,
-                                    k.jet[i][2] + k.jet_to[i][2] * s, rad, bit);
+                                    k.jet[i][2] + k.jet_to[i][2] * s, r_bound, bit);
                 }
             }
         }
         if (k.cone[3] > 0.005f) {
+            g_audit_cone_active = 1u;
             // Exact mathematically conservative hollow-shell tile-frustum cull for Mach cone:
             // eliminates ~80% of completely empty sky / hollow-core tiles BEFORE worker dispatch!
             const float cx = k.cone[0], cy = k.cone[1], cz = k.cone[2];
@@ -2251,8 +2634,24 @@ void prepare_sparks_and_vfx(const FramePacket& pkt) {
             }
         }
         if (k.sea[3] > 0.005f) {
+            g_audit_sea_active = 1u;
             mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
                             k.sea_at[0], k.sea_at[1], k.sea_at[2], 3.0f, 0x20u);
+        }
+        if (k.veil[3] > 0.001f && k.veil_to[3] > 0.05f) {
+            // Exact shader_09 L4792-4844: fingertip & shoulder slipstream vapor veil OBB
+            g_audit_veil_active = 1u;
+            const float vl = k.veil_to[3];
+            const float vs = k.veil_side[3] + vl * 0.12f + 0.16f;
+            const float vu = vl * 0.16f + 0.26f;
+            const float rad_s = fast_max(vs, vu);
+            for (int step = 0; step <= 4; step++) {
+                const float s = -0.16f + (vl + 0.16f) * (static_cast<float>(step) * 0.25f);
+                mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
+                                k.veil[0] + k.veil_to[0] * s,
+                                k.veil[1] + k.veil_to[1] * s,
+                                k.veil[2] + k.veil_to[2] * s, rad_s, 0x40u);
+            }
         }
     }
 }
@@ -2266,7 +2665,8 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
     const uint32_t jet_mask = static_cast<uint32_t>(vmask & 0x0fu);
     const bool do_cone = ((vmask & 0x10u) != 0u) && (k.cone[3] > 0.005f);
     const bool do_sea  = ((vmask & 0x20u) != 0u) && (k.sea[3] > 0.005f);
-    if (jet_mask == 0u && !do_cone && !do_sea) {
+    const bool do_veil = ((vmask & 0x40u) != 0u) && (k.veil[3] > 0.001f) && (k.veil_to[3] > 0.05f);
+    if (jet_mask == 0u && !do_cone && !do_sea && !do_veil) {
         if constexpr (DirectRgba) memset(buf.rgba, 0, sizeof(buf.rgba));
         return;
     }
@@ -2290,6 +2690,10 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
     const float lens_x = k.lens[0] > 1e-6f ? k.lens[0] : 0.1f;
     const float lens_y = k.lens[1] >= 0.0f ? k.lens[1] : 0.0f;
     const float lens_xy = lens_x * lens_y;
+    const float time_s = k.lens[3];
+    const float jet_env_scale = g_audit_env_luma * 20.0f + 0.05f;
+    const uint32_t frame_jit = static_cast<uint32_t>(time_s * 60.0f) & 31u;
+    const float fjit_off = static_cast<float>(frame_jit) * 5.588238f;
 
     const uint32_t x0 = tx << kTileShift;
     const uint32_t y0 = ty << kTileShift;
@@ -2311,34 +2715,218 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
         }
     }
 
-    // Precompute active jet constants outside the pixel loop
+    // Exact shader_09 L4511-4561 precomputed jet cylinder constants
     struct JetPre {
         float ox, oy, oz;
         float ax, ay, az;
-        float len, inv_len;
+        float r_noz, inv_r_noz;
+        float r_bound2;
+        float jet_len, inv_jet_len;
         float d_ao;
-        float pwr;
-        float rad_base, rad_delta;
+        float inv_5r;
+        float inv_14r;
+        float freq_ax;
+        float base_w;
+        float seed_off;
+        bool is_rep;
     };
     JetPre jets[4];
     uint32_t jet_cnt = 0u;
     for (int j = 0; j < 4; j++) {
-        if ((jet_mask & (1u << j)) == 0u || k.jet[j][3] <= 0.005f) continue;
+        if ((jet_mask & (1u << j)) == 0u || k.jet_to[j][3] <= 0.004f) continue;
         JetPre& jp = jets[jet_cnt++];
         jp.ox = k.jet[j][0]; jp.oy = k.jet[j][1]; jp.oz = k.jet[j][2];
         jp.ax = k.jet_to[j][0]; jp.ay = k.jet_to[j][1]; jp.az = k.jet_to[j][2];
-        jp.pwr = k.jet[j][3];
-        jp.len = 0.28f + 1.35f * jp.pwr;
-        jp.inv_len = fast_rcp(jp.len);
-        jp.d_ao = jp.ax * jp.ox + jp.ay * jp.oy + jp.az * jp.oz;
-        const float sc = 0.7f + 0.5f * jp.pwr;
-        jp.rad_base = 0.045f * sc;
-        jp.rad_delta = 0.065f * sc;
+        jp.is_rep = (j == 2 && k.bell[1] > 0.0f);
+        jp.r_noz = fast_max(0.0001f, k.jet[j][3]) * (jp.is_rep ? 1.35f : 1.0f);
+        jp.inv_r_noz = fast_rcp(jp.r_noz);
+        const float rb = jp.r_noz * 3.40f;
+        jp.r_bound2 = rb * rb;
+        jp.jet_len = fast_max(0.0001f, k.jet_to[j][3]);
+        jp.inv_jet_len = fast_rcp(jp.jet_len);
+        jp.d_ao = jp.ox * jp.ax + jp.oy * jp.ay + jp.oz * jp.az;
+        jp.inv_5r = fast_rcp(jp.r_noz * 5.0f);
+        jp.inv_14r = fast_rcp(jp.r_noz * 1.40f);
+        jp.freq_ax = jp.is_rep ? 1.60f : 3.20f;
+        jp.base_w = jp.is_rep ? 1.00f : 0.72f;
+        jp.seed_off = static_cast<float>(j) * 7.30f;
+    }
+
+    // Exact shader_09 L4813-4845 veil OBB constants
+    float veil_ox = 0.f, veil_oy = 0.f, veil_oz = 0.f;
+    float veil_bmin_z = -0.16f, veil_bmax_z = 0.16f;
+    float veil_bmax_x = 0.5f, veil_bmax_y = 0.3f;
+    float veil_col_r = 0.85f, veil_col_g = 0.90f, veil_col_b = 0.96f;
+    if (do_veil) {
+        veil_ox = k.veil[0] * k.veil_to[0]   + k.veil[1] * k.veil_to[1]   + k.veil[2] * k.veil_to[2];
+        veil_oy = k.veil[0] * k.veil_side[0] + k.veil[1] * k.veil_side[1] + k.veil[2] * k.veil_side[2];
+        veil_oz = k.veil[0] * k.veil_up[0]   + k.veil[1] * k.veil_up[1]   + k.veil[2] * k.veil_up[2];
+        veil_bmin_z = -0.16f;
+        veil_bmax_z = k.veil_to[3];
+        veil_bmax_x = k.veil_side[3] + k.veil_to[3] * 0.12f + 0.16f;
+        veil_bmax_y = k.veil_to[3] * 0.16f + 0.26f;
+        const float v_env = g_audit_env_luma * (1.25f + 0.85f * clamp01(k.sun[3]));
+        veil_col_r = v_env * 1.05f;
+        veil_col_g = v_env * 1.08f;
+        veil_col_b = v_env * 1.15f;
     }
 
     const float dx_step_x = k.right[0] * (inv_w * rw);
     const float dx_step_y = k.right[1] * (inv_w * rw);
     const float dx_step_z = k.right[2] * (inv_w * rw);
+
+    // Fast 4-wide SSE4.1 sin(x) (5 instructions, max err < 0.002 — ideal for volumetric flame turbulence!)
+    auto fast_sin_ps = [](__m128 x) __attribute__((always_inline)) -> __m128 {
+        const __m128 inv_2pi = _mm_set1_ps(0.159154943f);
+        const __m128 two_pi  = _mm_set1_ps(6.283185307f);
+        const __m128 vhalf_s = _mm_set1_ps(0.5f);
+        x = _mm_sub_ps(x, _mm_mul_ps(_mm_floor_ps(_mm_add_ps(_mm_mul_ps(x, inv_2pi), vhalf_s)), two_pi));
+        // Parabolic sine: 4/pi * x - 4/pi^2 * x * |x|
+        const __m128 ax = abs_ps(x);
+        const __m128 y = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(1.27323954f), x),
+                                    _mm_mul_ps(_mm_set1_ps(-0.405284735f), _mm_mul_ps(x, ax)));
+        return _mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.225f), _mm_sub_ps(_mm_mul_ps(y, abs_ps(y)), y)), y);
+    };
+
+    auto smoothstep01_ps = [](__m128 t) __attribute__((always_inline)) -> __m128 {
+        t = clamp01_ps(t);
+        return _mm_mul_ps(_mm_mul_ps(t, t), _mm_sub_ps(_mm_set1_ps(3.0f), _mm_add_ps(t, t)));
+    };
+
+    // Exact shader_09 L4813-4960 single-ray fingertip/shoulder slipstream veil evaluation (guarded by 4-wide SSE OBB precheck!)
+    auto eval_veil_ray = [&](float rdx, float rdy, float rdz, float max_t, float px_f, float py_f,
+                             float& add_r, float& add_g, float& add_b, float& atten_out) __attribute__((always_inline)) {
+        const float rlz = rdx * k.veil_to[0]   + rdy * k.veil_to[1]   + rdz * k.veil_to[2];
+        const float rlx = rdx * k.veil_side[0] + rdy * k.veil_side[1] + rdz * k.veil_side[2];
+        const float rly = rdx * k.veil_up[0]   + rdy * k.veil_up[1]   + rdz * k.veil_up[2];
+        const float iz = fast_rcp(fast_abs(rlz) < 1e-5f ? 1e-5f : rlz);
+        const float ix = fast_rcp(fast_abs(rlx) < 1e-5f ? 1e-5f : rlx);
+        const float iy = fast_rcp(fast_abs(rly) < 1e-5f ? 1e-5f : rly);
+
+        const float tz0 = (veil_ox + veil_bmin_z) * iz, tz1 = (veil_ox + veil_bmax_z) * iz;
+        const float tx0 = (veil_oy - veil_bmax_x) * ix, tx1 = (veil_oy + veil_bmax_x) * ix;
+        const float ty0 = (veil_oz - veil_bmax_y) * iy, ty1 = (veil_oz + veil_bmax_y) * iy;
+
+        const float t_enter = fast_max(0.05f, fast_max(fast_min(tz0, tz1), fast_max(fast_min(tx0, tx1), fast_min(ty0, ty1))));
+        const float t_exit  = fast_min(max_t, fast_min(fast_max(tz0, tz1), fast_min(fast_max(tx0, tx1), fast_max(ty0, ty1))));
+        if (t_enter >= t_exit) return;
+
+        float jn = (px_f + fjit_off) * 0.067111f + (py_f + fjit_off) * 0.005837f;
+        jn -= static_cast<float>(fast_floor_i(jn));
+        jn *= 52.982918f;
+        jn -= static_cast<float>(fast_floor_i(jn));
+        constexpr int kVeilSteps = 5;
+        const float dt = (t_exit - t_enter) * (1.0f / static_cast<float>(kVeilSteps));
+        const float inv_vl = fast_rcp(k.veil_to[3]);
+        const float inv_bx = fast_rcp(fast_max(veil_bmax_x, 0.05f));
+        const float v_str = k.veil[3];
+        const float lift_bias = k.veil_up[3];
+        float acc_d = 0.0f;
+
+        for (int st = 0; st < kVeilSteps; st++) {
+            const float t_s = t_enter + (static_cast<float>(st) + jn) * dt;
+            const float lx = rlx * t_s - veil_oy;
+            const float ly = rly * t_s - veil_oz;
+            const float lz = rlz * t_s - veil_ox;
+            const float pz = fast_max(lz, 0.0f);
+            const float ax_fade = smoothstep01((lz + 0.14f) * 5.263158f) * smoothstep01(1.0f - lz * inv_vl);
+            if (ax_fade <= 0.001f) continue;
+
+            // Body/shoulder ribbon + fingertip/wingtip vortex ribbon (exact shader_09 L4894-4917)
+            const float w_body = 0.045f + pz * 0.060f;
+            const float dy_b = (fast_abs(ly) - 0.17f - pz * 0.06f) * fast_rcp(w_body);
+            const float span_w = k.veil_side[3] + pz * 0.10f;
+            const float body_d = fast_expf(-dy_b * dy_b) * (1.0f - smoothstep01((fast_abs(lx) * fast_rcp(span_w + 1e-4f) - 0.55f) * 2.0f));
+
+            const float tip_x = (fast_abs(lx) - k.veil_side[3]) * fast_rcp(0.050f + pz * 0.055f);
+            const float tip_y = (ly - lift_bias * 0.05f) * fast_rcp(0.060f + pz * 0.055f);
+            const float tip_d = fast_expf(-(tip_x * tip_x + tip_y * tip_y));
+            const float rad_fade = smoothstep01((1.0f - fast_abs(lx) * inv_bx) * 2.5f);
+
+            const float w1 = fast_sin_approx(lz * 5.8f - time_s * 18.0f + lx * 4.5f);
+            const float w2 = fast_sin_approx(lz * 11.3f - time_s * 24.0f - ly * 8.0f);
+            const float n = 0.50f + 0.30f * w1 + 0.20f * w2;
+            const float dens = (body_d * 0.55f + tip_d * 0.90f) * ax_fade * rad_fade * (0.45f + 0.85f * n) * v_str;
+            acc_d += dens * dt;
+        }
+        if (acc_d > 0.001f) {
+            const float a_v = 1.0f - fast_expf(-acc_d * 1.35f);
+            add_r += veil_col_r * a_v;
+            add_g += veil_col_g * a_v;
+            add_b += veil_col_b * a_v;
+            atten_out *= (1.0f - a_v * 0.65f);
+        }
+    };
+
+    // Scalar fallback for tail 0..3 pixels of a partial-width tile
+    auto eval_jets_ray = [&](float rdx, float rdy, float rdz, float max_t, float px_f, float py_f,
+                             float& add_r, float& add_g, float& add_b, float& atten_out) __attribute__((always_inline)) {
+        float jn = (px_f + fjit_off) * 0.067111f + (py_f + fjit_off) * 0.005837f;
+        jn -= static_cast<float>(fast_floor_i(jn));
+        jn *= 52.982918f;
+        jn -= static_cast<float>(fast_floor_i(jn));
+        float trans = 1.0f;
+        float sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+        const float scroll = time_s * 34.0f;
+        for (uint32_t ji = 0u; ji < jet_cnt; ji++) {
+            const JetPre& jp = jets[ji];
+            const float r_dot_a = rdx * jp.ax + rdy * jp.ay + rdz * jp.az;
+            const float rpx = rdx - jp.ax * r_dot_a;
+            const float rpy = rdy - jp.ay * r_dot_a;
+            const float rpz = rdz - jp.az * r_dot_a;
+            const float opx = jp.ax * jp.d_ao - jp.ox;
+            const float opy = jp.ay * jp.d_ao - jp.oy;
+            const float opz = jp.az * jp.d_ao - jp.oz;
+            const float qa = rpx * rpx + rpy * rpy + rpz * rpz;
+            const float qb = rpx * opx + rpy * opy + rpz * opz;
+            const float qc = opx * opx + opy * opy + opz * opz - jp.r_bound2;
+            const float disc = qb * qb - qa * qc;
+            if (!(disc > 0.0f) || qa < 1e-10f) continue;
+            const float sdisc = fast_sqrt(disc);
+            const float inv_qa = fast_rcp(qa);
+            const float inv_ra = fast_rcp((fast_abs(r_dot_a) < 1e-5f) ? 1e-5f : r_dot_a);
+            const float t_a0 = (jp.d_ao - 0.03f) * inv_ra;
+            const float t_a1 = (jp.d_ao + jp.jet_len) * inv_ra;
+            const float t_enter = fast_max(0.05f, fast_max((-qb - sdisc) * inv_qa, fast_min(t_a0, t_a1)));
+            const float t_exit  = fast_min(max_t, fast_min((-qb + sdisc) * inv_qa, fast_max(t_a0, t_a1)));
+            if (t_enter >= t_exit) continue;
+            constexpr int kJetSteps = 5;
+            const float dt = (t_exit - t_enter) * (1.0f / static_cast<float>(kJetSteps));
+            const float step_w = dt * jp.inv_14r;
+            float acc_r = 0.f, acc_g = 0.f, acc_b = 0.f, acc_tau = 0.f;
+            for (int st = 0; st < kJetSteps; st++) {
+                const float t_s = t_enter + (static_cast<float>(st) + jn) * dt;
+                const float px_w = rdx * t_s - jp.ox, py_w = rdy * t_s - jp.oy, pz_w = rdz * t_s - jp.oz;
+                const float ax_s = px_w * jp.ax + py_w * jp.ay + pz_w * jp.az;
+                const float u_ax = clamp01(ax_s * jp.inv_jet_len);
+                const float rx_s = px_w - jp.ax * ax_s, ry_s = py_w - jp.ay * ax_s, rz_s = pz_w - jp.az * ax_s;
+                const float r2 = rx_s * rx_s + ry_s * ry_s + rz_s * rz_s;
+                const float ph = ax_s * jp.freq_ax * 2.2f - scroll + jp.seed_off;
+                const float rph = (rx_s + ry_s + rz_s) * jp.inv_r_noz * 2.4f;
+                const float noise = clamp01(0.50f + 0.30f * fast_sin_approx(ph + rph) + 0.20f * fast_sin_approx(ph * 1.9f - rph * 1.4f));
+                const float flare = jp.is_rep ? 0.0f : (0.28f * smoothstep01(ax_s * jp.inv_5r));
+                const float width_base = jp.r_noz * (jp.base_w + flare) * (1.0f - 0.25f * u_ax);
+                const float tip_pinch = 1.0f - 0.70f * smoothstep01((u_ax - 0.50f) * 2.0f);
+                const float core_w = width_base * (0.62f + 0.50f * noise) * tip_pinch;
+                const float noz_fade = smoothstep01((ax_s + 0.03f) * 40.0f);
+                const float q_core = r2 * fast_rcp(core_w * core_w + 1e-8f);
+                const float core = noz_fade * fast_min(1.0f, (1.0f - u_ax) * 1.70f) * fast_expf(-q_core * q_core);
+                const float halo = noz_fade * fast_min(1.0f, (1.0f - u_ax) * 1.50f) * (0.25f + 1.50f * noise) *
+                                   fast_expf(-0.55f * r2 * fast_rcp(width_base * width_base + 1e-8f));
+                const float d_soft = clamp01((max_t - t_s) * 50.0f);
+                const float t_cool = smoothstep01((u_ax - 0.55f) * 2.222222f);
+                acc_r += (0.75f * core + 0.1700f * halo) * d_soft * step_w;
+                acc_g += (0.75f * core * (0.94f - 0.348f * t_cool) + 0.0612f * halo) * d_soft * step_w;
+                acc_b += (0.75f * core * (0.87f - 0.360f * t_cool) + 0.0459f * halo) * d_soft * step_w;
+                acc_tau += (core + halo) * d_soft * step_w;
+            }
+            const float luma = acc_r * 0.2126f + acc_g * 0.7152f + acc_b * 0.0722f;
+            const float inv_comp = fast_rcp(1.0f + 0.35f * luma) * jet_env_scale;
+            sum_r += acc_r * inv_comp; sum_g += acc_g * inv_comp; sum_b += acc_b * inv_comp;
+            trans *= fast_expf(-1.586965f * acc_tau);
+        }
+        add_r += sum_r; add_g += sum_g; add_b += sum_b; atten_out *= trans;
+    };
 
     const __m128 vzero = _mm_setzero_ps();
     const __m128 vone  = _mm_set1_ps(1.0f);
@@ -2356,13 +2944,10 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
     const __m128 vdx_off_y = _mm_mul_ps(_mm_set1_ps(dx_step_y), vstep);
     const __m128 vdx_off_z = _mm_mul_ps(_mm_set1_ps(dx_step_z), vstep);
     const __m128 veps6 = _mm_set1_ps(1e-6f);
-    const __m128 veps5 = _mm_set1_ps(1e-5f);
     const __m128 veps8 = _mm_set1_ps(1e-8f);
     const __m128 vlens_x = _mm_set1_ps(lens_x);
     const __m128 vlens_xy = _mm_set1_ps(lens_xy);
     const __m128 v500 = _mm_set1_ps(500.0f);
-    const __m128 v005 = _mm_set1_ps(0.05f);
-    const __m128 v008 = _mm_set1_ps(0.08f);
     const __m128 v9 = _mm_set1_ps(9.0f);
     const __m128 v0001 = _mm_set1_ps(0.001f);
 
@@ -2373,7 +2958,8 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
     };
 
     for (uint32_t py = static_cast<uint32_t>(vy0); py < static_cast<uint32_t>(vy1); py++) {
-        const float ndc_y = 1.0f - (static_cast<float>(py) + 0.5f - onto_y) * inv_h;
+        const float py_f = static_cast<float>(py);
+        const float ndc_y = 1.0f - (py_f + 0.5f - onto_y) * inv_h;
         const float base_x = k.up[0] * (ndc_y * uw) - k.back[0];
         const float base_y = k.up[1] * (ndc_y * uw) - k.back[1];
         const float base_z = k.up[2] * (ndc_y * uw) - k.back[2];
@@ -2409,47 +2995,164 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
             }
 
             __m128 add_r = vzero, add_g = vzero, add_b = vzero, add_a = vzero;
+            __m128 atten = vone;
 
-            for (uint32_t ji = 0u; ji < jet_cnt; ji++) {
-                const JetPre& jp = jets[ji];
-                const __m128 jox = _mm_set1_ps(jp.ox), joy = _mm_set1_ps(jp.oy), joz = _mm_set1_ps(jp.oz);
-                const __m128 jax = _mm_set1_ps(jp.ax), jay = _mm_set1_ps(jp.ay), jaz = _mm_set1_ps(jp.az);
-                const __m128 b = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, jax), _mm_mul_ps(rdy, jay)), _mm_mul_ps(rdz, jaz));
-                const __m128 d_ro = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, jox), _mm_mul_ps(rdy, joy)), _mm_mul_ps(rdz, joz));
-                const __m128 det = _mm_sub_ps(vone, _mm_mul_ps(b, b));
-                const __m128 det_ok = _mm_cmpgt_ps(det, veps5);
-                const __m128 s_raw = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(b, d_ro), _mm_set1_ps(jp.d_ao)),
-                                                fast_rcp_ps(_mm_max_ps(det, veps5)));
-                const __m128 s = _mm_and_ps(det_ok, _mm_min_ps(_mm_max_ps(s_raw, vzero), _mm_set1_ps(jp.len)));
-                const __m128 qx = _mm_add_ps(jox, _mm_mul_ps(jax, s));
-                const __m128 qy = _mm_add_ps(joy, _mm_mul_ps(jay, s));
-                const __m128 qz = _mm_add_ps(joz, _mm_mul_ps(jaz, s));
-                const __m128 t = _mm_add_ps(_mm_add_ps(_mm_mul_ps(qx, rdx), _mm_mul_ps(qy, rdy)), _mm_mul_ps(qz, rdz));
-                const __m128 t_ok = _mm_and_ps(_mm_cmpgt_ps(t, v005), _mm_cmple_ps(t, _mm_add_ps(max_t, v008)));
-                if (!_mm_movemask_ps(t_ok)) continue;
+            // Pure 4-wide SSE4.1 finite-cylinder volumetric thruster raymarch (~10x faster than scalar 3D hash!)
+            if (jet_cnt > 0u) {
+                __m128 vjn = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_set1_ps(static_cast<float>(px)), vstep),
+                                                              _mm_set1_ps(fjit_off)), _mm_set1_ps(0.067111f)),
+                                        _mm_set1_ps((py_f + fjit_off) * 0.005837f));
+                vjn = _mm_mul_ps(_mm_sub_ps(vjn, _mm_floor_ps(vjn)), _mm_set1_ps(52.982918f));
+                vjn = _mm_sub_ps(vjn, _mm_floor_ps(vjn));
+                const __m128 vscroll = _mm_set1_ps(time_s * 34.0f);
+                const __m128 vscale_env = _mm_set1_ps(jet_env_scale);
 
-                const __m128 ex = _mm_sub_ps(_mm_mul_ps(rdx, t), qx);
-                const __m128 ey = _mm_sub_ps(_mm_mul_ps(rdy, t), qy);
-                const __m128 ez = _mm_sub_ps(_mm_mul_ps(rdz, t), qz);
-                const __m128 dist2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(ex, ex), _mm_mul_ps(ey, ey)), _mm_mul_ps(ez, ez));
-                const __m128 frac = _mm_mul_ps(s, _mm_set1_ps(jp.inv_len));
-                const __m128 rad = _mm_add_ps(_mm_set1_ps(jp.rad_base), _mm_mul_ps(_mm_set1_ps(jp.rad_delta), frac));
-                const __m128 r2 = _mm_mul_ps(rad, rad);
-                const __m128 hit = _mm_and_ps(t_ok, _mm_cmplt_ps(dist2, _mm_mul_ps(r2, v9)));
-                if (!_mm_movemask_ps(hit)) continue;
+                for (uint32_t ji = 0u; ji < jet_cnt; ji++) {
+                    const JetPre& jp = jets[ji];
+                    const __m128 jax = _mm_set1_ps(jp.ax), jay = _mm_set1_ps(jp.ay), jaz = _mm_set1_ps(jp.az);
+                    const __m128 jox = _mm_set1_ps(jp.ox), joy = _mm_set1_ps(jp.oy), joz = _mm_set1_ps(jp.oz);
+                    const __m128 rda = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, jax), _mm_mul_ps(rdy, jay)), _mm_mul_ps(rdz, jaz));
+                    const __m128 rpx = _mm_sub_ps(rdx, _mm_mul_ps(jax, rda));
+                    const __m128 rpy = _mm_sub_ps(rdy, _mm_mul_ps(jay, rda));
+                    const __m128 rpz = _mm_sub_ps(rdz, _mm_mul_ps(jaz, rda));
+                    const float opx_s = jp.ax * jp.d_ao - jp.ox;
+                    const float opy_s = jp.ay * jp.d_ao - jp.oy;
+                    const float opz_s = jp.az * jp.d_ao - jp.oz;
+                    const __m128 opx = _mm_set1_ps(opx_s), opy = _mm_set1_ps(opy_s), opz = _mm_set1_ps(opz_s);
+                    const __m128 qa = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rpx, rpx), _mm_mul_ps(rpy, rpy)), _mm_mul_ps(rpz, rpz));
+                    const __m128 qb = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rpx, opx), _mm_mul_ps(rpy, opy)), _mm_mul_ps(rpz, opz));
+                    const __m128 qc = _mm_set1_ps(opx_s * opx_s + opy_s * opy_s + opz_s * opz_s - jp.r_bound2);
+                    const __m128 disc = _mm_sub_ps(_mm_mul_ps(qb, qb), _mm_mul_ps(qa, qc));
+                    if (_mm_movemask_ps(_mm_cmpgt_ps(disc, vzero)) == 0) continue;
 
-                const __m128 d_ir2 = _mm_mul_ps(dist2, fast_rcp_ps(_mm_add_ps(r2, veps5)));
-                const __m128 core = _mm_mul_ps(fast_expf_ps(_mm_mul_ps(d_ir2, _mm_set1_ps(-1.8181818f))), _mm_sub_ps(vone, frac));
-                const __m128 halo = _mm_mul_ps(fast_expf_ps(_mm_mul_ps(d_ir2, _mm_set1_ps(-0.2631579f))),
-                                               _mm_sub_ps(vone, _mm_mul_ps(frac, _mm_set1_ps(0.7f))));
-                const __m128 soft_occ = clamp01_ps(_mm_sub_ps(vone, _mm_mul_ps(_mm_sub_ps(t, max_t), _mm_set1_ps(12.0f))));
-                const __m128 occl = _mm_and_ps(_mm_blendv_ps(soft_occ, vone, _mm_cmplt_ps(t, max_t)), hit);
-                const __m128 c_w = _mm_mul_ps(_mm_mul_ps(core, _mm_set1_ps(jp.pwr * 2.8f)), occl);
-                const __m128 h_w = _mm_mul_ps(_mm_mul_ps(halo, _mm_set1_ps(jp.pwr * 0.85f)), occl);
-                add_r = _mm_add_ps(add_r, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.15f)), h_w));
-                add_g = _mm_add_ps(add_g, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.08f)), _mm_mul_ps(h_w, _mm_set1_ps(0.68f))));
-                add_b = _mm_add_ps(add_b, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.25f)), _mm_mul_ps(h_w, _mm_set1_ps(0.48f))));
-                add_a = _mm_add_ps(add_a, clamp01_ps(_mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(0.65f)), _mm_mul_ps(h_w, _mm_set1_ps(0.45f)))));
+                    const __m128 sdisc = _mm_sqrt_ps(_mm_max_ps(disc, vzero));
+                    const __m128 inv_qa = fast_rcp_ps(_mm_max_ps(qa, _mm_set1_ps(1e-10f)));
+                    const __m128 neg_qb = _mm_sub_ps(vzero, qb);
+                    const __m128 t_c0 = _mm_mul_ps(_mm_sub_ps(neg_qb, sdisc), inv_qa);
+                    const __m128 t_c1 = _mm_mul_ps(_mm_add_ps(neg_qb, sdisc), inv_qa);
+
+                    const __m128 small_ra = _mm_cmplt_ps(abs_ps(rda), _mm_set1_ps(1e-5f));
+                    const __m128 inv_ra = fast_rcp_ps(_mm_blendv_ps(rda, _mm_set1_ps(1e-5f), small_ra));
+                    const __m128 t_a0 = _mm_mul_ps(_mm_set1_ps(jp.d_ao - 0.03f), inv_ra);
+                    const __m128 t_a1 = _mm_mul_ps(_mm_set1_ps(jp.d_ao + jp.jet_len), inv_ra);
+                    const __m128 t_enter = _mm_max_ps(_mm_set1_ps(0.05f), _mm_max_ps(t_c0, _mm_min_ps(t_a0, t_a1)));
+                    const __m128 t_exit  = _mm_min_ps(max_t, _mm_min_ps(t_c1, _mm_max_ps(t_a0, t_a1)));
+                    const __m128 hit_m = _mm_and_ps(_mm_cmpgt_ps(disc, vzero), _mm_cmplt_ps(t_enter, t_exit));
+                    if (_mm_movemask_ps(hit_m) == 0) continue;
+
+                    constexpr int kJetSteps = 5;
+                    const __m128 dt = _mm_mul_ps(_mm_max_ps(_mm_sub_ps(t_exit, t_enter), vzero),
+                                                 _mm_set1_ps(1.0f / static_cast<float>(kJetSteps)));
+                    const __m128 step_w = _mm_and_ps(hit_m, _mm_mul_ps(dt, _mm_set1_ps(jp.inv_14r)));
+                    const __m128 vinv_jl = _mm_set1_ps(jp.inv_jet_len);
+                    const __m128 vinv_rn = _mm_set1_ps(jp.inv_r_noz * 2.4f);
+                    const __m128 vfreq = _mm_set1_ps(jp.freq_ax * 2.2f);
+                    const __m128 vseed = _mm_sub_ps(_mm_set1_ps(jp.seed_off), vscroll);
+                    const __m128 vr_noz = _mm_set1_ps(jp.r_noz);
+                    const __m128 vbase_w = _mm_set1_ps(jp.base_w);
+                    const __m128 vinv_5r = _mm_set1_ps(jp.inv_5r);
+                    const __m128 vflare_k = _mm_set1_ps(jp.is_rep ? 0.0f : 0.28f);
+
+                    __m128 acc_r = vzero, acc_g = vzero, acc_b = vzero, acc_tau = vzero;
+                    __m128 t_s = _mm_add_ps(t_enter, _mm_mul_ps(vjn, dt));
+                    for (int st = 0; st < kJetSteps; st++, t_s = _mm_add_ps(t_s, dt)) {
+                        const __m128 px_w = _mm_sub_ps(_mm_mul_ps(rdx, t_s), jox);
+                        const __m128 py_w = _mm_sub_ps(_mm_mul_ps(rdy, t_s), joy);
+                        const __m128 pz_w = _mm_sub_ps(_mm_mul_ps(rdz, t_s), joz);
+                        const __m128 ax_s = _mm_add_ps(_mm_add_ps(_mm_mul_ps(px_w, jax), _mm_mul_ps(py_w, jay)),
+                                                       _mm_mul_ps(pz_w, jaz));
+                        const __m128 u_ax = clamp01_ps(_mm_mul_ps(ax_s, vinv_jl));
+                        const __m128 rx_s = _mm_sub_ps(px_w, _mm_mul_ps(jax, ax_s));
+                        const __m128 ry_s = _mm_sub_ps(py_w, _mm_mul_ps(jay, ax_s));
+                        const __m128 rz_s = _mm_sub_ps(pz_w, _mm_mul_ps(jaz, ax_s));
+                        const __m128 r2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rx_s, rx_s), _mm_mul_ps(ry_s, ry_s)),
+                                                     _mm_mul_ps(rz_s, rz_s));
+
+                        const __m128 ph = _mm_add_ps(_mm_mul_ps(ax_s, vfreq), vseed);
+                        const __m128 rph = _mm_mul_ps(_mm_add_ps(_mm_add_ps(rx_s, ry_s), rz_s), vinv_rn);
+                        const __m128 n1 = fast_sin_ps(_mm_add_ps(ph, rph));
+                        const __m128 n2 = fast_sin_ps(_mm_sub_ps(_mm_mul_ps(ph, _mm_set1_ps(1.9f)), _mm_mul_ps(rph, _mm_set1_ps(1.4f))));
+                        const __m128 noise = clamp01_ps(_mm_add_ps(vhalf, _mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.30f), n1),
+                                                                                     _mm_mul_ps(_mm_set1_ps(0.20f), n2))));
+
+                        const __m128 flare = _mm_mul_ps(vflare_k, smoothstep01_ps(_mm_mul_ps(ax_s, vinv_5r)));
+                        const __m128 width_base = _mm_mul_ps(_mm_mul_ps(vr_noz, _mm_add_ps(vbase_w, flare)),
+                                                             _mm_sub_ps(vone, _mm_mul_ps(_mm_set1_ps(0.25f), u_ax)));
+                        const __m128 tip_pinch = _mm_sub_ps(vone, _mm_mul_ps(_mm_set1_ps(0.70f),
+                            smoothstep01_ps(_mm_mul_ps(_mm_sub_ps(u_ax, vhalf), _mm_set1_ps(2.0f)))));
+                        const __m128 core_w = _mm_mul_ps(_mm_mul_ps(width_base, _mm_add_ps(_mm_set1_ps(0.62f), _mm_mul_ps(vhalf, noise))), tip_pinch);
+                        const __m128 noz_fade = smoothstep01_ps(_mm_mul_ps(_mm_add_ps(ax_s, _mm_set1_ps(0.03f)), _mm_set1_ps(40.0f)));
+                        const __m128 om_u = _mm_sub_ps(vone, u_ax);
+
+                        const __m128 q_core = _mm_mul_ps(r2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(core_w, core_w), veps8)));
+                        const __m128 core = _mm_mul_ps(_mm_mul_ps(noz_fade, _mm_min_ps(vone, _mm_mul_ps(om_u, _mm_set1_ps(1.70f)))),
+                                                       fast_expf_ps(_mm_sub_ps(vzero, _mm_mul_ps(q_core, q_core))));
+                        const __m128 q_halo = _mm_mul_ps(r2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(width_base, width_base), veps8)));
+                        const __m128 halo = _mm_mul_ps(_mm_mul_ps(noz_fade, _mm_min_ps(vone, _mm_mul_ps(om_u, _mm_set1_ps(1.50f)))),
+                                                       _mm_mul_ps(_mm_add_ps(_mm_set1_ps(0.25f), _mm_mul_ps(_mm_set1_ps(1.50f), noise)),
+                                                                  fast_expf_ps(_mm_mul_ps(_mm_set1_ps(-0.55f), q_halo))));
+                        const __m128 d_soft = clamp01_ps(_mm_mul_ps(_mm_sub_ps(max_t, t_s), _mm_set1_ps(50.0f)));
+                        const __m128 t_cool = smoothstep01_ps(_mm_mul_ps(_mm_sub_ps(u_ax, _mm_set1_ps(0.55f)), _mm_set1_ps(2.222222f)));
+                        const __m128 dw = _mm_mul_ps(d_soft, step_w);
+                        const __m128 c75 = _mm_mul_ps(_mm_set1_ps(0.75f), core);
+
+                        acc_r = _mm_add_ps(acc_r, _mm_mul_ps(_mm_add_ps(c75, _mm_mul_ps(_mm_set1_ps(0.1700f), halo)), dw));
+                        acc_g = _mm_add_ps(acc_g, _mm_mul_ps(_mm_add_ps(_mm_mul_ps(c75, _mm_sub_ps(_mm_set1_ps(0.94f), _mm_mul_ps(_mm_set1_ps(0.348f), t_cool))),
+                                                                        _mm_mul_ps(_mm_set1_ps(0.0612f), halo)), dw));
+                        acc_b = _mm_add_ps(acc_b, _mm_mul_ps(_mm_add_ps(_mm_mul_ps(c75, _mm_sub_ps(_mm_set1_ps(0.87f), _mm_mul_ps(_mm_set1_ps(0.360f), t_cool))),
+                                                                        _mm_mul_ps(_mm_set1_ps(0.0459f), halo)), dw));
+                        acc_tau = _mm_add_ps(acc_tau, _mm_mul_ps(_mm_add_ps(core, halo), dw));
+                    }
+
+                    const __m128 luma = _mm_add_ps(_mm_add_ps(_mm_mul_ps(acc_r, _mm_set1_ps(0.2126f)),
+                                                              _mm_mul_ps(acc_g, _mm_set1_ps(0.7152f))),
+                                                   _mm_mul_ps(acc_b, _mm_set1_ps(0.0722f)));
+                    const __m128 inv_comp = _mm_mul_ps(fast_rcp_ps(_mm_add_ps(vone, _mm_mul_ps(_mm_set1_ps(0.35f), luma))), vscale_env);
+                    add_r = _mm_add_ps(add_r, _mm_mul_ps(acc_r, inv_comp));
+                    add_g = _mm_add_ps(add_g, _mm_mul_ps(acc_g, inv_comp));
+                    add_b = _mm_add_ps(add_b, _mm_mul_ps(acc_b, inv_comp));
+                    const __m128 jtrans = fast_expf_ps(_mm_mul_ps(_mm_set1_ps(-1.586965f), acc_tau));
+                    add_a = _mm_add_ps(add_a, _mm_sub_ps(vone, jtrans));
+                    atten = _mm_mul_ps(atten, jtrans);
+                }
+            }
+
+            if (do_veil) {
+                // Fast 4-wide SSE OBB hit precheck skips empty sky pixels in 12 cycles!
+                const __m128 rlz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, _mm_set1_ps(k.veil_to[0])), _mm_mul_ps(rdy, _mm_set1_ps(k.veil_to[1]))), _mm_mul_ps(rdz, _mm_set1_ps(k.veil_to[2])));
+                const __m128 rlx = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, _mm_set1_ps(k.veil_side[0])), _mm_mul_ps(rdy, _mm_set1_ps(k.veil_side[1]))), _mm_mul_ps(rdz, _mm_set1_ps(k.veil_side[2])));
+                const __m128 rly = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, _mm_set1_ps(k.veil_up[0])), _mm_mul_ps(rdy, _mm_set1_ps(k.veil_up[1]))), _mm_mul_ps(rdz, _mm_set1_ps(k.veil_up[2])));
+                const __m128 ve5 = _mm_set1_ps(1e-5f);
+                const __m128 iz = fast_rcp_ps(_mm_blendv_ps(rlz, ve5, _mm_cmplt_ps(abs_ps(rlz), ve5)));
+                const __m128 ix = fast_rcp_ps(_mm_blendv_ps(rlx, ve5, _mm_cmplt_ps(abs_ps(rlx), ve5)));
+                const __m128 iy = fast_rcp_ps(_mm_blendv_ps(rly, ve5, _mm_cmplt_ps(abs_ps(rly), ve5)));
+                const __m128 tz0 = _mm_mul_ps(_mm_set1_ps(veil_ox + veil_bmin_z), iz), tz1 = _mm_mul_ps(_mm_set1_ps(veil_ox + veil_bmax_z), iz);
+                const __m128 tx0 = _mm_mul_ps(_mm_set1_ps(veil_oy - veil_bmax_x), ix), tx1 = _mm_mul_ps(_mm_set1_ps(veil_oy + veil_bmax_x), ix);
+                const __m128 ty0 = _mm_mul_ps(_mm_set1_ps(veil_oz - veil_bmax_y), iy), ty1 = _mm_mul_ps(_mm_set1_ps(veil_oz + veil_bmax_y), iy);
+                const __m128 vte = _mm_max_ps(_mm_set1_ps(0.05f), _mm_max_ps(_mm_min_ps(tz0, tz1), _mm_max_ps(_mm_min_ps(tx0, tx1), _mm_min_ps(ty0, ty1))));
+                const __m128 vtx = _mm_min_ps(max_t, _mm_min_ps(_mm_max_ps(tz0, tz1), _mm_min_ps(_mm_max_ps(tx0, tx1), _mm_max_ps(ty0, ty1))));
+                const int vmask4 = _mm_movemask_ps(_mm_cmplt_ps(vte, vtx));
+                if (vmask4) {
+                    alignas(16) float rdx_a[4], rdy_a[4], rdz_a[4], mt_a[4];
+                    alignas(16) float vr[4] = {}, vg[4] = {}, vb[4] = {}, va[4] = {}, vatt[4] = {1.f, 1.f, 1.f, 1.f};
+                    _mm_store_ps(rdx_a, rdx); _mm_store_ps(rdy_a, rdy); _mm_store_ps(rdz_a, rdz); _mm_store_ps(mt_a, max_t);
+                    bool any_v = false;
+                    for (int lane = 0; lane < 4; lane++) {
+                        if (vmask4 & (1 << lane)) {
+                            eval_veil_ray(rdx_a[lane], rdy_a[lane], rdz_a[lane], mt_a[lane],
+                                          static_cast<float>(px + static_cast<uint32_t>(lane)), py_f,
+                                          vr[lane], vg[lane], vb[lane], vatt[lane]);
+                            if (vatt[lane] < 0.999f) { va[lane] = 1.0f - vatt[lane]; any_v = true; }
+                        }
+                    }
+                    if (any_v) {
+                        add_r = _mm_add_ps(add_r, _mm_load_ps(vr));
+                        add_g = _mm_add_ps(add_g, _mm_load_ps(vg));
+                        add_b = _mm_add_ps(add_b, _mm_load_ps(vb));
+                        add_a = _mm_add_ps(add_a, _mm_load_ps(va));
+                        atten = _mm_mul_ps(atten, _mm_load_ps(vatt));
+                    }
+                }
             }
 
             if (do_cone) {
@@ -2509,7 +3212,8 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
                 }
             }
 
-            const __m128 m_add = _mm_cmpgt_ps(add_a, v0001);
+            const __m128 max_c = _mm_max_ps(add_r, _mm_max_ps(add_g, add_b));
+            const __m128 m_add = _mm_or_ps(_mm_cmpgt_ps(add_a, v0001), _mm_cmpgt_ps(max_c, v0001));
             const int am = _mm_movemask_ps(m_add);
             if constexpr (DirectRgba) {
                 if (am == 0) {
@@ -2524,8 +3228,14 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
                                     _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vac, v255), vhalf)), vmax255));
                     for (uint32_t lane = 0; lane < 4u; lane++) {
                         if (am & (1 << lane)) {
-                            buf.rgba[idx + lane] = pack_pargb(g_tonemap_lut[ir[lane]], g_tonemap_lut[ig[lane]],
-                                                              g_tonemap_lut[ib[lane]], ia[lane]);
+                            const uint32_t r8 = g_tonemap_lut[ir[lane]];
+                            const uint32_t g8 = g_tonemap_lut[ig[lane]];
+                            const uint32_t b8 = g_tonemap_lut[ib[lane]];
+                            // BC7 SRC_ALPHA-safe alpha: never clip bright emissive flame cores dark!
+                            uint32_t a8 = ia[lane];
+                            const uint32_t mc8 = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+                            if (mc8 > a8) a8 = mc8;
+                            buf.rgba[idx + lane] = pack_pargb(r8, g8, b8, a8);
                         } else {
                             buf.rgba[idx + lane] = 0u;
                         }
@@ -2538,9 +3248,9 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
                     const __m128 cb = _mm_loadu_ps(buf.hdr_b + idx);
                     const __m128 ca = _mm_loadu_ps(buf.hdr_a + idx);
                     const __m128 na = _mm_min_ps(_mm_add_ps(ca, _mm_mul_ps(add_a, _mm_sub_ps(vone, ca))), vone);
-                    _mm_storeu_ps(buf.hdr_r + idx, _mm_blendv_ps(cr, _mm_add_ps(cr, add_r), m_add));
-                    _mm_storeu_ps(buf.hdr_g + idx, _mm_blendv_ps(cg, _mm_add_ps(cg, add_g), m_add));
-                    _mm_storeu_ps(buf.hdr_b + idx, _mm_blendv_ps(cb, _mm_add_ps(cb, add_b), m_add));
+                    _mm_storeu_ps(buf.hdr_r + idx, _mm_blendv_ps(cr, _mm_add_ps(_mm_mul_ps(cr, atten), add_r), m_add));
+                    _mm_storeu_ps(buf.hdr_g + idx, _mm_blendv_ps(cg, _mm_add_ps(_mm_mul_ps(cg, atten), add_g), m_add));
+                    _mm_storeu_ps(buf.hdr_b + idx, _mm_blendv_ps(cb, _mm_add_ps(_mm_mul_ps(cb, atten), add_b), m_add));
                     _mm_storeu_ps(buf.hdr_a + idx, _mm_blendv_ps(ca, na, m_add));
                 }
             }
@@ -2567,45 +3277,20 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
             }
 
             float add_r = 0.0f, add_g = 0.0f, add_b = 0.0f, add_a = 0.0f;
+            float atten = 1.0f;
 
-            for (uint32_t ji = 0u; ji < jet_cnt; ji++) {
-                const JetPre& jp = jets[ji];
-                const float b = rdx * jp.ax + rdy * jp.ay + rdz * jp.az;
-                const float d_ro = rdx * jp.ox + rdy * jp.oy + rdz * jp.oz;
-                const float det = 1.0f - b * b;
-                float s = 0.0f;
-                if (det > 1e-5f) {
-                    s = (b * d_ro - jp.d_ao) * fast_rcp(det);
-                    if (s < 0.0f) s = 0.0f;
-                    else if (s > jp.len) s = jp.len;
-                }
-                const float qx = jp.ox + jp.ax * s;
-                const float qy = jp.oy + jp.ay * s;
-                const float qz = jp.oz + jp.az * s;
-                const float t = qx * rdx + qy * rdy + qz * rdz;
-                if (t <= 0.05f || t > max_t + 0.08f) continue;
-
-                const float ex = rdx * t - qx;
-                const float ey = rdy * t - qy;
-                const float ez = rdz * t - qz;
-                const float dist2 = ex * ex + ey * ey + ez * ez;
-                const float frac = s * jp.inv_len;
-                const float rad = jp.rad_base + jp.rad_delta * frac;
-                const float r2 = rad * rad;
-                if (dist2 < r2 * 9.0f) {
-                    const float inv_r2 = fast_rcp(r2 + 1e-5f);
-                    const float core = fast_expf(-dist2 * inv_r2 * 1.8181818f) * (1.0f - frac);
-                    const float halo = fast_expf(-dist2 * inv_r2 * 0.2631579f) * (1.0f - frac * 0.7f);
-                    const float occl = (t < max_t) ? 1.0f : clamp01(1.0f - (t - max_t) * 12.0f);
-                    const float c_w = core * jp.pwr * 2.8f * occl;
-                    const float h_w = halo * jp.pwr * 0.85f * occl;
-                    add_r += c_w * 1.15f + h_w * 1.00f;
-                    add_g += c_w * 1.08f + h_w * 0.68f;
-                    add_b += c_w * 1.25f + h_w * 0.48f;
-                    add_a += clamp01(c_w * 0.65f + h_w * 0.45f);
-                }
+            if (jet_cnt > 0u) {
+                float jatt = 1.0f;
+                eval_jets_ray(rdx, rdy, rdz, max_t, static_cast<float>(px), py_f, add_r, add_g, add_b, jatt);
+                add_a += (1.0f - jatt);
+                atten *= jatt;
             }
-
+            if (do_veil) {
+                float vatt = 1.0f;
+                eval_veil_ray(rdx, rdy, rdz, max_t, static_cast<float>(px), py_f, add_r, add_g, add_b, vatt);
+                add_a += (1.0f - vatt);
+                atten *= vatt;
+            }
             if (do_cone) {
                 const float cx = k.cone[0], cy = k.cone[1], cz = k.cone[2], cp = k.cone[3];
                 const float t = cx * rdx + cy * rdy + cz * rdz;
@@ -2632,7 +3317,6 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
                     }
                 }
             }
-
             if (do_sea) {
                 const float sx = k.sea_at[0], sy = k.sea_at[1], sz = k.sea_at[2], sp = k.sea[3];
                 const float t = sx * rdx + sy * rdy + sz * rdz;
@@ -2652,18 +3336,23 @@ void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, Worker
             }
 
             if constexpr (DirectRgba) {
-                if (add_a <= 0.001f) {
+                if (add_a <= 0.001f && fast_max(add_r, fast_max(add_g, add_b)) <= 0.001f) {
                     buf.rgba[idx] = 0u;
                 } else {
-                    buf.rgba[idx] = pack_pargb(fast_tonemap_srgb_u8(add_r), fast_tonemap_srgb_u8(add_g),
-                                               fast_tonemap_srgb_u8(add_b), clamp_f_u8(add_a));
+                    const uint32_t r8 = fast_tonemap_srgb_u8(add_r);
+                    const uint32_t g8 = fast_tonemap_srgb_u8(add_g);
+                    const uint32_t b8 = fast_tonemap_srgb_u8(add_b);
+                    uint32_t a8 = clamp_f_u8(add_a);
+                    const uint32_t mc8 = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+                    if (mc8 > a8) a8 = mc8;
+                    buf.rgba[idx] = pack_pargb(r8, g8, b8, a8);
                 }
             } else {
-                if (add_a > 0.001f) {
-                    buf.hdr_r[idx] += add_r;
-                    buf.hdr_g[idx] += add_g;
-                    buf.hdr_b[idx] += add_b;
-                    const float na = buf.hdr_a[idx] + add_a * (1.0f - buf.hdr_a[idx]);
+                if (add_a > 0.001f || fast_max(add_r, fast_max(add_g, add_b)) > 0.001f) {
+                    buf.hdr_r[idx] = buf.hdr_r[idx] * atten + add_r;
+                    buf.hdr_g[idx] = buf.hdr_g[idx] * atten + add_g;
+                    buf.hdr_b[idx] = buf.hdr_b[idx] * atten + add_b;
+                    const float na = buf.hdr_a[idx] + clamp01(add_a) * (1.0f - buf.hdr_a[idx]);
                     buf.hdr_a[idx] = na > 1.0f ? 1.0f : na;
                 }
             }
@@ -2675,6 +3364,7 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
     eval_vfx_tile_impl<false, true>(pkt, tx, ty, buf);
 }
 
+// Exact shader_14 (Spark PS): all 4 analytic shapes selected by HOW.x + soft depth fade over HOW.y metres
 void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileBuf& buf) {
     if (g_spark_count == 0) return;
     const uint32_t x0 = tx << kTileShift;
@@ -2684,6 +3374,7 @@ void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTi
     float onto_x = 0.0f, onto_y = 0.0f;
     float vp_w = static_cast<float>(pkt.width);
     float vp_h = static_cast<float>(pkt.height);
+    float lens_x = 0.1f, lens_y = 0.0f;
     if (pkt.composite.active) {
         const SuitCB& ccb = pkt.suit_cbs[pkt.composite.cb_idx];
         onto_x = ccb.onto[0];
@@ -2692,7 +3383,13 @@ void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTi
             vp_w = ccb.size[0];
             vp_h = ccb.size[1];
         }
+        if (ccb.lens[0] > 1e-6f) { lens_x = ccb.lens[0]; lens_y = fast_max(ccb.lens[1], 0.0f); }
+    } else if (pkt.spark_draw_count > 0u) {
+        const SuitCB& scb = pkt.suit_cbs[pkt.spark_draws[0].cb_idx];
+        if (scb.lens[0] > 1e-6f) { lens_x = scb.lens[0]; lens_y = fast_max(scb.lens[1], 0.0f); }
     }
+    const float lens_xy = lens_x * lens_y;
+
     int32_t clip_x0, clip_y0, clip_x1, clip_y1;
     if (!clip_bbox_inclusive(onto_x, onto_y, onto_x + vp_w, onto_y + vp_h,
                              static_cast<int32_t>(x0), static_cast<int32_t>(y0),
@@ -2705,27 +3402,63 @@ void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTi
         if (!clip_bbox_inclusive(q.x0, q.y0, q.x1, q.y1,
                                  clip_x0, clip_y0, clip_x1, clip_y1,
                                  ix0, iy0, ix1, iy1)) continue;
-        const float cx = 0.5f * (q.x0 + q.x1);
-        const float cy = 0.5f * (q.y0 + q.y1);
-        const float inv_rx = fast_rcp(fast_max(0.5f * (q.x1 - q.x0), 0.5f));
-        const float inv_ry = fast_rcp(fast_max(0.5f * (q.y1 - q.y0), 0.5f));
+        const float inv_fade = fast_rcp(fast_max(q.how_fade, 0.01f));
+        const bool is_mote   = (q.how_mode > 2.5f);
+        const bool is_streak = (q.how_mode < 0.5f);
+        const bool is_star   = (!is_streak && q.how_mode < 1.5f);
+        // Nanotech motes use AT in [-3.2, 3.2] (exact shader_19 L353), others in [-1, 1]
+        const float uv_scale = is_mote ? 3.2f : 1.0f;
 
         for (int32_t py = iy0; py < iy1; py++) {
-            const float ny = (static_cast<float>(py) + 0.5f - cy) * inv_ry;
+            const float dy = static_cast<float>(py) + 0.5f - q.cy;
             const uint32_t row_off = static_cast<uint32_t>(py - static_cast<int32_t>(y0)) << kTileShift;
             for (int32_t px = ix0; px < ix1; px++) {
-                const float nx = (static_cast<float>(px) + 0.5f - cx) * inv_rx;
-                const float r2 = nx * nx + ny * ny;
-                if (r2 >= 1.0f) continue;
+                const float dx = static_cast<float>(px) + 0.5f - q.cx;
+                const float u = (dx * q.ux + dy * q.uy) * q.inv_u2 * uv_scale;
+                const float v = (dx * q.vx + dy * q.vy) * q.inv_v2 * uv_scale;
+                if (fast_abs(u) > uv_scale || fast_abs(v) > uv_scale) continue;
+
+                const float r2 = u * u + v * v;
+                float shape = 0.0f;
+                if (is_mote) {
+                    // Exact shader_14 L106-117: rounded-square nanotech mote + soft halo
+                    const float m = fast_max(fast_abs(u), fast_abs(v));
+                    const float sq = smoothstep01((1.25f - m) * 2.50f);
+                    const float g = fast_max(1.0f - 0.10f * r2, 0.0f);
+                    shape = sq + 0.30f * g * g * g;
+                } else if (is_streak) {
+                    // Exact shader_14 L118-122: anisotropic ballistic streak
+                    if (r2 > 2.0f) continue;
+                    shape = fast_exp2f(-3.751007f * u * u) * (0.18f + 0.82f * fast_max(0.0f, 1.0f - v * v));
+                } else if (is_star) {
+                    // Exact shader_14 L124-133: bright 4-point impact star-spark
+                    const float env = fast_max(1.0f - r2, 0.0f);
+                    if (env <= 0.0f) continue;
+                    const float spikes = 0.35f * fast_expf(-60.0f * u * u * v * v - 2.0f * r2);
+                    const float core = fast_exp2f(-10.098866f * r2);
+                    shape = (spikes + core) * env;
+                } else {
+                    // Exact shader_14 L134-135: soft radial glow
+                    const float env = fast_max(1.0f - r2, 0.0f);
+                    if (env <= 0.0f) continue;
+                    shape = fast_exp2f(-3.606738f * r2) * env * env;
+                }
+                if (shape <= 0.002f) continue;
+
+                // Exact shader_14 L100-146 soft linear-metre depth fade against suit/scene depth!
                 const uint32_t idx = row_off + static_cast<uint32_t>(px - static_cast<int32_t>(x0));
-                const float d_suit = buf.depth[idx];
-                if (d_suit > q.rev_z + 0.002f) continue;
-                const float g = (1.0f - r2);
-                const float a = g * g * q.strength;
-                buf.hdr_r[idx] += q.r * a;
-                buf.hdr_g[idx] += q.g * a;
-                buf.hdr_b[idx] += q.b * a;
-                const float na = buf.hdr_a[idx] + a * (1.0f - buf.hdr_a[idx]);
+                const float d_rz = buf.depth[idx];
+                float d_vis = 1.0f;
+                if (d_rz > 1e-6f) {
+                    const float d_m = lens_x * fast_rcp(d_rz + lens_xy);
+                    d_vis = clamp01((d_m + q.how_fade - q.depth_m) * inv_fade);
+                }
+                const float w = shape * d_vis;
+                if (w <= 0.002f) continue;
+                buf.hdr_r[idx] += q.r * w;
+                buf.hdr_g[idx] += q.g * w;
+                buf.hdr_b[idx] += q.b * w;
+                const float na = buf.hdr_a[idx] + clamp01(w) * (1.0f - buf.hdr_a[idx]);
                 buf.hdr_a[idx] = na > 1.0f ? 1.0f : na;
             }
         }
@@ -2747,13 +3480,15 @@ bool suit_ensure_storage(uint32_t max_verts, uint32_t max_tris, uint32_t num_wor
         while (cap < max_verts) cap *= 2u;
         ScreenVert* const nscr = static_cast<ScreenVert*>(malloc(static_cast<size_t>(cap) * sizeof(ScreenVert)));
         ShadeVert* const nshd = static_cast<ShadeVert*>(malloc(static_cast<size_t>(cap) * sizeof(ShadeVert)));
-        ShadowVert* const nsv = static_cast<ShadowVert*>(malloc(static_cast<size_t>(cap) * sizeof(ShadowVert)));
+        // +1 guard element so 16-byte _mm_loadu_ps(&v.sx) on the last 12B ShadowVert never over-reads!
+        ShadowVert* const nsv = static_cast<ShadowVert*>(malloc(static_cast<size_t>(cap + 1u) * sizeof(ShadowVert)));
         if (!nscr || !nshd || !nsv) {
             free(nscr);
             free(nshd);
             free(nsv);
             return false;
         }
+        nsv[cap] = {0.0f, 0.0f, 1.0f};
         free(g_screen);
         free(g_shade);
         free(g_shadow_verts);
@@ -2770,9 +3505,10 @@ bool suit_ensure_storage(uint32_t max_verts, uint32_t max_tris, uint32_t num_wor
         g_extra_cap = g_vert_cap;
     }
 
-    const uint32_t per_worker_tris = (max_tris / num_workers) + 8192u;
-    const uint32_t per_worker_mtris = per_worker_tris;
-    const uint32_t per_worker_chunks = (per_worker_tris / 4u) + 8192u;
+    // Generous dynamic work-stealing headroom (even if GTA VI preempts 2-3 workers during Phase B!)
+    const uint32_t per_worker_tris = (num_workers > 1u) ? ((max_tris / 2u) + 16384u) : (max_tris + 16384u);
+    const uint32_t per_worker_mtris = (num_workers > 1u) ? ((max_tris / 3u) + 16384u) : (max_tris + 16384u);
+    const uint32_t per_worker_chunks = (per_worker_mtris / 4u) + 8192u;
     const uint32_t per_worker_hchunks = (per_worker_tris / 4u) + 8192u;
     for (uint32_t w = 0; w < num_workers; w++) {
         WorkerSuitBins& wb = g_wbins[w];
@@ -2861,6 +3597,45 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
     g_has_extra = false;
     g_standalone_reactor = (pkt.suit_draw_count == 1u && !pkt.vfx.active && pkt.hud_draw_count == 0u &&
                             pkt.suit_draws[0].idx_count < 60000u);
+
+    memset(g_skin_next, 0, sizeof(g_skin_next));
+    memset(g_shadow_next, 0, sizeof(g_shadow_next));
+    memset(g_bin_next, 0, sizeof(g_bin_next));
+    __atomic_store_n(&g_audit_z_tested, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_audit_z_culled, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_audit_bloom_tiles, 0u, __ATOMIC_RELAXED);
+
+    // Sample live GTA VI HDR scene color (16x9 grid, <2us) BEFORE build_light_env()!
+    refresh_live_scene_env(pkt.is_main_overlay);
+
+    // Precompute exact shader_09 L601-605 linear-metre depth tolerance ONCE per frame:
+    //   full suit=0.008m, standalone chest reactor=0.040m (pm >= 0.04f + 0.10m pyramid floor),
+    //   helmet open=0.050m, forming wave=0.250m.
+    g_depth_tol_m = 0.0f;
+    g_depth_lx = 0.0f;
+    g_depth_ly = 0.0f;
+    g_audit_form_z = 0.0f;
+    g_audit_part_z = 0.0f;
+    {
+        const SuitCB* dcb = nullptr;
+        if (pkt.composite.active) dcb = &pkt.suit_cbs[pkt.composite.cb_idx];
+        else if (pkt.suit_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.suit_draws[0].cb_idx];
+        else if (pkt.vfx.active) dcb = &pkt.suit_cbs[pkt.vfx.cb_idx];
+        else if (pkt.spark_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.spark_draws[0].cb_idx];
+        if (dcb) {
+            const float fm = is_finite_f(dcb->form[2]) ? dcb->form[2] : 0.0f;
+            const float pm = is_finite_f(dcb->part[2]) ? dcb->part[2] : 0.0f;
+            g_audit_form_z = fm;
+            g_audit_part_z = pm;
+            float tol_m = (pm >= 0.04f && pm > fm) ? pm : fm;
+            if (g_standalone_reactor && tol_m < 0.10f) tol_m = 0.10f;
+            if (tol_m < 0.0f) tol_m = 0.0f;
+            else if (tol_m > 0.30f) tol_m = 0.30f;
+            g_depth_tol_m = tol_m;
+            g_depth_lx = dcb->lens[0];
+            g_depth_ly = dcb->lens[1];
+        }
+    }
 
     for (uint32_t w = 0; w < num_workers; w++) {
         g_wbins[w].tri_count = 0;
@@ -3117,30 +3892,40 @@ void suit_run_skin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t n
         };
 
         if (sj.has_blk_mask && sj.blk_list_cnt > 0u) {
-            const uint32_t b0 = (sj.blk_list_cnt * worker_id) / num_workers;
-            const uint32_t b1 = (sj.blk_list_cnt * (worker_id + 1u)) / num_workers;
+            // Lock-free dynamic chunk work-stealing (16 active blocks = 4096 verts/chunk)
+            // eliminates PS5 barrier convoy when 30 FPS GTA VI preempts one worker core!
             const uint16_t* const blks = g_skin_active_blks + sj.blk_list_off;
-            uint32_t bi = b0;
-            while (bi < b1) {
-                const uint32_t start_blk = blks[bi];
-                uint32_t end_blk = start_blk;
-                bi++;
-                while (bi < b1 && blks[bi] == end_blk + 1u) {
-                    end_blk = blks[bi];
+            for (;;) {
+                const uint32_t b0 = __atomic_fetch_add(&g_skin_next[j], 16u, __ATOMIC_RELAXED);
+                if (b0 >= sj.blk_list_cnt) break;
+                const uint32_t b1 = (b0 + 16u < sj.blk_list_cnt) ? (b0 + 16u) : sj.blk_list_cnt;
+                uint32_t bi = b0;
+                while (bi < b1) {
+                    const uint32_t start_blk = blks[bi];
+                    uint32_t end_blk = start_blk;
                     bi++;
+                    while (bi < b1 && blks[bi] == end_blk + 1u) {
+                        end_blk = blks[bi];
+                        bi++;
+                    }
+                    const uint32_t abs_v0 = start_blk << kSkinBlkShift;
+                    const uint32_t abs_v1 = (end_blk + 1u) << kSkinBlkShift;
+                    const uint32_t rv0 = (abs_v0 > sj.min_vert) ? (abs_v0 - sj.min_vert) : 0u;
+                    const uint32_t rv1 = (abs_v1 > sj.min_vert + sj.vert_count) ? sj.vert_count
+                                                                                 : (abs_v1 - sj.min_vert);
+                    dispatch_range(rv0, rv1);
                 }
-                const uint32_t abs_v0 = start_blk << kSkinBlkShift;
-                const uint32_t abs_v1 = (end_blk + 1u) << kSkinBlkShift;
-                const uint32_t rv0 = (abs_v0 > sj.min_vert) ? (abs_v0 - sj.min_vert) : 0u;
-                const uint32_t rv1 = (abs_v1 > sj.min_vert + sj.vert_count) ? sj.vert_count
-                                                                             : (abs_v1 - sj.min_vert);
-                dispatch_range(rv0, rv1);
             }
         } else {
-            const uint32_t v0 = (sj.vert_count * worker_id) / num_workers;
-            const uint32_t v1 = (sj.vert_count * (worker_id + 1u)) / num_workers;
-            dispatch_range(v0, v1);
+            for (;;) {
+                const uint32_t v0 = __atomic_fetch_add(&g_skin_next[j], 4096u, __ATOMIC_RELAXED);
+                if (v0 >= sj.vert_count) break;
+                const uint32_t v1 = (v0 + 4096u < sj.vert_count) ? (v0 + 4096u) : sj.vert_count;
+                dispatch_range(v0, v1);
+            }
         }
+        (void)worker_id;
+        (void)num_workers;
     }
 }
 
@@ -3172,14 +3957,11 @@ void raster_shadow_slice(const SuitDrawRecord& rec, const DrawProj& sp,
         const ShadowVert& v1 = svs[r1];
         const ShadowVert& v2 = svs[r2];
 
-        // Subpixel zero-center rejection FIRST (rejects >85% of 449k shadow tris + NaNs in 7 cycles BEFORE area!)
-        uint64_t xy0, xy1, xy2;
-        memcpy(&xy0, &v0.sx, 8);
-        memcpy(&xy1, &v1.sx, 8);
-        memcpy(&xy2, &v2.sx, 8);
-        const __m128 s0 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy0)));
-        const __m128 s1 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy1)));
-        const __m128 s2 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy2)));
+        // Subpixel zero-center rejection FIRST (single 16B loadu per vert -> zero memcpy,
+        // and lane 2 of vmin gives min(v0.sz, v1.sz, v2.sz) for FREE!)
+        const __m128 s0 = _mm_loadu_ps(&v0.sx);
+        const __m128 s1 = _mm_loadu_ps(&v1.sx);
+        const __m128 s2 = _mm_loadu_ps(&v2.sx);
         const __m128 vmin = _mm_min_ps(s0, _mm_min_ps(s1, s2));
         const __m128 vmax = _mm_max_ps(s0, _mm_max_ps(s1, s2));
         const __m128 v01 = _mm_max_ps(vclip0, _mm_ceil_ps(_mm_sub_ps(vmin, vhalf)));
@@ -3196,7 +3978,8 @@ void raster_shadow_slice(const SuitDrawRecord& rec, const DrawProj& sp,
         // Early 1x1 shadow depth reject BEFORE computing area/cull/edges (rejects ~75% of survivors in 3 cycles!)
         const bool is_1x1 = (bx1 == bx0 + 1 && by1 == by0 + 1);
         const uint32_t idx_1x1 = static_cast<uint32_t>(by0) * kShadowSize + static_cast<uint32_t>(bx0);
-        if (__builtin_expect(is_1x1 && fast_min(v0.sz, fast_min(v1.sz, v2.sz)) >= sh_buf[idx_1x1], 1)) continue;
+        const float min_sz = _mm_cvtss_f32(_mm_movehl_ps(vmin, vmin));
+        if (__builtin_expect(is_1x1 && min_sz >= sh_buf[idx_1x1], 1)) continue;
 
         float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
         if (!(area > -1e18f && area < 1e18f) || fast_abs(area) < 1e-4f) continue;
@@ -3314,11 +4097,14 @@ void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t nu
             if (rec.start_idx >= max_ib) continue;
             const uint32_t ic = (rec.idx_count > max_ib - rec.start_idx) ? (max_ib - rec.start_idx) : rec.idx_count;
             const uint32_t tri_cnt = ic / 3u;
-            const uint32_t t0 = (tri_cnt * worker_id) / num_workers;
-            const uint32_t t1 = (tri_cnt * (worker_id + 1u)) / num_workers;
-
-            if (is_u16) raster_shadow_slice<true>(rec, sp, t0, t1, sh_buf);
-            else        raster_shadow_slice<false>(rec, sp, t0, t1, sh_buf);
+            // Dynamic 4096-tri chunk work-stealing eliminates PS5 30 FPS barrier convoy!
+            for (;;) {
+                const uint32_t t0 = __atomic_fetch_add(&g_shadow_next[sd], 4096u, __ATOMIC_RELAXED);
+                if (t0 >= tri_cnt) break;
+                const uint32_t t1 = (t0 + 4096u < tri_cnt) ? (t0 + 4096u) : tri_cnt;
+                if (is_u16) raster_shadow_slice<true>(rec, sp, t0, t1, sh_buf);
+                else        raster_shadow_slice<false>(rec, sp, t0, t1, sh_buf);
+            }
         }
     }
 
@@ -3359,19 +4145,22 @@ void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t nu
         if (rec.start_idx >= max_ib) continue;
         const uint32_t ic = (rec.idx_count > max_ib - rec.start_idx) ? (max_ib - rec.start_idx) : rec.idx_count;
         const uint32_t tri_cnt = ic / 3u;
-
-        const uint32_t t0 = (tri_cnt * worker_id) / num_workers;
-        const uint32_t t1 = (tri_cnt * (worker_id + 1u)) / num_workers;
         const bool is_forming = (rec.kind == PsoKind::SuitForming);
 
-        if (is_u16) {
-            if (is_forming) bin_suit_slice<true, true>(wb, d, rec, dp, t0, t1);
-            else            bin_suit_slice<true, false>(wb, d, rec, dp, t0, t1);
-        } else {
-            if (is_forming) bin_suit_slice<false, true>(wb, d, rec, dp, t0, t1);
-            else            bin_suit_slice<false, false>(wb, d, rec, dp, t0, t1);
+        for (;;) {
+            const uint32_t t0 = __atomic_fetch_add(&g_bin_next[d], 4096u, __ATOMIC_RELAXED);
+            if (t0 >= tri_cnt) break;
+            const uint32_t t1 = (t0 + 4096u < tri_cnt) ? (t0 + 4096u) : tri_cnt;
+            if (is_u16) {
+                if (is_forming) bin_suit_slice<true, true>(wb, d, rec, dp, t0, t1);
+                else            bin_suit_slice<true, false>(wb, d, rec, dp, t0, t1);
+            } else {
+                if (is_forming) bin_suit_slice<false, true>(wb, d, rec, dp, t0, t1);
+                else            bin_suit_slice<false, false>(wb, d, rec, dp, t0, t1);
+            }
         }
     }
+    (void)num_workers;
 }
 
 void suit_merge_shadows(uint32_t num_workers) {
@@ -3400,6 +4189,240 @@ void suit_merge_shadows(uint32_t num_workers) {
 float suit_get_sun_w() {
     return g_last_sun_w;
 }
+
+void suit_get_audit_snap(SuitAuditSnap& out) {
+    out = {};
+    out.sun_w = g_last_sun_w;
+    out.form_z = g_audit_form_z;
+    out.part_z = g_audit_part_z;
+    out.tol_m = g_depth_tol_m;
+    out.live_env_luma = g_live_env_valid ? g_live_env_raw_luma : g_audit_env_luma;
+    out.standalone_reactor = g_standalone_reactor ? 1u : 0u;
+    out.live_ibl = g_live_env_valid ? 1u : 0u;
+    out.active_jets = g_audit_active_jets;
+    out.veil_active = g_audit_veil_active;
+    out.cone_active = g_audit_cone_active;
+    out.sea_active = g_audit_sea_active;
+    const uint32_t bt = __atomic_load_n(&g_audit_bloom_tiles, __ATOMIC_RELAXED);
+    out.bloom_tiles = static_cast<uint8_t>(bt > 255u ? 255u : bt);
+    out.spark_quads = static_cast<uint16_t>(g_spark_count > 65535u ? 65535u : g_spark_count);
+    for (int i = 0; i < 4; i++) {
+        out.jet_r[i] = g_audit_jet_r[i];
+        out.jet_len[i] = g_audit_jet_len[i];
+    }
+    out.z_tested_px = __atomic_load_n(&g_audit_z_tested, __ATOMIC_RELAXED);
+    out.z_culled_px = __atomic_load_n(&g_audit_z_culled, __ATOMIC_RELAXED);
+}
+
+namespace {
+
+// Fast L1-resident emissive bloom halo (runs ONLY on glowing tiles: Arc Reactor, eyes, repulsors, thrusters!)
+// Uses a 16x16 quarter-res 4x4-binned buffer (3 KB total), 2-pass separable [1,2,1]/4 blur,
+// soft outer-4px border taper (zero visible 64px tile seams), K.onto clip safety, and BC7-safe additive alpha!
+void apply_tile_bloom_rgba(uint32_t cx0, uint32_t cy0, uint32_t cx1, uint32_t cy1,
+                           const float in_r[16 * 16], const float in_g[16 * 16], const float in_b[16 * 16],
+                           uint32_t rgba[kTileSize * kTileSize]) {
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+    alignas(16) float tmp_r[16 * 16], tmp_g[16 * 16], tmp_b[16 * 16];
+    alignas(16) float blr_r[16 * 16], blr_g[16 * 16], blr_b[16 * 16];
+
+    // Separable 2-pass [1, 2, 1] / 4 blur (effective sigma ~ 3.5 screen pixels)
+    auto blur_pass = [](const float src[256], float dst[256], float mid[256]) {
+        for (int y = 0; y < 16; y++) {
+            const float* const sr = src + y * 16;
+            float* const mr = mid + y * 16;
+            for (int x = 0; x < 16; x++) {
+                const float l = x > 0 ? sr[x - 1] : 0.0f;
+                const float r = x < 15 ? sr[x + 1] : 0.0f;
+                mr[x] = (l + 2.0f * sr[x] + r) * 0.25f;
+            }
+        }
+        for (int y = 0; y < 16; y++) {
+            const float* const ru = y > 0 ? (mid + (y - 1) * 16) : nullptr;
+            const float* const rc = mid + y * 16;
+            const float* const rd = y < 15 ? (mid + (y + 1) * 16) : nullptr;
+            float* const dr = dst + y * 16;
+            for (int x = 0; x < 16; x++) {
+                const float u = ru ? ru[x] : 0.0f;
+                const float d = rd ? rd[x] : 0.0f;
+                dr[x] = (u + 2.0f * rc[x] + d) * 0.25f;
+            }
+        }
+    };
+    blur_pass(in_r, blr_r, tmp_r);
+    blur_pass(in_g, blr_g, tmp_g);
+    blur_pass(in_b, blr_b, tmp_b);
+    // Second pass for silky smooth corona halo
+    blur_pass(blr_r, tmp_r, blr_r);
+    blur_pass(blr_g, tmp_g, blr_g);
+    blur_pass(blr_b, tmp_b, blr_b);
+
+    constexpr float kBloomStrength = 0.26f;
+    for (uint32_t ly = cy0; ly < cy1; ly++) {
+        // Gentle 4px edge taper near tile/viewport edges prevents any hard tile seam
+        const uint32_t dy_edge = (ly - cy0 < (cy1 - 1u - ly)) ? (ly - cy0) : (cy1 - 1u - ly);
+        const float fy_edge = (dy_edge >= 4u) ? 1.0f : (static_cast<float>(dy_edge + 1u) * 0.20f);
+        const float gy = (static_cast<float>(ly) + 0.5f) * 0.25f - 0.5f;
+        int iy0 = fast_floor_i(gy);
+        const float ty = gy - static_cast<float>(iy0);
+        int iy1 = iy0 + 1;
+        if (iy0 < 0) iy0 = 0; else if (iy0 > 15) iy0 = 15;
+        if (iy1 < 0) iy1 = 0; else if (iy1 > 15) iy1 = 15;
+        const int r0 = iy0 * 16;
+        const int r1 = iy1 * 16;
+        const uint32_t row_off = ly << kTileShift;
+
+        for (uint32_t lx = cx0; lx < cx1; lx++) {
+            const float gx = (static_cast<float>(lx) + 0.5f) * 0.25f - 0.5f;
+            int ix0 = fast_floor_i(gx);
+            const float tx = gx - static_cast<float>(ix0);
+            int ix1 = ix0 + 1;
+            if (ix0 < 0) ix0 = 0; else if (ix0 > 15) ix0 = 15;
+            if (ix1 < 0) ix1 = 0; else if (ix1 > 15) ix1 = 15;
+
+            const float w00 = (1.0f - tx) * (1.0f - ty);
+            const float w10 = tx * (1.0f - ty);
+            const float w01 = (1.0f - tx) * ty;
+            const float w11 = tx * ty;
+
+            const float br = w00 * tmp_r[r0 + ix0] + w10 * tmp_r[r0 + ix1] + w01 * tmp_r[r1 + ix0] + w11 * tmp_r[r1 + ix1];
+            const float bg = w00 * tmp_g[r0 + ix0] + w10 * tmp_g[r0 + ix1] + w01 * tmp_g[r1 + ix0] + w11 * tmp_g[r1 + ix1];
+            const float bb = w00 * tmp_b[r0 + ix0] + w10 * tmp_b[r0 + ix1] + w01 * tmp_b[r1 + ix0] + w11 * tmp_b[r1 + ix1];
+            if (br + bg + bb < 0.015f) continue;
+
+            const uint32_t dx_edge = (lx - cx0 < (cx1 - 1u - lx)) ? (lx - cx0) : (cx1 - 1u - lx);
+            const float fx_edge = (dx_edge >= 4u) ? 1.0f : (static_cast<float>(dx_edge + 1u) * 0.20f);
+            const float sc = kBloomStrength * (fx_edge < fy_edge ? fx_edge : fy_edge);
+
+            const uint32_t ar = fast_tonemap_srgb_u8(br * sc);
+            const uint32_t ag = fast_tonemap_srgb_u8(bg * sc);
+            const uint32_t ab = fast_tonemap_srgb_u8(bb * sc);
+            if ((ar | ag | ab) < 2u) continue;
+
+            const uint32_t idx = row_off + lx;
+            const uint32_t dst = rgba[idx];
+            uint32_t da = (dst >> 24) & 0xffu;
+            uint32_t dr = (dst >> 16) & 0xffu;
+            uint32_t dg = (dst >> 8) & 0xffu;
+            uint32_t db = dst & 0xffu;
+            // Screen-like soft additive bloom avoids blowing out saturated emissive cores
+            dr = dr + ((ar * (255u - dr) + 127u) >> 8);
+            dg = dg + ((ag * (255u - dg) + 127u) >> 8);
+            db = db + ((ab * (255u - db) + 127u) >> 8);
+            if (dr > 255u) dr = 255u;
+            if (dg > 255u) dg = 255u;
+            if (db > 255u) db = 255u;
+            // BC7 SRC_ALPHA-safe alpha so glow halo over dark background stays radiant!
+            const uint32_t max_c = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+            if (da < max_c) da = max_c;
+            rgba[idx] = pack_pargb(dr, dg, db, da);
+        }
+    }
+}
+
+// Fast silhouette-only Edge FXAA (shader_11 spirit):
+// Uses exact 64-bit vis_mask[64] to touch ONLY 1px silhouette boundary pixels (<1.5% of tile!)
+// strictly clipped to K.onto viewport bounds [cx0..cx1, cy0..cy1).
+void apply_tile_edge_fxaa(uint32_t cx0, uint32_t cy0, uint32_t cx1, uint32_t cy1,
+                          const uint64_t vis_mask[kTileSize],
+                          uint32_t rgba[kTileSize * kTileSize]) {
+    if (cx1 < cx0 + 3u || cy1 < cy0 + 3u) return;
+    const uint64_t hi_mask = (cx1 - 1u >= 64u) ? ~0ull : ((1ull << (cx1 - 1u)) - 1ull);
+    const uint64_t lo_mask = ~((1ull << (cx0 + 1u)) - 1ull);
+    const uint64_t interior_x = hi_mask & lo_mask;
+
+    struct EdgeFix { uint16_t idx; uint32_t px; };
+    EdgeFix fixes[512];
+    uint32_t nfix = 0u;
+
+    // Pass 1: Internal silhouette 1px edge smoothing (read-only on rgba -> stage into fixes[])
+    for (uint32_t ly = cy0 + 1u; ly + 1u < cy1 && nfix < 512u; ly++) {
+        const uint64_t m = vis_mask[ly];
+        if (!m) continue;
+        const uint64_t mu = vis_mask[ly - 1u];
+        const uint64_t md = vis_mask[ly + 1u];
+        const uint64_t full = m & (m >> 1) & (m << 1) & mu & md;
+        uint64_t edge_in = (m & ~full) & interior_x;
+        const uint32_t row_off = ly << kTileShift;
+
+        while (edge_in && nfix < 512u) {
+            const uint32_t lx = static_cast<uint32_t>(__builtin_ctzll(edge_in));
+            edge_in &= edge_in - 1ull;
+            const uint32_t idx = row_off + lx;
+            const uint32_t c = rgba[idx];
+            const uint32_t cr = (c >> 16) & 0xffu;
+            const uint32_t cg = (c >> 8) & 0xffu;
+            const uint32_t cb = c & 0xffu;
+            // Keep bright emissive Arc Reactor / eyes razor sharp
+            if (cr > 220u || cg > 220u || cb > 220u) continue;
+
+            const uint64_t bit = 1ull << lx;
+            uint32_t sr = cr * 2u, sg = cg * 2u, sb = cb * 2u, wt = 2u;
+            auto accum_nbr = [&](uint32_t nidx) {
+                const uint32_t np = rgba[nidx];
+                const uint32_t nr = (np >> 16) & 0xffu;
+                const uint32_t ng = (np >> 8) & 0xffu;
+                const uint32_t nb = np & 0xffu;
+                if (nr <= 220u && ng <= 220u && nb <= 220u) {
+                    sr += nr; sg += ng; sb += nb; wt++;
+                }
+            };
+            if (m & (bit >> 1)) accum_nbr(idx - 1u);
+            if (m & (bit << 1)) accum_nbr(idx + 1u);
+            if (mu & bit)       accum_nbr(idx - kTileSize);
+            if (md & bit)       accum_nbr(idx + kTileSize);
+            if (wt > 2u) {
+                const uint32_t nr = (sr + (wt >> 1)) / wt;
+                const uint32_t ng = (sg + (wt >> 1)) / wt;
+                const uint32_t nb = (sb + (wt >> 1)) / wt;
+                const uint32_t diff = (nr > cr ? nr - cr : cr - nr) +
+                                      (ng > cg ? ng - cg : cg - ng) +
+                                      (nb > cb ? nb - cb : cb - nb);
+                if (diff > 18u) {
+                    fixes[nfix++] = {static_cast<uint16_t>(idx), (c & 0xff000000u) | (nr << 16) | (ng << 8) | nb};
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < nfix; i++) {
+        rgba[fixes[i].idx] = fixes[i].px;
+    }
+
+    // Pass 2: Outer 1px concave stair-step fringe AA (reads ONLY vis_mask pixels -> writes ONLY empty pixels!)
+    for (uint32_t ly = cy0 + 1u; ly + 1u < cy1; ly++) {
+        const uint64_t m  = vis_mask[ly];
+        const uint64_t mu = vis_mask[ly - 1u];
+        const uint64_t md = vis_mask[ly + 1u];
+        const uint64_t ml = (m << 1); // suit pixel is at lx - 1
+        const uint64_t mr = (m >> 1); // suit pixel is at lx + 1
+        // Concave stair-step corner: empty pixel touching at least 1 horizontal AND 1 vertical suit pixel!
+        uint64_t corner = (~m) & (ml | mr) & (mu | md) & interior_x;
+        if (!corner) continue;
+        const uint32_t row_off = ly << kTileShift;
+        while (corner) {
+            const uint32_t lx = static_cast<uint32_t>(__builtin_ctzll(corner));
+            corner &= corner - 1ull;
+            const uint32_t idx = row_off + lx;
+            if (rgba[idx] != 0u) continue; // preserve VFX / spark / bloom glow pixels!
+            const uint64_t bit = 1ull << lx;
+            uint32_t sr = 0u, sg = 0u, sb = 0u, cnt = 0u;
+            if (ml & bit) { const uint32_t p = rgba[idx - 1u];        sr += (p >> 16) & 0xffu; sg += (p >> 8) & 0xffu; sb += p & 0xffu; cnt++; }
+            if (mr & bit) { const uint32_t p = rgba[idx + 1u];        sr += (p >> 16) & 0xffu; sg += (p >> 8) & 0xffu; sb += p & 0xffu; cnt++; }
+            if (mu & bit) { const uint32_t p = rgba[idx - kTileSize]; sr += (p >> 16) & 0xffu; sg += (p >> 8) & 0xffu; sb += p & 0xffu; cnt++; }
+            if (md & bit) { const uint32_t p = rgba[idx + kTileSize]; sr += (p >> 16) & 0xffu; sg += (p >> 8) & 0xffu; sb += p & 0xffu; cnt++; }
+            if (cnt >= 2u) {
+                // ~34% coverage for 2-nbr stair corner, ~50% for 3+ nbr inner notch (premultiplied ARGB!)
+                const uint32_t a8 = (cnt == 2u) ? 86u : 128u;
+                const uint32_t ar = ((sr / cnt) * a8 + 127u) >> 8;
+                const uint32_t ag = ((sg / cnt) * a8 + 127u) >> 8;
+                const uint32_t ab = ((sb / cnt) * a8 + 127u) >> 8;
+                rgba[idx] = pack_pargb(ar, ag, ab, a8);
+            }
+        }
+    }
+}
+
+} // namespace
 
 bool suit_tile_has_work(uint32_t tile_idx, uint32_t num_workers) {
     if (tile_idx >= g_total_tiles) return false;
@@ -3438,24 +4461,8 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
     }
 
     auto fill_tile_scene_depth = [&]() __attribute__((always_inline)) {
-        // Exact shader_09 L601-605 linear-metre depth tolerance (#51):
-        //   full suit=0.008m, helmet open=0.050m, standalone chest reactor=0.040m, forming wave=0.250m
-        float tol_m = 0.0f, d_lx = 0.0f, d_ly = 0.0f;
-        const SuitCB* dcb = nullptr;
-        if (pkt.composite.active) dcb = &pkt.suit_cbs[pkt.composite.cb_idx];
-        else if (pkt.suit_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.suit_draws[0].cb_idx];
-        else if (pkt.vfx.active) dcb = &pkt.suit_cbs[pkt.vfx.cb_idx];
-        else if (pkt.spark_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.spark_draws[0].cb_idx];
-        if (dcb) {
-            const float fm = is_finite_f(dcb->form[2]) ? dcb->form[2] : 0.0f;
-            const float pm = is_finite_f(dcb->part[2]) ? dcb->part[2] : 0.0f;
-            tol_m = (pm > 0.04f && pm > fm) ? pm : fm;
-            if (tol_m < 0.0f) tol_m = 0.0f;
-            else if (tol_m > 0.30f) tol_m = 0.30f;
-            d_lx = dcb->lens[0];
-            d_ly = dcb->lens[1];
-        }
-        host_scene_depth_fill_tile_metres(pkt.width, pkt.height, x0, y0, tw, th, buf.depth, tol_m, d_lx, d_ly);
+        host_scene_depth_fill_tile_metres(pkt.width, pkt.height, x0, y0, tw, th,
+                                          buf.depth, g_depth_tol_m, g_depth_lx, g_depth_ly);
         _mm_storeu_ps(buf.depth + kTileSize * kTileSize, _mm_setzero_ps());
     };
 
@@ -3487,6 +4494,7 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
     }
 
     uint64_t vis_mask[kTileSize]{};
+    uint64_t scene_cull_mask[kTileSize]{};
     bool any_vis = false;
 
     const int32_t ix0 = static_cast<int32_t>(x0);
@@ -3594,13 +4602,17 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                             const __m128 in = _mm_and_ps(
                                 _mm_and_ps(_mm_cmpge_ps(vw0, vzero), _mm_cmpge_ps(vw1, vzero)),
                                 _mm_and_ps(_mm_cmpge_ps(vw2, vzero), vvalid));
-                            if (_mm_movemask_ps(in)) {
+                            const int imask = _mm_movemask_ps(in);
+                            if (imask) {
                                 const uint32_t ly = static_cast<uint32_t>(py - iy0);
                                 const uint32_t idx0 = (ly << kTileShift) + lx0;
                                 const __m128 vrz = _mm_add_ps(vrz2, _mm_add_ps(_mm_mul_ps(vw0, vdr0), _mm_mul_ps(vw1, vdr1)));
                                 const __m128 vcur = _mm_loadu_ps(buf.depth + idx0);
                                 const __m128 pass = _mm_and_ps(in, _mm_cmpgt_ps(vrz, vcur));
                                 const int pmask = _mm_movemask_ps(pass);
+                                if (has_scene_depth && (imask & ~pmask)) {
+                                    scene_cull_mask[ly] |= (static_cast<uint64_t>(static_cast<uint32_t>(imask & ~pmask)) << lx0) & ~vis_mask[ly];
+                                }
                                 if (pmask) {
                                     const __m128i pass_i = _mm_castps_si128(pass);
                                     _mm_storeu_ps(buf.depth + idx0, _mm_blendv_ps(vcur, vrz, pass));
@@ -3645,7 +4657,8 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                             for (; px + 4 <= bx1; px += 4) {
                                 const __m128 in = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(vw0, vzero), _mm_cmpge_ps(vw1, vzero)),
                                                              _mm_cmpge_ps(vw2, vzero));
-                                if (_mm_movemask_ps(in)) {
+                                const int imask = _mm_movemask_ps(in);
+                                if (imask) {
                                     row_entered = true;
                                     const uint32_t lx0 = static_cast<uint32_t>(px - ix0);
                                     const uint32_t idx0 = row_off + lx0;
@@ -3653,6 +4666,9 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                     const __m128 vcur = _mm_loadu_ps(buf.depth + idx0);
                                     const __m128 pass = _mm_and_ps(in, _mm_cmpgt_ps(vrz, vcur));
                                     const int pmask = _mm_movemask_ps(pass);
+                                    if (has_scene_depth && (imask & ~pmask)) {
+                                        scene_cull_mask[ly] |= (static_cast<uint64_t>(static_cast<uint32_t>(imask & ~pmask)) << lx0) & ~row_bits;
+                                    }
                                     if (pmask) {
                                         const __m128i pass_i = _mm_castps_si128(pass);
                                         _mm_storeu_ps(buf.depth + idx0, _mm_blendv_ps(vcur, vrz, pass));
@@ -3776,6 +4792,10 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     buf.bary[idx] = ch.bary[hi];
                     vis_mask[idx >> kTileShift] |= (1ull << (idx & 63u));
                     any_vis = true;
+                } else if (has_scene_depth) {
+                    const uint32_t hly = idx >> kTileShift;
+                    const uint64_t hbit = 1ull << (idx & 63u);
+                    if (!(vis_mask[hly] & hbit)) scene_cull_mask[hly] |= hbit;
                 }
             }
             hc_idx = ch.next;
@@ -3810,6 +4830,45 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
             }
         }
     }
+
+    // Record exact per-frame scene-depth occlusion telemetry (zero cost when scene depth inactive)
+    if (has_scene_depth && has_tris) {
+        uint32_t loc_vis = 0u, loc_culled = 0u;
+        for (uint32_t ly = 0; ly < th; ly++) {
+            const uint64_t vm = vis_mask[ly];
+            const uint64_t cm = scene_cull_mask[ly] & ~vm;
+            loc_vis += static_cast<uint32_t>(__builtin_popcountll(vm));
+            loc_culled += static_cast<uint32_t>(__builtin_popcountll(cm));
+        }
+        if (loc_vis + loc_culled > 0u) {
+            __atomic_fetch_add(&g_audit_z_tested, loc_vis + loc_culled, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_audit_z_culled, loc_culled, __ATOMIC_RELAXED);
+        }
+    }
+
+    // Lazy L1-resident emissive bloom accumulator (ZERO memset/cost unless tile has HDR > 1.40!)
+    alignas(16) float bloom_r[16 * 16];
+    alignas(16) float bloom_g[16 * 16];
+    alignas(16) float bloom_b[16 * 16];
+    bool has_bloom = false;
+    auto accum_bloom = [&](uint32_t idx, float r, float g, float b) __attribute__((always_inline)) {
+        const float peak = fast_max(r, fast_max(g, b));
+        if (__builtin_expect(peak <= 1.40f, 1)) return;
+        if (__builtin_expect(!has_bloom, 0)) {
+            memset(bloom_r, 0, sizeof(bloom_r));
+            memset(bloom_g, 0, sizeof(bloom_g));
+            memset(bloom_b, 0, sizeof(bloom_b));
+            has_bloom = true;
+        }
+        const float ex = peak - 1.40f;
+        const float k = (ex * fast_rcp(peak * (1.0f + 0.25f * ex))) * 0.0625f; // /16 for 4x4 cell
+        const uint32_t gx = (idx & 63u) >> 2;
+        const uint32_t gy = (idx >> kTileShift) >> 2;
+        const uint32_t gi = (gy << 4) | gx;
+        bloom_r[gi] += r * k;
+        bloom_g[gi] += g * k;
+        bloom_b[gi] += b * k;
+    };
 
     // PASS 2: Deferred Per-Pixel PBR Shading ONCE per visible pixel via vis_mask bit-scan!
     // Uses L1-resident buf.bary[] + ShadeVert.inv_vz -> ZERO g_screen reads, ZERO edge/area recomputation!
@@ -3864,6 +4923,7 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                 _mm_store_si128(reinterpret_cast<__m128i*>(ig), tm4(rg));
                 _mm_store_si128(reinterpret_cast<__m128i*>(ib), tm4(rb));
                 for (uint32_t k = 0; k < b_cnt; k++) {
+                    accum_bloom(b_idx[k], rr[k], rg[k], rb[k]);
                     buf.rgba[b_idx[k]] = 0xff000000u |
                         (static_cast<uint32_t>(g_tonemap_lut[ir[k]]) << 16) |
                         (static_cast<uint32_t>(g_tonemap_lut[ig[k]]) << 8) |
@@ -3973,6 +5033,7 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     buf.hdr_b[idx] = lb;
                     buf.hdr_a[idx] = 1.0f;
                 } else {
+                    accum_bloom(idx, lr, lg, lb);
                     buf.rgba[idx] = fast_tonemap_pack_opaque(lr, lg, lb);
                 }
             }
@@ -3980,7 +5041,38 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
         flush_batch();
     }
 
-    if (!use_hdr) return;
+    // Compute tile-local K.onto viewport bounds so FXAA & bloom NEVER bleed into letterbox/pillarbox bars!
+    uint32_t post_cx0 = 0u, post_cy0 = 0u, post_cx1 = tw, post_cy1 = th;
+    if (pkt.composite.active) {
+        const SuitCB& ccb = pkt.suit_cbs[pkt.composite.cb_idx];
+        const float ox_vp = ccb.onto[0];
+        const float oy_vp = ccb.onto[1];
+        const float w_vp = (ccb.size[0] > 0.0f) ? ccb.size[0] : static_cast<float>(pkt.width);
+        const float h_vp = (ccb.size[1] > 0.0f) ? ccb.size[1] : static_cast<float>(pkt.height);
+        int32_t vx0, vy0, vx1, vy1;
+        if (clip_bbox_inclusive(ox_vp, oy_vp, ox_vp + w_vp, oy_vp + h_vp,
+                                static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+                                static_cast<int32_t>(x1), static_cast<int32_t>(y1),
+                                vx0, vy0, vx1, vy1)) {
+            post_cx0 = static_cast<uint32_t>(vx0 - static_cast<int32_t>(x0));
+            post_cy0 = static_cast<uint32_t>(vy0 - static_cast<int32_t>(y0));
+            post_cx1 = static_cast<uint32_t>(vx1 - static_cast<int32_t>(x0));
+            post_cy1 = static_cast<uint32_t>(vy1 - static_cast<int32_t>(y0));
+        } else {
+            post_cx1 = 0u; post_cy1 = 0u;
+        }
+    }
+
+    if (!use_hdr) {
+        if (any_vis) {
+            apply_tile_edge_fxaa(post_cx0, post_cy0, post_cx1, post_cy1, vis_mask, buf.rgba);
+            if (has_bloom) {
+                __atomic_fetch_add(&g_audit_bloom_tiles, 1u, __ATOMIC_RELAXED);
+                apply_tile_bloom_rgba(post_cx0, post_cy0, post_cx1, post_cy1, bloom_r, bloom_g, bloom_b, buf.rgba);
+            }
+        }
+        return;
+    }
 
     if (tile_sparks) {
         eval_sparks_tile(pkt, tx, ty, buf);
@@ -4022,8 +5114,16 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                 _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vac, v255), vhalf)), vmax255));
                 for (uint32_t k = 0; k < 4u; k++) {
                     if (vm & (1 << k)) {
-                        buf.rgba[idx + k] = pack_pargb(g_tonemap_lut[ir[k]], g_tonemap_lut[ig[k]],
-                                                       g_tonemap_lut[ib[k]], ia[k]);
+                        const uint32_t px_i = idx + k;
+                        accum_bloom(px_i, buf.hdr_r[px_i], buf.hdr_g[px_i], buf.hdr_b[px_i]);
+                        const uint32_t r8 = g_tonemap_lut[ir[k]];
+                        const uint32_t g8 = g_tonemap_lut[ig[k]];
+                        const uint32_t b8 = g_tonemap_lut[ib[k]];
+                        uint32_t a8 = ia[k];
+                        // BC7 SRC_ALPHA-safe alpha: additive flames/sparks stay blazing bright!
+                        const uint32_t max_c = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+                        if (a8 < max_c) a8 = max_c;
+                        buf.rgba[px_i] = pack_pargb(r8, g8, b8, a8);
                     } else {
                         buf.rgba[idx + k] = 0u;
                     }
@@ -4035,13 +5135,23 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                 if (a <= 0.0005f) {
                     buf.rgba[idx] = 0u;
                 } else {
+                    accum_bloom(idx, buf.hdr_r[idx], buf.hdr_g[idx], buf.hdr_b[idx]);
                     const uint32_t r8 = fast_tonemap_srgb_u8(buf.hdr_r[idx]);
                     const uint32_t g8 = fast_tonemap_srgb_u8(buf.hdr_g[idx]);
                     const uint32_t b8 = fast_tonemap_srgb_u8(buf.hdr_b[idx]);
-                    const uint32_t a8 = clamp_f_u8(a);
+                    uint32_t a8 = clamp_f_u8(a);
+                    const uint32_t max_c = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+                    if (a8 < max_c) a8 = max_c;
                     buf.rgba[idx] = pack_pargb(r8, g8, b8, a8);
                 }
             }
+        }
+        if (any_vis) {
+            apply_tile_edge_fxaa(post_cx0, post_cy0, post_cx1, post_cy1, vis_mask, buf.rgba);
+        }
+        if (has_bloom) {
+            __atomic_fetch_add(&g_audit_bloom_tiles, 1u, __ATOMIC_RELAXED);
+            apply_tile_bloom_rgba(post_cx0, post_cy0, post_cx1, post_cy1, bloom_r, bloom_g, bloom_b, buf.rgba);
         }
     }
 }

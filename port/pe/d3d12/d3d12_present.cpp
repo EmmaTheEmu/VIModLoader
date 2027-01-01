@@ -9,16 +9,6 @@ namespace vp {
 namespace pe {
 namespace d3d12 {
 
-// Static HUD tile cache & diag hooks defined in d3d12_hud.cpp / d3d12_suit.cpp
-void hud_invalidate_tile_cache();
-void hud_invalidate_tile(uint32_t tile_idx);
-void hud_get_stats(uint32_t& out_quads, uint32_t& out_tris,
-                   uint32_t& out_hits, uint32_t& out_misses,
-                   uint32_t& out_qgen_px, uint32_t& out_tri_px);
-bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_workers, bool& out_nonempty);
-void hud_tile_commit_cache(uint32_t tile_idx, bool nonempty);
-float suit_get_sun_w();
-
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -45,6 +35,7 @@ uint64_t g_job_gen = 0;
 uint32_t g_stop_workers = 0;
 uint32_t g_busy = 0;
 uint32_t g_bar1 = 0;
+uint32_t g_bar1_rel = 0;
 uint32_t g_bar2 = 0;
 uint32_t g_bar2_rel = 0;
 uint32_t g_next_tile = 0;
@@ -93,25 +84,38 @@ struct PerfWindow {
     uint32_t hud_misses;
     uint32_t hud_qgen_px;
     uint32_t hud_tri_px;
+    uint32_t empty_presents;
+    uint32_t acquire_fails;
+    uint32_t summary_count;
 };
 PerfWindow g_perf{};
 LastFramePerf g_last_perf{};
+bool g_logged_shader_summary = false;
 
 inline uint64_t rdtsc_now() {
     return __builtin_ia32_rdtsc();
 }
 
-// Anti-convoy yielding barrier: 32 fast pauses (~0.3 us when all cores active),
-// then yields via host_os_usleep(50) if GTA VI preempts a worker!
-inline void atomic_barrier(uint32_t& counter, uint32_t nworkers) {
-    if (nworkers <= 1u) return;
-    __atomic_add_fetch(&counter, 1u, __ATOMIC_ACQ_REL);
-    uint32_t spins = 0;
-    while (__atomic_load_n(&counter, __ATOMIC_ACQUIRE) < nworkers) {
-        if (++spins < 512u) {
-            __builtin_ia32_pause();
-        } else {
-            host_os_usleep(50u);
+// Phase A barrier: last arriver commits the parallel Onion RAM depth snapshot before releasing peers!
+inline void atomic_barrier_and_commit(uint32_t& counter, uint32_t& rel_flag,
+                                      uint32_t nworkers, bool is_main_overlay) {
+    if (nworkers <= 1u) {
+        if (is_main_overlay) host_scene_depth_commit_snapshot();
+        g_frame_t_bar1 = rdtsc_now();
+        return;
+    }
+    if (__atomic_add_fetch(&counter, 1u, __ATOMIC_ACQ_REL) == nworkers) {
+        if (is_main_overlay) host_scene_depth_commit_snapshot();
+        g_frame_t_bar1 = rdtsc_now();
+        __atomic_store_n(&rel_flag, 1u, __ATOMIC_RELEASE);
+    } else {
+        uint32_t spins = 0;
+        while (__atomic_load_n(&rel_flag, __ATOMIC_ACQUIRE) == 0u) {
+            if (++spins < 512u) {
+                __builtin_ia32_pause();
+            } else {
+                host_os_usleep(50u);
+            }
         }
     }
 }
@@ -224,10 +228,13 @@ void run_frame_lane(uint32_t wid, uint32_t nworkers) {
     const bool is_fp16 = (pkt.output_rt && pkt.output_rt->desc.format == kFmtR16G16B16A16Float &&
                           !pkt.composite.active);
 
-    // Phase A: Parallel SSE4.1 suit vertex skinning + projection
+    // Phase A: Freeze PS5 Garlic depth_pyramid into cached Onion RAM FIRST (~0.15ms parallel),
+    // then run dynamic work-stealing SSE4.1 suit vertex skinning + projection!
+    if (pkt.is_main_overlay) {
+        host_scene_depth_snapshot_slice(wid, nworkers);
+    }
     suit_run_skin_worker(pkt, wid, nworkers);
-    atomic_barrier(g_bar1, nworkers);
-    if (wid == 0u) g_frame_t_bar1 = rdtsc_now();
+    atomic_barrier_and_commit(g_bar1, g_bar1_rel, nworkers, pkt.is_main_overlay);
 
     // Phase B: Parallel 128x128 self-shadow + suit near-clip/tile binning + HUD tile binning
     suit_run_bin_worker(pkt, wid, nworkers);
@@ -375,6 +382,8 @@ void run_frame_lane(uint32_t wid, uint32_t nworkers) {
             } else if (g_active_is_async && g_had_overlay_pixels && ++g_empty_presents < kEmptyFramesBeforeHide) {
                 // Transient empty Present: keep previous suit/HUD rock-solid on screen (ZERO flicker!)
                 // Force full tile resync on next real frame so cancelled clear_tile tracking never ghosts.
+                audit_empty_present();
+                __atomic_fetch_add(&g_perf.empty_presents, 1u, __ATOMIC_RELAXED);
                 host_d3d_overlay_cancel(overlay_slot);
                 hud_invalidate_tile_cache();
                 memset(g_prev_tile_nonempty, 1, total_tiles);
@@ -515,7 +524,11 @@ void dispatch_active_packet(bool wait_for_done) {
         }
         // On PS5 async overlay, if no ring slot is free yet (GPU still resting slots),
         // bail immediately instead of burning 4 cores for an unpresentable frame!
-        if (!wait_for_done && overlay_slot < 0) return;
+        if (!wait_for_done && overlay_slot < 0) {
+            audit_acquire_fail();
+            __atomic_fetch_add(&g_perf.acquire_fails, 1u, __ATOMIC_RELAXED);
+            return;
+        }
     }
 
     const bool write_rt = !(!wait_for_done && pkt.is_main_overlay && overlay_slot >= 0);
@@ -536,9 +549,10 @@ void dispatch_active_packet(bool wait_for_done) {
         return;
     }
 
-    // Acquire GTA VI's live PS5 scene depth surface on caller thread (workers read lock-free)
+    // Acquire GTA VI's live PS5 scene depth + live HDR scene color/IBL on caller thread (0.00ms GPU copy!)
     if (pkt.is_main_overlay) {
         host_scene_depth_begin_frame();
+        host_scene_env_begin_frame();
     }
 
     // Prepare single-threaded storage sizing & deduplication on caller thread (zero malloc in workers!)
@@ -552,6 +566,7 @@ void dispatch_active_packet(bool wait_for_done) {
     g_active_is_async = !wait_for_done;
     g_active_write_rt = write_rt;
     __atomic_store_n(&g_bar1, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bar1_rel, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bar2, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bar2_rel, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_next_tile, 0u, __ATOMIC_RELAXED);
@@ -588,6 +603,7 @@ void d3d12_run() {
         g_d3d12_running = false;
         return;
     }
+    d3d12_audit_probe_config();
     logf("[pe] d3d12: presente activo (tile-binned async 1080p)");
     do {
         if (host_in_pause()) {
@@ -639,6 +655,7 @@ void present_execute_sync(FramePacket& pkt) {
 }
 
 VP_MS int32_t sc_present(SwapChain* self, uint32_t, uint32_t) {
+    audit_com_impl();
     if (!self) return kOk;
     const uint32_t slot = self->back_idx % kBackBuffers;
     self->back_idx ^= 1u;
@@ -678,6 +695,8 @@ VP_MS int32_t sc_present(SwapChain* self, uint32_t, uint32_t) {
     }
     if (self->is_main && g_async_present) {
         if (!stg.has_draws() && !stg.has_nonzero_clear()) {
+            audit_empty_present();
+            g_perf.empty_presents++;
             if (g_had_overlay_pixels && ++g_empty_presents >= kEmptyFramesBeforeHide) {
                 hide_overlay_now();
             }
@@ -718,23 +737,55 @@ VP_MS int32_t sc_present(SwapChain* self, uint32_t, uint32_t) {
             const double avg_suit = (static_cast<double>(g_perf.suit_ticks)   * ms_per_tick) / cf;
             const double avg_hud  = (static_cast<double>(g_perf.hud_ticks)    * ms_per_tick) / cf;
             const double avg_bc7  = (static_cast<double>(g_perf.bc7_ticks)    * ms_per_tick) / cf;
-            char zdiag[160]{};
-            host_scene_depth_diag(zdiag, sizeof(zdiag));
-            logf("[pe] d3d12: %ux%u frames=%u worker=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) submit=%.2fms suit_draws=%u hud_draws=%u sun_w=%.2f hq=%u ht=%u hhit=%u hmiss=%u qgen=%u tpx=%u workers=%u z=[%s]",
+            char z_aud[216]{};
+            host_scene_depth_audit(z_aud, sizeof(z_aud));
+            SuitAuditSnap s_aud{};
+            HudAuditSnap h_aud{};
+            suit_get_audit_snap(s_aud);
+            hud_get_audit_snap(h_aud);
+
+            const uint32_t c_div = g_perf.completed_frames ? g_perf.completed_frames : 1u;
+            logf("[pe] d3d12: %ux%u frames=%u worker=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) submit=%.2fms suit=%u hud=%u sun=%.2f hq=%u ht=%u hhit=%u hmiss=%u qgen=%u tpx=%u w=%u",
                  g_main_swapchain.width, g_main_swapchain.height, g_perf.frames,
                  avg_wrk, avg_skin, avg_bin, avg_suit, avg_hud, avg_bc7,
-                 avg_sub, g_perf.suit_draws, g_perf.hud_draws, suit_get_sun_w(),
-                 g_perf.hud_quads / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 g_perf.hud_tris / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 g_perf.hud_hits / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 g_perf.hud_misses / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 g_perf.hud_qgen_px / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 g_perf.hud_tri_px / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 __atomic_load_n(&g_num_workers, __ATOMIC_RELAXED),
-                 zdiag);
+                 avg_sub, g_perf.suit_draws, g_perf.hud_draws, s_aud.sun_w,
+                 g_perf.hud_quads / c_div,
+                 g_perf.hud_tris / c_div,
+                 g_perf.hud_hits / c_div,
+                 g_perf.hud_misses / c_div,
+                 g_perf.hud_qgen_px / c_div,
+                 g_perf.hud_tri_px / c_div,
+                 __atomic_load_n(&g_num_workers, __ATOMIC_RELAXED));
+
+            // Split non-truncated depth, tolerance, live HDR env, and coverage/FX lines (every line <230B!)
+            logf("[pe] d3d12-z: %s", z_aud);
+            char line[240]{};
+            audit_format_depth_line(s_aud, nullptr, g_perf.empty_presents, g_perf.acquire_fails, line, sizeof(line));
+            logf("%s", line);
+
+            const uint32_t s_cnt = g_perf.summary_count + 1u;
+            if (d3d12_get_audit_verbose() || !g_logged_shader_summary || (s_cnt % 3u == 1u)) {
+                char e_aud[216]{};
+                host_scene_env_audit(e_aud, sizeof(e_aud));
+                logf("[pe] d3d12-env: %s", e_aud);
+                audit_format_coverage_line(s_aud, h_aud, line, sizeof(line));
+                logf("%s", line);
+                if (g_perf.suit_draws > 0u || g_perf.hud_draws > 0u) {
+                    audit_format_vfx_hud_line(s_aud, h_aud, line, sizeof(line));
+                    logf("%s", line);
+                }
+                if ((!g_logged_shader_summary && (g_perf.suit_draws > 0u || g_perf.hud_draws > 0u)) ||
+                    d3d12_get_audit_verbose()) {
+                    audit_format_shader_line(line, sizeof(line));
+                    logf("%s", line);
+                    if (g_perf.suit_draws > 0u && g_perf.hud_draws > 0u) g_logged_shader_summary = true;
+                }
+            }
+
             g_perf = {};
             g_perf.start_ms = now_ms;
             g_perf.start_tsc = now_tsc;
+            g_perf.summary_count = s_cnt;
         }
     }
     return kOk;

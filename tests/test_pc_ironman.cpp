@@ -98,6 +98,13 @@ int g_keep_anim_uninstall_calls = 0;
 WorldKeepAnimDiag g_mock_keep_anim_diag{};
 int g_flight_end_calls = 0;
 uint64_t g_last_flight_end_ent = 0;
+int g_flight_step_calls = 0;
+bool g_last_flight_step_in_air = false;
+int g_set_orientation_calls = 0;
+bool g_mock_set_orientation_available = true;
+bool g_sim_in_air = false;
+float g_sim_hag = 0.0f;
+bool g_sim_coords_resets_upright_and_air = false;
 bool g_sim_engine_clears_comp6_each_tick = false;
 uint64_t (*g_mock_get_attach)(uint32_t) = nullptr;
 uint64_t (*g_mock_get_subents)(uint32_t) = nullptr;
@@ -133,10 +140,17 @@ float g_screen_h = 1080.0f;
 int g_set_coords_calls = 0;
 int g_set_vel_calls = 0;
 int g_set_angvel_calls = 0;
+int g_set_heading_calls = 0;
+int g_set_rot_calls = 0;
 int g_set_gravity_calls = 0;
 int g_last_gravity = -1;
 float g_last_set_coords[3] = {};
 float g_last_set_vel[3] = {};
+float g_last_set_angvel[3] = {};
+float g_last_set_heading = 0.0f;
+float g_last_set_rot[3] = {};
+int g_last_set_rot_order = -1;
+int g_last_set_rot_p5 = -1;
 bool g_sim_engine_integrates_vel = false;
 int g_both_coords_and_vel_same_tick = 0;
 int g_tick_set_coords = 0;
@@ -176,6 +190,12 @@ alignas(16) float g_hook_ctrl_angvel_cmd[4] = {};
 int g_hook_ctrl_calls = 0;
 int g_hook_ctrl_set_fly = 0;
 int g_hook_frame_calls = 0;
+int g_hook_integ_calls = 0;
+int g_hook_integ_has_mat = 0;
+int g_hook_integ_set_vel = 0;
+alignas(16) float g_hook_integ_mat_cmd[12] = {};
+alignas(16) float g_hook_integ_linvel_cmd[4] = {};
+alignas(16) float g_hook_integ_angvel_cmd[4] = {};
 }
 
 void reset_mock_world() {
@@ -224,6 +244,13 @@ void reset_mock_world() {
     g_mock_keep_anim_diag = {};
     g_flight_end_calls = 0;
     g_last_flight_end_ent = 0;
+    g_flight_step_calls = 0;
+    g_last_flight_step_in_air = false;
+    g_set_orientation_calls = 0;
+    g_mock_set_orientation_available = true;
+    g_sim_in_air = false;
+    g_sim_hag = 0.0f;
+    g_sim_coords_resets_upright_and_air = false;
     g_sim_engine_clears_comp6_each_tick = false;
     g_mock_get_attach = nullptr;
     g_mock_get_subents = nullptr;
@@ -243,8 +270,15 @@ void reset_mock_world() {
     g_set_coords_calls = 0;
     g_set_vel_calls = 0;
     g_set_angvel_calls = 0;
+    g_set_heading_calls = 0;
+    g_set_rot_calls = 0;
     g_set_gravity_calls = 0;
     g_last_gravity = -1;
+    std::memset(g_last_set_angvel, 0, sizeof(g_last_set_angvel));
+    g_last_set_heading = 0.0f;
+    std::memset(g_last_set_rot, 0, sizeof(g_last_set_rot));
+    g_last_set_rot_order = -1;
+    g_last_set_rot_p5 = -1;
     g_sim_engine_integrates_vel = false;
     g_both_coords_and_vel_same_tick = 0;
     g_tick_set_coords = 0;
@@ -260,9 +294,15 @@ void reset_mock_world() {
     g_hook_ctrl_calls = 0;
     g_hook_ctrl_set_fly = 0;
     g_hook_frame_calls = 0;
+    g_hook_integ_calls = 0;
+    g_hook_integ_has_mat = 0;
+    g_hook_integ_set_vel = 0;
     std::memset(g_hook_ctrl_vel_in, 0, sizeof(g_hook_ctrl_vel_in));
     std::memset(g_hook_ctrl_vel_cmd, 0, sizeof(g_hook_ctrl_vel_cmd));
     std::memset(g_hook_ctrl_angvel_cmd, 0, sizeof(g_hook_ctrl_angvel_cmd));
+    std::memset(g_hook_integ_mat_cmd, 0, sizeof(g_hook_integ_mat_cmd));
+    std::memset(g_hook_integ_linvel_cmd, 0, sizeof(g_hook_integ_linvel_cmd));
+    std::memset(g_hook_integ_angvel_cmd, 0, sizeof(g_hook_integ_angvel_cmd));
 }
 
 // Reset the fake PC image patch sites to their original unpatched bytes.
@@ -333,6 +373,52 @@ __asm__(
     "  ret\n"
 );
 
+// Real x86-64 hook stub matching VIronMan's kPcIronIntegrator (0x44470E0) ABI:
+// Input: rcx = body (loads body+0xD0 -> xmm7, body+0xE0 -> xmm15)
+// When g_hook_integ_has_mat != 0, writes 3x3 rows (Right, Fwd, Up) into [rsp+0x20/0x30/0x40]!
+extern "C" void mock_integ_stub();
+__asm__(
+    ".text\n"
+    ".globl mock_integ_stub\n"
+    "mock_integ_stub:\n"
+    "  addl $1, g_hook_integ_calls(%rip)\n"
+    "  movups 0xd0(%rcx), %xmm7\n"
+    "  movups 0xe0(%rcx), %xmm15\n"
+    "  movl g_hook_integ_set_vel(%rip), %eax\n"
+    "  test %eax, %eax\n"
+    "  jz 1f\n"
+    "  movaps g_hook_integ_linvel_cmd(%rip), %xmm7\n"
+    "  movaps g_hook_integ_angvel_cmd(%rip), %xmm15\n"
+    "1:\n"
+    "  movl g_hook_integ_has_mat(%rip), %eax\n"
+    "  test %eax, %eax\n"
+    "  jz 2f\n"
+    "  movaps g_hook_integ_mat_cmd(%rip), %xmm0\n"
+    "  movaps %xmm0, 0x20(%rsp)\n"
+    "  movaps g_hook_integ_mat_cmd+16(%rip), %xmm0\n"
+    "  movaps %xmm0, 0x30(%rsp)\n"
+    "  movaps g_hook_integ_mat_cmd+32(%rip), %xmm0\n"
+    "  movaps %xmm0, 0x40(%rsp)\n"
+    "2:\n"
+    "  ret\n"
+);
+
+// Exact PS5 0x4935290 order=2 (YXZ) Euler radians -> 3x3 basis (Right, Forward, Up)
+void ps5_euler_order2_to_basis(const float rot_rad[3], float right[3], float fwd[3], float up[3]) {
+    const float cx = std::cos(rot_rad[0]), sx = std::sin(rot_rad[0]);
+    const float cy = std::cos(rot_rad[1]), sy = std::sin(rot_rad[1]);
+    const float cz = std::cos(rot_rad[2]), sz = std::sin(rot_rad[2]);
+    right[0] =  cy * cz - sx * sy * sz;
+    right[1] =  cy * sz + sx * sy * cz;
+    right[2] = -cx * sy;
+    fwd[0]   = -cx * sz;
+    fwd[1]   =  cx * cz;
+    fwd[2]   =  sx;
+    up[0]    =  sy * cz + sx * cy * sz;
+    up[1]    =  sy * sz - sx * cy * cz;
+    up[2]    =  cx * cy;
+}
+
 VP_MS void mock_frame_stub() {
     g_hook_frame_calls++;
 }
@@ -395,6 +481,16 @@ uint64_t* nativeCall() {
         std::memcpy(&g_last_set_coords[0], &g_native_args[2], 8);
         std::memcpy(&g_last_set_coords[2], &g_native_args[3], 4);
         std::memcpy(g_ped_coords, g_last_set_coords, 12);
+        g_real_player.place[12] = g_last_set_coords[0];
+        g_real_player.place[13] = g_last_set_coords[1];
+        g_real_player.place[14] = g_last_set_coords[2];
+        if (g_sim_coords_resets_upright_and_air) {
+            // Match PS5 0x3493af0: clears IS_IN_AIR and writes flat upright matrix from stale heading!
+            g_sim_in_air = false;
+            g_real_player.place[0] = 1.0f; g_real_player.place[1] = 0.0f; g_real_player.place[2] = 0.0f;
+            g_real_player.place[4] = 0.0f; g_real_player.place[5] = 1.0f; g_real_player.place[6] = 0.0f;
+            g_real_player.place[8] = 0.0f; g_real_player.place[9] = 0.0f; g_real_player.place[10] = 1.0f;
+        }
         break;
     case 0x91692E90E3664484ull: // SET_ENTITY_VELOCITY
         g_set_vel_calls++;
@@ -405,6 +501,41 @@ uint64_t* nativeCall() {
         break;
     case 0x6C024422F1CAC1EAull: // SET_ENTITY_ANGULAR_VELOCITY
         g_set_angvel_calls++;
+        std::memcpy(&g_last_set_angvel[0], &g_native_args[2], 8);
+        std::memcpy(&g_last_set_angvel[2], &g_native_args[3], 4);
+        break;
+    case 0xBA3B9AE430D463F9ull: { // SET_ENTITY_HEADING (radians!)
+        g_set_heading_calls++;
+        float h = 0.0f;
+        std::memcpy(&h, &g_native_args[2], 4);
+        g_last_set_heading = h;
+        // Match PS5 0x39e4150: sets upright matrix from heading_rad (preserving W lanes and pos)
+        const float ch = std::cos(h), sh = std::sin(h);
+        g_real_player.place[0] = ch;  g_real_player.place[1] = sh;  g_real_player.place[2] = 0.0f;
+        g_real_player.place[4] = -sh; g_real_player.place[5] = ch;  g_real_player.place[6] = 0.0f;
+        g_real_player.place[8] = 0.0f; g_real_player.place[9] = 0.0f; g_real_player.place[10] = 1.0f;
+        break;
+    }
+    case 0x0121BBE16337CEB2ull: { // SET_ENTITY_ROTATION (radians, order, p5)
+        g_set_rot_calls++;
+        std::memcpy(&g_last_set_rot[0], &g_native_args[2], 8);
+        std::memcpy(&g_last_set_rot[2], &g_native_args[3], 4);
+        g_last_set_rot_order = static_cast<int>(g_native_args[4]);
+        g_last_set_rot_p5 = static_cast<int>(g_native_args[5]);
+        if (g_last_set_rot_order == 2) {
+            float r[3], f[3], u[3];
+            ps5_euler_order2_to_basis(g_last_set_rot, r, f, u);
+            std::memcpy(&g_real_player.place[0], r, 12);
+            std::memcpy(&g_real_player.place[4], f, 12);
+            std::memcpy(&g_real_player.place[8], u, 12);
+        }
+        break;
+    }
+    case 0xB68DFF497791C813ull: // IS_ENTITY_IN_AIR
+        ret[0] = g_sim_in_air ? 1ull : 0ull;
+        break;
+    case 0x5F709C16F2C4A451ull: // GET_ENTITY_HEIGHT_ABOVE_GROUND
+        std::memcpy(ret, &g_sim_hag, 4);
         break;
     case 0x5EF7C058F31248D7ull: // SET_ENTITY_HAS_GRAVITY
         g_set_gravity_calls++;
@@ -526,11 +657,27 @@ WorldKeepAnimDiag world_ped_keep_anim_diag() {
     return g_mock_keep_anim_diag;
 }
 
-bool world_ped_flight_step(uint64_t, const float[4], bool) { return true; }
+bool world_ped_flight_step(uint64_t, const float[4], bool set_in_air) {
+    g_flight_step_calls++;
+    g_last_flight_step_in_air = set_in_air;
+    if (set_in_air) g_sim_in_air = true;
+    return true;
+}
 
 void world_ped_flight_end(uint64_t real_entity) {
     g_flight_end_calls++;
     g_last_flight_end_ent = real_entity;
+}
+
+bool world_entity_set_orientation(uint64_t real_entity, const float right[4], const float fwd[4], const float up[4]) {
+    if (!g_mock_set_orientation_available) return false;
+    if (!world_valid_ptr(real_entity) || !world_valid_orthonormal_basis(right, fwd, up)) return false;
+    g_set_orientation_calls++;
+    auto* const ent = reinterpret_cast<FakeRealEntity*>(real_entity);
+    ent->place[0] = right[0]; ent->place[1] = right[1]; ent->place[2] = right[2];
+    ent->place[4] = fwd[0];   ent->place[5] = fwd[1];   ent->place[6] = fwd[2];
+    ent->place[8] = up[0];    ent->place[9] = up[1];    ent->place[10] = up[2];
+    return true;
 }
 
 uint64_t world_ui_mgr() { return 0; }
@@ -2109,6 +2256,314 @@ void test_vis_clear_task_hook_zero_gap_frame_circle() {
     T_EQ(state.vis_clear_inflight, 0u);
 }
 
+// ---------------------------------------------------------------------------
+// Test 17: pc_ironman_call_integrator captures 3x3 matrix + orthonormal validation + YXZ round-trip
+// ---------------------------------------------------------------------------
+void test_integrator_captures_3x3_matrix_and_validates_basis() {
+    reset_mock_world();
+    reset_patch_sites();
+
+    alignas(16) uint8_t fake_body[0x200]{};
+    const float lin_in[4] = {10.0f, -20.0f, 5.0f, 0.0f};
+    const float ang_in[4] = {0.1f, -0.2f, 0.3f, 0.0f};
+    std::memcpy(fake_body + 0xD0, lin_in, 16);
+    std::memcpy(fake_body + 0xE0, ang_in, 16);
+
+    // 1. When [shared+0x68] == null (g_hook_integ_has_mat == 0), mat_out MUST remain all zeros & rejected
+    IronIntegCall ic = {};
+    ic.site = reinterpret_cast<uint64_t>(&mock_integ_stub);
+    ic.body = reinterpret_cast<uint64_t>(fake_body);
+    pc_ironman_call_integrator(&ic);
+    T_EQ(g_hook_integ_calls, 1);
+    T_NEAR(ic.linvel_out[0], 10.0f, 1e-5f);
+    T_NEAR(ic.angvel_out[2], 0.3f, 1e-5f);
+    float r[4] = {}, f[4] = {}, u[4] = {};
+    T_CHECK(!pc_ironman_extract_basis(ic.mat_out, r, f, u));
+
+    // 2. When VIronMan publishes a pitched+banked+yawed 3x3 basis, pc_ironman_call_integrator MUST capture all 3 rows!
+    constexpr float kDeg = 3.14159265358979323846f / 180.0f;
+    const float euler_in[3] = {72.0f * kDeg, -28.0f * kDeg, 99.0f * kDeg}; // steep climb, left bank, flying West-SW
+    float er[3], ef[3], eu[3];
+    ps5_euler_order2_to_basis(euler_in, er, ef, eu);
+
+    g_hook_integ_has_mat = 1;
+    std::memcpy(&g_hook_integ_mat_cmd[0], er, 12); g_hook_integ_mat_cmd[3] = 0.0f;
+    std::memcpy(&g_hook_integ_mat_cmd[4], ef, 12); g_hook_integ_mat_cmd[7] = 0.0f;
+    std::memcpy(&g_hook_integ_mat_cmd[8], eu, 12); g_hook_integ_mat_cmd[11] = 0.0f;
+
+    ic = {};
+    ic.site = reinterpret_cast<uint64_t>(&mock_integ_stub);
+    ic.body = reinterpret_cast<uint64_t>(fake_body);
+    pc_ironman_call_integrator(&ic);
+    T_EQ(g_hook_integ_calls, 2);
+    T_CHECK(pc_ironman_extract_basis(ic.mat_out, r, f, u));
+    for (int k = 0; k < 3; k++) {
+        T_NEAR(r[k], er[k], 1e-5f);
+        T_NEAR(f[k], ef[k], 1e-5f);
+        T_NEAR(u[k], eu[k], 1e-5f);
+    }
+
+    // 3. Verify Euler order=2 inverse round-trip across normal flight AND vertical gimbal lock (+90/-90 deg)
+    const float cases[][3] = {
+        { 0.0f,         0.0f,         0.0f},
+        { 72.0f * kDeg, -28.0f * kDeg, 99.0f * kDeg},
+        {-65.0f * kDeg,  42.0f * kDeg, -145.0f * kDeg},
+        { 90.0f * kDeg,  0.0f,         123.0f * kDeg}, // vertical climb gimbal lock
+        {-90.0f * kDeg,  0.0f,         -67.0f * kDeg}, // vertical dive gimbal lock
+    };
+    for (const auto& c : cases) {
+        float cr[3], cf[3], cu[3];
+        ps5_euler_order2_to_basis(c, cr, cf, cu);
+        const float r4[4] = {cr[0], cr[1], cr[2], 0.0f};
+        const float f4[4] = {cf[0], cf[1], cf[2], 0.0f};
+        const float u4[4] = {cu[0], cu[1], cu[2], 0.0f};
+        float eout[4] = {};
+        pc_ironman_basis_to_euler_yxz(r4, f4, u4, eout);
+        float rr[3], rf[3], ru[3];
+        ps5_euler_order2_to_basis(eout, rr, rf, ru);
+        for (int k = 0; k < 3; k++) {
+            T_NEAR(rr[k], cr[k], 1e-4f);
+            T_NEAR(rf[k], cf[k], 1e-4f);
+            T_NEAR(ru[k], cu[k], 1e-4f);
+        }
+        // Gimbal-safe yaw matches c[2] even at +-90 deg pitch!
+        const float yaw = pc_ironman_basis_yaw(r4, f4);
+        T_NEAR(std::sin(yaw), std::sin(c[2]), 1e-4f);
+        T_NEAR(std::cos(yaw), std::cos(c[2]), 1e-4f);
+    }
+
+    // 4. Reject degenerate / NaN / left-handed reflection matrices
+    float bad_lh[12] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+         0.0f, 1.0f, 0.0f, 0.0f,
+         0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    T_CHECK(!pc_ironman_extract_basis(bad_lh, r, f, u));
+    float bad_nan[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, std::nanf(""), 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    T_CHECK(!pc_ironman_extract_basis(bad_nan, r, f, u));
+    float bad_non_ortho[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.8f, 0.6f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    T_CHECK(!pc_ironman_extract_basis(bad_non_ortho, r, f, u));
+}
+
+// ---------------------------------------------------------------------------
+// Test 18: world_entity_apply_orientation preserves W lanes & packed sector + vfn guard
+// ---------------------------------------------------------------------------
+void test_world_entity_apply_orientation_preserves_sector_and_w_lanes() {
+    reset_mock_world();
+
+    struct alignas(16) FakeVtableEntity {
+        uint64_t vtable;
+        uint8_t  pad08[0x38];
+        float    place[16];
+    };
+    static_assert(offsetof(FakeVtableEntity, place) == 0x40, "FakeVtableEntity layout");
+
+    constexpr uint64_t kExpectedSetMatrix = 0x0000000000559AE0ull;
+    uint64_t fake_vtable[0x40]{};
+    fake_vtable[kEntitySetMatrixVoff / 8] = kExpectedSetMatrix;
+
+    FakeVtableEntity ent{};
+    ent.vtable = reinterpret_cast<uint64_t>(fake_vtable);
+    // Seed poisoned W lanes (+0x4C, +0x5C, +0x6C) and packed int16 sector in +0x7C
+    const uint32_t kPackedSector = 0xFFFE0003u;
+    ent.place[0] = 1.0f; ent.place[3] = 0.25f;
+    ent.place[5] = 1.0f; ent.place[7] = 0.95f;
+    ent.place[10] = 1.0f; ent.place[11] = -0.45f;
+    ent.place[12] = 42.5f; ent.place[13] = -18.25f; ent.place[14] = 120.0f;
+    std::memcpy(&ent.place[15], &kPackedSector, 4);
+
+    // 90-degree pitch straight up (Right = East (0,1,0)? No: yaw=0 -> Right=(1,0,0), Fwd=(0,0,1), Up=(0,-1,0))
+    const float right[4] = {1.0f, 0.0f,  0.0f, 99.0f};
+    const float fwd[4]   = {0.0f, 0.0f,  1.0f, 99.0f};
+    const float up[4]    = {0.0f, -1.0f, 0.0f, 99.0f};
+
+    uint64_t called_vfn = 0;
+    uint64_t called_ent = 0;
+    float captured_mat[16]{};
+    int calls = 0;
+
+    auto mock_call = [&](uint64_t vfn, uint64_t e, const float mat[16]) {
+        calls++;
+        called_vfn = vfn;
+        called_ent = e;
+        std::memcpy(captured_mat, mat, sizeof(captured_mat));
+    };
+
+    const uint64_t ent_va = reinterpret_cast<uint64_t>(&ent);
+    T_CHECK(world_entity_apply_orientation(ent_va, right, fwd, up, kExpectedSetMatrix, mock_call));
+    T_EQ(calls, 1);
+    T_EQ(called_vfn, kExpectedSetMatrix);
+    T_EQ(called_ent, ent_va);
+    // xyz replaced
+    T_NEAR(captured_mat[0], 1.0f, 1e-6f); T_NEAR(captured_mat[1], 0.0f, 1e-6f); T_NEAR(captured_mat[2], 0.0f, 1e-6f);
+    T_NEAR(captured_mat[4], 0.0f, 1e-6f); T_NEAR(captured_mat[5], 0.0f, 1e-6f); T_NEAR(captured_mat[6], 1.0f, 1e-6f);
+    T_NEAR(captured_mat[8], 0.0f, 1e-6f); T_NEAR(captured_mat[9], -1.0f, 1e-6f); T_NEAR(captured_mat[10], 0.0f, 1e-6f);
+    // W lanes and row 3 (pos + packed sector) strictly preserved!
+    T_NEAR(captured_mat[3], 0.25f, 1e-6f);
+    T_NEAR(captured_mat[7], 0.95f, 1e-6f);
+    T_NEAR(captured_mat[11], -0.45f, 1e-6f);
+    T_NEAR(captured_mat[12], 42.5f, 1e-6f);
+    T_NEAR(captured_mat[13], -18.25f, 1e-6f);
+    T_NEAR(captured_mat[14], 120.0f, 1e-6f);
+    uint32_t out_sector = 0;
+    std::memcpy(&out_sector, &captured_mat[15], 4);
+    T_EQ(out_sector, kPackedSector);
+
+    // Vtable mismatch rejected cleanly (version safety!)
+    fake_vtable[kEntitySetMatrixVoff / 8] = 0x0000000000600000ull;
+    T_CHECK(!world_entity_apply_orientation(ent_va, right, fwd, up, kExpectedSetMatrix, mock_call));
+    T_EQ(calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Test 19: End-to-end flight orientation, kinematic IS_IN_AIR retention, and upright landing
+// ---------------------------------------------------------------------------
+void test_flight_orientation_kinematic_air_and_upright_landing() {
+    reset_mock_world();
+    reset_patch_sites();
+
+    const uint64_t img = reinterpret_cast<uint64_t>(g_fake_image);
+    pc_world_install(img);
+    pc_ironman_install(img);
+    patch_site_to_fn(kPcIronController, reinterpret_cast<const void*>(&mock_ctrl_stub), kPcSpare + 0x100u);
+    patch_site_to_fn(kPcIronIntegrator, reinterpret_cast<const void*>(&mock_integ_stub), kPcSpare + 0x200u);
+
+    // Simulate flying West (~261 deg = +1.414 rad) pitched forward 75 deg (body-up z ~ 0.26) & banked 20 deg!
+    constexpr float kDeg = 3.14159265358979323846f / 180.0f;
+    const float fly_euler[3] = {-75.0f * kDeg, 20.0f * kDeg, 81.0f * kDeg};
+    float er[3], ef[3], eu[3];
+    ps5_euler_order2_to_basis(fly_euler, er, ef, eu);
+
+    g_hook_ctrl_set_fly = 1;
+    g_hook_ctrl_vel_cmd[0] = -110.0f;
+    g_hook_ctrl_vel_cmd[1] = 17.0f;
+    g_hook_ctrl_vel_cmd[2] = 0.0f;
+    g_hook_integ_has_mat = 1;
+    std::memcpy(&g_hook_integ_mat_cmd[0], er, 12);
+    std::memcpy(&g_hook_integ_mat_cmd[4], ef, 12);
+    std::memcpy(&g_hook_integ_mat_cmd[8], eu, 12);
+
+    // Do NOT integrate velocity automatically -> triggers kinematic_mode after 2 resisted ticks!
+    // And simulate PS5 SET_ENTITY_COORDS_NO_OFFSET clearing IS_IN_AIR & resetting upright!
+    g_sim_engine_integrates_vel = false;
+    g_sim_coords_resets_upright_and_air = true;
+    g_sim_hag = 60.0f;
+
+    g_clock_steps_ms = {16, 16, 16, 16, 16, 16, 16};
+    g_yield_remaining = 6; // 7 flight ticks -> enters kinematic_mode & executes kinematic flight ticks!
+
+    pc_ironman_frame();
+    T_CHECK(g_script_main != nullptr);
+    g_script_main();
+
+    // Must have entered kinematic_mode (called SET_ENTITY_COORDS_NO_OFFSET)
+    T_GE(g_set_coords_calls, 2);
+    // world_ped_flight_step MUST have run AFTER SET_ENTITY_COORDS_NO_OFFSET -> IS_IN_AIR retained!
+    T_CHECK(g_sim_in_air);
+    T_CHECK(g_last_flight_step_in_air);
+    // SET_ENTITY_HEADING + world_entity_set_orientation MUST have run, NOT fallback SET_ENTITY_ROTATION
+    T_GE(g_set_heading_calls, 5);
+    T_GE(g_set_orientation_calls, 5);
+    T_EQ(g_set_rot_calls, 0);
+    // Angular velocity zeroed when full 3x3 orientation is applied
+    T_NEAR(g_last_set_angvel[0], 0.0f, 1e-6f);
+    T_NEAR(g_last_set_angvel[1], 0.0f, 1e-6f);
+    T_NEAR(g_last_set_angvel[2], 0.0f, 1e-6f);
+
+    // Real PS5 entity MUST hold exact pitched+banked 3D orientation (NOT flat upright 0,0,1!)
+    for (int k = 0; k < 3; k++) {
+        T_NEAR(g_real_player.place[0 + k], er[k], 1e-4f);
+        T_NEAR(g_real_player.place[4 + k], ef[k], 1e-4f);
+        T_NEAR(g_real_player.place[8 + k], eu[k], 1e-4f);
+    }
+    T_CHECK(g_real_player.place[10] < 0.35f); // pitched forward ~75 deg!
+    // Real PS5 scale W lanes untouched
+    T_NEAR(g_real_player.place[7], 0.95f, 1e-6f);
+    T_NEAR(g_real_player.place[11], -0.45f, 1e-6f);
+
+    // Mirror g_fake_body + 0x90 AND g_fake_ped + 0x40 MUST immediately match!
+    const uint64_t ped_addr = pc_world_player(nullptr);
+    float mirror_mat[16]{};
+    std::memcpy(mirror_mat, reinterpret_cast<const void*>(ped_addr + 0x40), sizeof(mirror_mat));
+    for (int k = 0; k < 3; k++) {
+        T_NEAR(mirror_mat[0 + k], er[k], 1e-4f);
+        T_NEAR(mirror_mat[4 + k], ef[k], 1e-4f);
+        T_NEAR(mirror_mat[8 + k], eu[k], 1e-4f);
+    }
+
+    // Now end flight (landing / unequip): MUST cleanly re-level upright (up_z == 1.0) preserving yaw!
+    g_hook_ctrl_set_fly = 0;
+    g_hook_integ_has_mat = 0;
+    g_clock_steps_ms = {16};
+    g_clock_step_idx = 0;
+    g_yield_remaining = 0;
+    g_script_main();
+
+    T_EQ(g_flight_end_calls, 1);
+    T_NEAR(g_real_player.place[8], 0.0f, 1e-5f);
+    T_NEAR(g_real_player.place[9], 0.0f, 1e-5f);
+    T_NEAR(g_real_player.place[10], 1.0f, 1e-5f); // cleanly re-leveled upright!
+    T_NEAR(std::sin(g_last_set_heading), std::sin(fly_euler[2]), 1e-3f);
+    T_NEAR(std::cos(g_last_set_heading), std::cos(fly_euler[2]), 1e-3f);
+    T_EQ(g_last_gravity, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Test 20: 01.002.001 fallback via native SET_ENTITY_ROTATION (order=2) when SetMatrix unavailable
+// ---------------------------------------------------------------------------
+void test_flight_orientation_01002001_set_rotation_fallback() {
+    reset_mock_world();
+    reset_patch_sites();
+
+    const uint64_t img = reinterpret_cast<uint64_t>(g_fake_image);
+    pc_world_install(img);
+    pc_ironman_install(img);
+    patch_site_to_fn(kPcIronController, reinterpret_cast<const void*>(&mock_ctrl_stub), kPcSpare + 0x100u);
+    patch_site_to_fn(kPcIronIntegrator, reinterpret_cast<const void*>(&mock_integ_stub), kPcSpare + 0x200u);
+
+    g_mock_set_orientation_available = false; // simulates 01.002.001 (VP_WORLD_ENTITY_SET_MATRIX == 0)
+
+    constexpr float kDeg = 3.14159265358979323846f / 180.0f;
+    const float fly_euler[3] = {55.0f * kDeg, -30.0f * kDeg, -110.0f * kDeg};
+    float er[3], ef[3], eu[3];
+    ps5_euler_order2_to_basis(fly_euler, er, ef, eu);
+
+    g_hook_ctrl_set_fly = 1;
+    g_hook_ctrl_vel_cmd[0] = 50.0f;
+    g_hook_ctrl_vel_cmd[1] = -20.0f;
+    g_hook_ctrl_vel_cmd[2] = 40.0f;
+    g_hook_integ_has_mat = 1;
+    std::memcpy(&g_hook_integ_mat_cmd[0], er, 12);
+    std::memcpy(&g_hook_integ_mat_cmd[4], ef, 12);
+    std::memcpy(&g_hook_integ_mat_cmd[8], eu, 12);
+    g_sim_engine_integrates_vel = true;
+
+    g_clock_steps_ms = {16, 16, 16};
+    g_yield_remaining = 2;
+
+    pc_ironman_frame();
+    T_CHECK(g_script_main != nullptr);
+    g_script_main();
+
+    T_EQ(g_set_orientation_calls, 0);
+    T_GE(g_set_rot_calls, 2);
+    T_EQ(g_last_set_rot_order, 2);
+    T_EQ(g_last_set_rot_p5, 0);
+    for (int k = 0; k < 3; k++) {
+        T_NEAR(g_real_player.place[0 + k], er[k], 1e-4f);
+        T_NEAR(g_real_player.place[4 + k], ef[k], 1e-4f);
+        T_NEAR(g_real_player.place[8 + k], eu[k], 1e-4f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2136,6 +2591,10 @@ int main() {
     T_RUN(test_anim_lod_comp_resolve_and_force);
     T_RUN(test_cb0_anim_lod_hook_full_vis_comp6_lod_pipeline);
     T_RUN(test_vis_clear_task_hook_zero_gap_frame_circle);
+    T_RUN(test_integrator_captures_3x3_matrix_and_validates_basis);
+    T_RUN(test_world_entity_apply_orientation_preserves_sector_and_w_lanes);
+    T_RUN(test_flight_orientation_kinematic_air_and_upright_landing);
+    T_RUN(test_flight_orientation_01002001_set_rotation_fallback);
 
     munmap(g_fake_image, kFakeImageSize);
     return vtest::summary("test_pc_ironman");

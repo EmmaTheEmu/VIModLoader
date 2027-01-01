@@ -431,6 +431,7 @@ enum class ShaderId : uint8_t {
     PsHud,              // shader_24
     VsHud,              // shader_25
     CsHudDepth,         // shader_26
+    Count
 };
 
 enum class PsoKind : uint8_t {
@@ -722,12 +723,15 @@ struct SparkDrawRecord {
     D3dRect scissor;
     uint32_t cb_idx;
     uint32_t bone_idx;
+    uint64_t vb_va;
+    uint32_t vb_size;
+    uint32_t vb_stride;
     uint32_t vert_count;
     uint32_t inst_count;
     uint32_t start_vert;
     uint32_t start_inst;
     uint32_t impact_count;
-    float impacts[kMaxImpacts * 16]; // 4 float4s per impact (pos, dir, age/scale, color)
+    float impacts[kMaxImpacts * 16]; // 4 float4s per impact (pos, prev_pos, norm/seed, vel/scale)
 };
 
 struct VfxDispatchRecord {
@@ -1071,6 +1075,84 @@ void reset_packet(FramePacket& pkt);
 void free_packet_buffers(FramePacket& pkt);
 void flush_pending_for_resource(Resource* r);
 
+// d3d12_audit.cpp — Mod-agnostic D3D12 COM / DXBC Shader / Render Parity Auditor
+// Compact summary counters are always cheap (~1 relaxed inc on cold/draw boundaries);
+// verbose per-call/per-draw trace logging is gated OFF by default (zero overhead).
+enum class AuditParity : uint8_t {
+    Exact = 0,
+    Approx,
+    Partial,
+    Skipped,
+    Unknown
+};
+
+enum class AuditStubId : uint8_t {
+    GenericOk = 0,
+    GenericVoid,
+    GenericNotImpl,
+    DxgiNotFound,
+    ClResourceBarrier,
+    ClSetDescHeaps,
+    ClClearUav,
+    ClResolveSubres,
+    ClExecIndirect,
+    ClBlendStencil,
+    ClQueryOrEvent,
+    ClOtherVoid,
+    ClOtherOk,
+    Count
+};
+
+struct SuitAuditSnap {
+    float sun_w;
+    float form_z;
+    float part_z;
+    float tol_m;
+    float live_env_luma;
+    uint8_t standalone_reactor;
+    uint8_t live_ibl;
+    uint8_t active_jets;
+    uint8_t veil_active;
+    uint8_t cone_active;
+    uint8_t sea_active;
+    uint8_t bloom_tiles;
+    uint8_t _pad;
+    uint16_t spark_quads;
+    float jet_r[4];
+    float jet_len[4];
+    uint32_t z_tested_px;
+    uint32_t z_culled_px;
+};
+
+struct HudAuditSnap {
+    uint32_t mode_fallback_px[9]; // 0=other, 1=beam, 2=sil, 3=crisp, 4=sdf_box, 5=sdf_glyph, 6=solid, 7=rad, 8=qglow
+    uint32_t q_pos_prims;
+    uint32_t q_pos_px;
+};
+
+void d3d12_set_audit_verbose(bool enabled);
+bool d3d12_get_audit_verbose();
+void d3d12_audit_probe_config();
+void d3d12_audit_reset();
+void audit_com_impl();
+void audit_com_stub(AuditStubId id);
+void audit_shader_created(ShaderId id, uint64_t hash);
+void audit_shader_used(const PipelineState* pso);
+void audit_copy_skipped_bb();
+void audit_empty_present();
+void audit_acquire_fail();
+void audit_get_com_counts(uint64_t& out_impl, uint64_t& out_stub, uint32_t& out_notimpl);
+uint64_t audit_get_shader_draws(ShaderId id);
+uint32_t audit_get_unknown_shaders();
+void audit_format_depth_line(const SuitAuditSnap& s, const char* zdiag,
+                             uint32_t empty_p, uint32_t acq_fail,
+                             char* out, size_t cap);
+void audit_format_coverage_line(const SuitAuditSnap& s, const HudAuditSnap& h,
+                                char* out, size_t cap);
+void audit_format_shader_line(char* out, size_t cap);
+void audit_format_vfx_hud_line(const SuitAuditSnap& s, const HudAuditSnap& h,
+                               char* out, size_t cap);
+
 // d3d12_suit.cpp
 struct SuitFrameState;
 bool suit_ensure_storage(uint32_t max_verts, uint32_t max_tris, uint32_t num_workers);
@@ -1082,6 +1164,8 @@ void suit_merge_shadows(uint32_t num_workers);
 bool suit_tile_has_work(uint32_t tile_idx, uint32_t num_workers);
 void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                       uint32_t num_workers, WorkerTileBuf& buf, bool write_rgba);
+float suit_get_sun_w();
+void suit_get_audit_snap(SuitAuditSnap& out);
 
 // d3d12_hud.cpp
 bool hud_ensure_storage(uint32_t max_quads, uint32_t num_workers);
@@ -1092,6 +1176,11 @@ bool hud_tile_has_work(uint32_t tile_idx, uint32_t num_workers);
 void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                      uint32_t num_workers, WorkerTileBuf& buf);
 void hud_invalidate_tile_cache();
+void hud_invalidate_tile(uint32_t tile_idx);
+void hud_get_stats(uint32_t& out_quads, uint32_t& out_tris,
+                   uint32_t& out_hits, uint32_t& out_misses,
+                   uint32_t& out_qgen_px, uint32_t& out_tri_px);
+void hud_get_audit_snap(HudAuditSnap& out);
 bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_workers, bool& out_nonempty);
 void hud_tile_commit_cache(uint32_t tile_idx, bool nonempty);
 

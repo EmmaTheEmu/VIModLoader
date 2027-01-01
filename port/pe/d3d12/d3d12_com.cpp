@@ -24,12 +24,12 @@ void* g_orig_resize1 = nullptr;
 
 namespace {
 
-VP_MS int32_t stub_ok() { return kOk; }
-VP_MS int32_t stub_notimpl() { return kNotImpl; }
-VP_MS int32_t stub_dxgi_not_found() { return kDxgiNotFound; }
-VP_MS uint32_t stub_zero_u32() { return 0; }
-VP_MS uint32_t stub_one_u32() { return 1; }
-VP_MS void stub_void() {}
+VP_MS int32_t stub_ok() { audit_com_stub(AuditStubId::GenericOk); return kOk; }
+VP_MS int32_t stub_notimpl() { audit_com_stub(AuditStubId::GenericNotImpl); return kNotImpl; }
+VP_MS int32_t stub_dxgi_not_found() { audit_com_stub(AuditStubId::DxgiNotFound); return kDxgiNotFound; }
+VP_MS uint32_t stub_zero_u32() { audit_com_stub(AuditStubId::GenericOk); return 0; }
+VP_MS uint32_t stub_one_u32() { audit_com_stub(AuditStubId::GenericOk); return 1; }
+VP_MS void stub_void() { audit_com_stub(AuditStubId::GenericVoid); }
 
 template <class T>
 VP_MS int32_t generic_qi(T* self, const ComGuid*, void** ppv) {
@@ -498,6 +498,7 @@ VP_MS int32_t dev_create_alloc(Device* self, uint32_t type, const ComGuid*, void
 }
 
 VP_MS int32_t dev_create_gfx_pso(Device* self, const D3dGraphicsPsoDesc* desc, const ComGuid*, void** ppv) {
+    audit_com_impl();
     if (!ppv) return kBadArg;
     PipelineState* const p = static_cast<PipelineState*>(calloc(1, sizeof(PipelineState)));
     if (!p) return kNoMem;
@@ -505,6 +506,12 @@ VP_MS int32_t dev_create_gfx_pso(Device* self, const D3dGraphicsPsoDesc* desc, c
     p->refs = 1;
     p->device = self;
     p->kind = classify_gfx_pso(desc, p->vs_id, p->ps_id);
+    if (desc && desc->vs.bytecode && desc->vs.length >= 36) {
+        audit_shader_created(p->vs_id, fnv1a64(desc->vs.bytecode, desc->vs.length));
+    }
+    if (desc && desc->ps.bytecode && desc->ps.length >= 36) {
+        audit_shader_created(p->ps_id, fnv1a64(desc->ps.bytecode, desc->ps.length));
+    }
     p->num_render_targets = desc ? static_cast<uint8_t>(desc->num_render_targets) : 0;
     p->cull_mode = (desc && desc->rasterizer.cull_mode) ? static_cast<uint8_t>(desc->rasterizer.cull_mode) : kCullBack;
     p->front_ccw = desc ? (desc->rasterizer.front_ccw != 0) : false;
@@ -519,6 +526,7 @@ VP_MS int32_t dev_create_gfx_pso(Device* self, const D3dGraphicsPsoDesc* desc, c
 }
 
 VP_MS int32_t dev_create_compute_pso(Device* self, const D3dComputePsoDesc* desc, const ComGuid*, void** ppv) {
+    audit_com_impl();
     if (!ppv) return kBadArg;
     PipelineState* const p = static_cast<PipelineState*>(calloc(1, sizeof(PipelineState)));
     if (!p) return kNoMem;
@@ -526,6 +534,9 @@ VP_MS int32_t dev_create_compute_pso(Device* self, const D3dComputePsoDesc* desc
     p->refs = 1;
     p->device = self;
     p->kind = classify_compute_pso(desc, p->cs_id);
+    if (desc && desc->cs.bytecode && desc->cs.length >= 36) {
+        audit_shader_created(p->cs_id, fnv1a64(desc->cs.bytecode, desc->cs.length));
+    }
     *ppv = p;
     return kOk;
 }

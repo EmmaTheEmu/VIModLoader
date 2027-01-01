@@ -36,14 +36,17 @@ constexpr uint64_t kNativeGetEntitySpeedVector     = 0x95BE623A0D24F67Eull;
 constexpr uint64_t kNativeSetEntityCoordsNoOffset  = 0x53E25C7ADC65CCAEull;
 constexpr uint64_t kNativeSetEntityVelocity        = 0x91692E90E3664484ull;
 constexpr uint64_t kNativeSetEntityAngularVelocity = 0x6C024422F1CAC1EAull;
+constexpr uint64_t kNativeSetEntityHeading         = 0xBA3B9AE430D463F9ull;
+constexpr uint64_t kNativeSetEntityRotation        = 0x0121BBE16337CEB2ull;
+constexpr uint64_t kNativeIsEntityInAir            = 0xB68DFF497791C813ull;
 constexpr uint64_t kNativeSetEntityMaxSpeed        = 0x92685101D5F8B3BFull;
 constexpr uint64_t kNativeSetEntityHasGravity      = 0x5EF7C058F31248D7ull;
 constexpr uint64_t kNativeSetPedGravity            = 0x495269F5600BB849ull;
 constexpr uint64_t kNativeSetPedCanRagdoll         = 0xA95AB1D54ED7C88Full;
 constexpr uint64_t kNativeClearPedTasks            = 0xE9500D321E10C3EDull;
 constexpr uint64_t kNativeIsPedInAnyVehicle        = 0xE2DA35F466854298ull;
-#ifdef VP_IRON_PS5
 constexpr uint64_t kNativeGetHeightAboveGround     = 0x5F709C16F2C4A451ull;
+#ifdef VP_IRON_PS5
 constexpr uint64_t kNativeSetEntityAlpha           = 0xE2618458F20896D4ull;
 constexpr uint64_t kNativeResetEntityAlpha         = 0xB88626548BB4610Bull;
 #endif
@@ -240,6 +243,31 @@ void native_set_angular_velocity(const WorldRef& ped, const float w[4]) {
     push_vec3(w);
     nativeCall();
 }
+void native_set_heading(const WorldRef& ped, float heading_rad) {
+    if (!finite_f(heading_rad) || heading_rad < -25.0f || heading_rad > 25.0f) return;
+    nativeInit(kNativeSetEntityHeading);
+    nativePush64(ped.a);
+    nativePush64(ped.b);
+    push_float(heading_rad);
+    nativeCall();
+}
+void native_set_rotation(const WorldRef& ped, const float rot_rad[4], int order, bool p5) {
+    if (!finite3(rot_rad)) return;
+    nativeInit(kNativeSetEntityRotation);
+    nativePush64(ped.a);
+    nativePush64(ped.b);
+    push_vec3(rot_rad);
+    nativePush64(static_cast<uint64_t>(static_cast<uint32_t>(order)));
+    nativePush64(p5 ? 1u : 0u);
+    nativeCall();
+}
+bool native_is_entity_in_air(const WorldRef& ped) {
+    nativeInit(kNativeIsEntityInAir);
+    nativePush64(ped.a);
+    nativePush64(ped.b);
+    const uint64_t* const r = nativeCall();
+    return r && (r[0] & 0xFFu) != 0;
+}
 void native_set_max_speed(const WorldRef& ped, float speed) {
     nativeInit(kNativeSetEntityMaxSpeed);
     nativePush64(ped.a);
@@ -292,7 +320,6 @@ bool native_is_ped_in_vehicle(const WorldRef& ped) {
     const uint64_t* const r = nativeCall();
     return r && (r[0] & 0xFFu) != 0;
 }
-#ifdef VP_IRON_PS5
 float native_height_above_ground(const WorldRef& ped) {
     nativeInit(kNativeGetHeightAboveGround);
     nativePush64(ped.a);
@@ -304,6 +331,7 @@ float native_height_above_ground(const WorldRef& ped) {
     memcpy(&v, r, sizeof v);
     return finite_f(v) ? v : 0.0f;
 }
+#ifdef VP_IRON_PS5
 void native_set_entity_alpha(const WorldRef& ped, int alpha) {
     nativeInit(kNativeSetEntityAlpha);
     nativePush64(ped.a);
@@ -847,6 +875,42 @@ void normalize_row(float v[4]) {
     v[3] = 0.0f;
 }
 
+bool apply_entity_orientation(const WorldRef& ped, uint64_t real,
+                              const float right[4], const float fwd[4], const float up[4]) {
+    const float yaw_rad = pc_ironman_basis_yaw(right, fwd);
+    native_set_heading(ped, yaw_rad);
+    if (real && vp::world_entity_set_orientation(real, right, fwd, up)) return true;
+    alignas(16) float euler_rad[4] = {};
+    pc_ironman_basis_to_euler_yxz(right, fwd, up, euler_rad);
+    native_set_rotation(ped, euler_rad, 2, false);
+    return false;
+}
+
+bool read_entity_up_z(uint64_t real, float* out_up_z) {
+    if (!real || !out_up_z) return false;
+    alignas(16) float up[4] = {};
+    memcpy(up, reinterpret_cast<const void*>(real + 0x60), sizeof up);
+    const float u2 = len2_3(up);
+    if (!finite3(up) || u2 < 0.01f || u2 > 100.0f) return false;
+    *out_up_z = up[2] / sqrtf(u2);
+    return true;
+}
+
+bool read_entity_yaw(uint64_t real, float* out_yaw) {
+    if (!real || !out_yaw) return false;
+    alignas(16) float raw[12] = {};
+    memcpy(raw, reinterpret_cast<const void*>(real + 0x40), sizeof raw);
+    const float r2 = len2_3(&raw[0]);
+    const float f2 = len2_3(&raw[4]);
+    if (!finite3(&raw[0]) || !finite3(&raw[4]) || r2 < 0.01f || r2 > 100.0f || f2 < 0.01f || f2 > 100.0f) return false;
+    alignas(16) float r[4] = {raw[0], raw[1], raw[2], 0.0f};
+    alignas(16) float f[4] = {raw[4], raw[5], raw[6], 0.0f};
+    normalize_row(r);
+    normalize_row(f);
+    *out_yaw = pc_ironman_basis_yaw(r, f);
+    return true;
+}
+
 uint64_t ensure_player_slot() {
     if (!g_image) return 0;
     uint32_t num = 0;
@@ -1004,6 +1068,9 @@ void run() {
     alignas(16) float kin_pos[4] = {};
     bool has_kin_pos = false;
     alignas(16) float kin_applied_vel[4] = {};
+    float last_fly_yaw = 0.0f;
+    bool has_fly_yaw = false;
+    uint32_t last_fly_log_ms = 0;
 
     do {
         sync_ui_mgr();
@@ -1026,6 +1093,9 @@ void run() {
 
         alignas(16) float pos[4] = {};
         if (!native_entity_coords(ped, pos)) continue;
+        float prev_ped_up_z = 1.0f;
+        if (const uint64_t real_before = world_thing(ped))
+            read_entity_up_z(real_before, &prev_ped_up_z);
         sync_player_mirror(ped, pos);
         refresh_hidden_ped(ped);
 
@@ -1083,8 +1153,12 @@ void run() {
 
         bool integ_linvel_changed = false;
         bool integ_angvel_changed = false;
+        bool integ_mat_valid = false;
         alignas(16) float integ_linvel[4] = {ctrl_vel[0], ctrl_vel[1], ctrl_vel[2], 0.0f};
         alignas(16) float integ_angvel[4] = {};
+        alignas(16) float integ_right[4] = {};
+        alignas(16) float integ_fwd[4] = {};
+        alignas(16) float integ_up[4] = {};
 
         if (patched(kPcIronIntegrator, kOrigIntegrator)) {
             const float* const body_vel = ctrl_vel_changed ? ctrl_vel : vel_in;
@@ -1099,6 +1173,7 @@ void run() {
             memcpy(integ_angvel, ic.angvel_out, sizeof integ_angvel);
             integ_linvel_changed = finite3(integ_linvel) && dist2_3(integ_linvel, body_vel) > 1e-6f;
             integ_angvel_changed = finite3(integ_angvel) && len2_3(integ_angvel) > 1e-6f;
+            integ_mat_valid = pc_ironman_extract_basis(ic.mat_out, integ_right, integ_fwd, integ_up);
         }
 
         const bool want_fly = flight_flag || ctrl_vel_changed || integ_linvel_changed;
@@ -1108,6 +1183,8 @@ void run() {
                 resist_ticks = 0;
                 has_prev_cmd = false;
                 has_kin_pos = false;
+                has_fly_yaw = false;
+                last_fly_log_ms = 0;
                 if (!native_is_ped_in_vehicle(ped)) native_clear_ped_tasks(ped);
                 g_flying = true;
                 logf("[pe] ironman: vuelo activo");
@@ -1126,6 +1203,10 @@ void run() {
             if (integ_angvel_changed) memcpy(cmd_angvel, integ_angvel, sizeof cmd_angvel);
             else if (ctrl_angvel_changed) memcpy(cmd_angvel, ctrl_angvel, sizeof cmd_angvel);
 
+            alignas(16) float cur_pos[4] = {pos[0], pos[1], pos[2], 0.0f};
+            bool pos_updated = false;
+            alignas(16) const float zero4[4] = {};
+
             if (finite3(cmd_vel)) {
                 const float v2 = len2_3(cmd_vel);
                 if (v2 > 1000.0f * 1000.0f) {
@@ -1134,13 +1215,6 @@ void run() {
                     cmd_vel[1] *= scale;
                     cmd_vel[2] *= scale;
                 }
-#ifdef VP_IRON_PS5
-                if (const uint64_t real = world_thing(ped)) {
-                    const bool lift = cmd_vel[2] > 0.25f || native_height_above_ground(ped) > 1.25f;
-                    alignas(16) const float zero4[4] = {};
-                    vp::world_ped_flight_step(real, kinematic_mode ? zero4 : cmd_vel, lift);
-                }
-#endif
                 if (!kinematic_mode && has_prev_cmd && had_prev) {
                     const float err = sqrtf(dist2_3(obs_vel, prev_cmd_vel));
                     const float mag = sqrtf(len2_3(prev_cmd_vel));
@@ -1155,7 +1229,6 @@ void run() {
                     has_kin_pos = true;
                     memcpy(kin_pos, pos, sizeof kin_pos);
                     memcpy(kin_applied_vel, cmd_vel, sizeof kin_applied_vel);
-                    alignas(16) const float zero4[4] = {};
                     native_set_velocity(ped, zero4);
                     memcpy(last_vel, cmd_vel, sizeof last_vel);
                 } else if (kinematic_mode) {
@@ -1165,14 +1238,14 @@ void run() {
                     }
                     alignas(16) float next_pos[4] = {};
                     alignas(16) float applied_vel[4] = {};
-                    alignas(16) const float zero4[4] = {};
                     raycast_step(ped, kin_pos, cmd_vel, dt, next_pos, applied_vel);
                     native_set_velocity(ped, zero4);
                     native_set_coords_no_offset(ped, next_pos);
                     memcpy(kin_pos, next_pos, sizeof kin_pos);
                     memcpy(kin_applied_vel, applied_vel, sizeof kin_applied_vel);
                     memcpy(last_vel, applied_vel, sizeof last_vel);
-                    sync_player_mirror(ped, next_pos);
+                    memcpy(cur_pos, next_pos, sizeof cur_pos);
+                    pos_updated = true;
                 } else {
                     native_set_velocity(ped, cmd_vel);
                     memcpy(last_vel, cmd_vel, sizeof last_vel);
@@ -1180,20 +1253,59 @@ void run() {
                 memcpy(prev_cmd_vel, cmd_vel, sizeof prev_cmd_vel);
                 has_prev_cmd = true;
             }
-            if (finite3(cmd_angvel) && len2_3(cmd_angvel) > 1e-6f && len2_3(cmd_angvel) < 1000.0f * 1000.0f) {
-                native_set_angular_velocity(ped, cmd_angvel);
+
+            const uint64_t real = world_thing(ped);
+            if (real && finite3(cmd_vel)) {
+                const bool lift = cmd_vel[2] > 0.25f || native_height_above_ground(ped) > 1.25f;
+                vp::world_ped_flight_step(real, kinematic_mode ? zero4 : cmd_vel, lift);
+            }
+
+            const char* ori_mode = "none";
+            if (integ_mat_valid) {
+                const bool used_mat = apply_entity_orientation(ped, real, integ_right, integ_fwd, integ_up);
+                ori_mode = used_mat ? "mat" : "rot";
+                native_set_angular_velocity(ped, zero4);
+                last_fly_yaw = pc_ironman_basis_yaw(integ_right, integ_fwd);
+                has_fly_yaw = true;
+                sync_player_mirror(ped, cur_pos);
+            } else {
+                if (pos_updated) sync_player_mirror(ped, cur_pos);
+                if (finite3(cmd_angvel) && len2_3(cmd_angvel) > 1e-6f && len2_3(cmd_angvel) < 1000.0f * 1000.0f) {
+                    native_set_angular_velocity(ped, cmd_angvel);
+                }
+            }
+
+            if (last_fly_log_ms == 0 || now_ms - last_fly_log_ms >= 2000u) {
+                last_fly_log_ms = now_ms;
+                const WorldKeepAnimDiag kd = vp::world_ped_keep_anim_diag();
+                const float yaw_deg = (integ_mat_valid ? last_fly_yaw : 0.0f) * 57.2957795f;
+                const float set_up_z = integ_mat_valid ? integ_up[2] : 1.0f;
+                const float spd = finite3(cmd_vel) ? sqrtf(len2_3(cmd_vel)) : 0.0f;
+                const int air = native_is_entity_in_air(ped) ? 1 : 0;
+                logf("[pe] ironman-fly: kin=%d ori=%s yaw=%.1f upz=%.2f prev_upz=%.2f air=%d spd=%.1f cb0=%u vis=%u",
+                     kinematic_mode ? 1 : 0, ori_mode, yaw_deg, set_up_z, prev_ped_up_z, air, spd,
+                     kd.hook_hits, kd.vis_clear_hits);
             }
         } else if (g_flying) {
-            if (const uint64_t real = world_thing(ped)) vp::world_ped_flight_end(real);
+            const uint64_t real = world_thing(ped);
+            if (real) vp::world_ped_flight_end(real);
+            float level_yaw = last_fly_yaw;
+            const bool have_yaw = read_entity_yaw(real, &level_yaw) || has_fly_yaw;
+            if (have_yaw) native_set_heading(ped, level_yaw);
+            alignas(16) const float zero4[4] = {};
+            native_set_angular_velocity(ped, zero4);
             native_set_gravity(ped, true);
             native_set_ped_gravity(ped, true);
             native_set_ragdoll(ped, true);
             if (kinematic_mode && finite3(last_vel)) native_set_velocity(ped, last_vel);
+            sync_player_mirror(ped, pos);
             g_flying = false;
             kinematic_mode = false;
             resist_ticks = 0;
             has_prev_cmd = false;
             has_kin_pos = false;
+            has_fly_yaw = false;
+            last_fly_log_ms = 0;
             logf("[pe] ironman: vuelo terminado");
         }
     } while (g_running && any_active() && thread_yield(0));
@@ -1297,7 +1409,11 @@ void pc_ironman_forget(const Gone& g) {
     vp::world_ped_keep_anim_uninstall();
     if (g_flying) {
         const WorldRef ped = native_player_ped();
-        if (const uint64_t real = (ped.a || ped.b) ? world_thing(ped) : 0) vp::world_ped_flight_end(real);
+        if (const uint64_t real = (ped.a || ped.b) ? world_thing(ped) : 0) {
+            vp::world_ped_flight_end(real);
+            float level_yaw = 0.0f;
+            if (read_entity_yaw(real, &level_yaw)) native_set_heading(ped, level_yaw);
+        }
     }
     g_running = false;
     g_flying = false;
@@ -1391,6 +1507,66 @@ bool pc_ironman_find_reactor(uint8_t* base, uint64_t size, uint8_t** out_reactor
     *out_reactor = base + reactor_rva;
     *out_item = reinterpret_cast<const uint64_t*>(base + item_rva);
     return true;
+}
+
+bool pc_ironman_extract_basis(const float mat_out[12], float right[4], float fwd[4], float up[4]) {
+    if (!mat_out || !right || !fwd || !up) return false;
+    if (!vp::world_valid_orthonormal_basis(&mat_out[0], &mat_out[4], &mat_out[8])) return false;
+
+    alignas(16) float f[4] = {mat_out[4], mat_out[5], mat_out[6], 0.0f};
+    normalize_row(f);
+
+    alignas(16) float r[4] = {
+        f[1] * mat_out[10] - f[2] * mat_out[9],
+        f[2] * mat_out[8]  - f[0] * mat_out[10],
+        f[0] * mat_out[9]  - f[1] * mat_out[8],
+        0.0f,
+    };
+    if (len2_3(r) < 1e-4f) return false;
+    normalize_row(r);
+    if (r[0] * mat_out[0] + r[1] * mat_out[1] + r[2] * mat_out[2] < 0.5f) return false;
+
+    alignas(16) float u[4] = {
+        r[1] * f[2] - r[2] * f[1],
+        r[2] * f[0] - r[0] * f[2],
+        r[0] * f[1] - r[1] * f[0],
+        0.0f,
+    };
+    if (len2_3(u) < 1e-4f) return false;
+    normalize_row(u);
+
+    memcpy(right, r, sizeof r);
+    memcpy(fwd, f, sizeof f);
+    memcpy(up, u, sizeof u);
+    return true;
+}
+
+float pc_ironman_basis_yaw(const float right[4], const float fwd[4]) {
+    if (fwd && finite3(fwd) && fwd[0] * fwd[0] + fwd[1] * fwd[1] > 1e-4f)
+        return atan2f(-fwd[0], fwd[1]);
+    if (right && finite3(right) && right[0] * right[0] + right[1] * right[1] > 1e-4f)
+        return atan2f(right[1], right[0]);
+    return 0.0f;
+}
+
+void pc_ironman_basis_to_euler_yxz(const float right[4], const float fwd[4], const float up[4], float out_rad[4]) {
+    if (!right || !fwd || !up || !out_rad) return;
+    float fz = fwd[2];
+    if (fz < -1.0f) fz = -1.0f;
+    if (fz > 1.0f) fz = 1.0f;
+    const float rx = asinf(fz);
+    float ry = 0.0f;
+    float rz = 0.0f;
+    if (cosf(rx) > 1e-4f) {
+        rz = atan2f(-fwd[0], fwd[1]);
+        ry = atan2f(-right[2], up[2]);
+    } else {
+        rz = atan2f(right[1], right[0]);
+    }
+    out_rad[0] = rx;
+    out_rad[1] = ry;
+    out_rad[2] = rz;
+    out_rad[3] = 0.0f;
 }
 
 void pc_ironman_frame() {

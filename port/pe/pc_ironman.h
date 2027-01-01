@@ -54,9 +54,11 @@ struct alignas(16) IronIntegCall {
     uint64_t site, body;
     float linvel_out[4];
     float angvel_out[4];
+    float mat_out[12];
 };
 static_assert(offsetof(IronIntegCall, site) == 0x00 && offsetof(IronIntegCall, body) == 0x08 &&
-              offsetof(IronIntegCall, linvel_out) == 0x10 && offsetof(IronIntegCall, angvel_out) == 0x20, "IronIntegCall");
+              offsetof(IronIntegCall, linvel_out) == 0x10 && offsetof(IronIntegCall, angvel_out) == 0x20 &&
+              offsetof(IronIntegCall, mat_out) == 0x30, "IronIntegCall");
 
 inline void pc_ironman_call_controller(IronCtrlCall* c) {
     __asm__ volatile(
@@ -108,6 +110,12 @@ inline void pc_ironman_call_integrator(IronIntegCall* c) {
         "call *%%rax\n\t"
         "movaps %%xmm7, 0x10(%%rbx)\n\t"
         "movaps %%xmm15, 0x20(%%rbx)\n\t"
+        "movaps 0x18(%%rsp), %%xmm0\n\t"
+        "movaps %%xmm0, 0x30(%%rbx)\n\t"
+        "movaps 0x28(%%rsp), %%xmm0\n\t"
+        "movaps %%xmm0, 0x40(%%rbx)\n\t"
+        "movaps 0x38(%%rsp), %%xmm0\n\t"
+        "movaps %%xmm0, 0x50(%%rbx)\n\t"
         "mov %%r12, %%rsp\n\t"
         "pop %%r12\n\t"
         "pop %%rdi\n\t"
@@ -128,6 +136,9 @@ bool pc_ironman_active();
 uint64_t pc_ironman_player_phys();
 void pc_ironman_forget(const Gone& g);
 bool pc_ironman_find_reactor(uint8_t* base, uint64_t size, uint8_t** out_reactor, const uint64_t** out_item);
+bool pc_ironman_extract_basis(const float mat_out[12], float right[4], float fwd[4], float up[4]);
+float pc_ironman_basis_yaw(const float right[4], const float fwd[4]);
+void pc_ironman_basis_to_euler_yxz(const float right[4], const float fwd[4], const float up[4], float out_rad[4]);
 void pc_ironman_frame();
 void pc_ironman_sync_frame();
 uint64_t pc_world_entity_view(const vp::WorldRef& who);

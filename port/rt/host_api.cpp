@@ -329,10 +329,34 @@ void host_d3d_overlay_hide() { ui::d3d_overlay_hide(); }
 
 namespace {
 ui::SceneDepthDesc g_scene_depth{};
+ui::SceneEnvDesc g_scene_env{};
+void* g_depth_snap_raw = nullptr;
+uint8_t* g_depth_snap_buf = nullptr;
+size_t g_depth_snap_cap = 0u;
 }
 
 bool host_scene_depth_begin_frame() {
-    return ui::scene_depth_acquire(&g_scene_depth, &host_readable);
+    if (!ui::scene_depth_acquire(&g_scene_depth, &host_readable)) return false;
+    const size_t need = ui::scene_depth_snapshot_bytes(g_scene_depth);
+    if (need > g_depth_snap_cap) {
+        void* const raw = malloc(need + 64u);
+        if (raw) {
+            free(g_depth_snap_raw);
+            g_depth_snap_raw = raw;
+            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + 63u) & ~static_cast<uintptr_t>(63u);
+            g_depth_snap_buf = reinterpret_cast<uint8_t*>(aligned);
+            g_depth_snap_cap = need;
+        }
+    }
+    return true;
+}
+void host_scene_depth_snapshot_slice(uint32_t worker_id, uint32_t num_workers) {
+    if (!g_scene_depth.valid || !g_depth_snap_buf || g_depth_snap_cap == 0u) return;
+    ui::scene_depth_snapshot_slice(g_scene_depth, g_depth_snap_buf, g_depth_snap_cap, worker_id, num_workers);
+}
+bool host_scene_depth_commit_snapshot() {
+    if (!g_scene_depth.valid || !g_depth_snap_buf || g_depth_snap_cap == 0u) return false;
+    return ui::scene_depth_commit_snapshot(&g_scene_depth, g_depth_snap_buf, g_depth_snap_cap);
 }
 bool host_scene_depth_available() {
     return g_scene_depth.valid != 0u;
@@ -354,5 +378,23 @@ float host_scene_depth_hud_vis(float u, float v, float depth_m, float self_m, fl
 }
 void host_scene_depth_diag(char* buf, size_t cap) {
     ui::scene_depth_format_diag(g_scene_depth, buf, cap);
+}
+void host_scene_depth_audit(char* buf, size_t cap) {
+    ui::scene_depth_format_audit(g_scene_depth, buf, cap, &host_readable);
+}
+
+bool host_scene_env_begin_frame() {
+    return ui::scene_env_acquire(&g_scene_env, &host_readable);
+}
+bool host_scene_env_available() {
+    return g_scene_env.valid != 0u;
+}
+bool host_scene_env_sample_grid(uint32_t gw, uint32_t gh, float* out_rgb,
+                                float out_sky[3], float out_hor[3], float out_gnd[3],
+                                float* out_mean_luma) {
+    return ui::scene_env_sample_grid(g_scene_env, gw, gh, out_rgb, out_sky, out_hor, out_gnd, out_mean_luma);
+}
+void host_scene_env_audit(char* buf, size_t cap) {
+    ui::scene_env_format_audit(g_scene_env, buf, cap, &host_readable);
 }
 }

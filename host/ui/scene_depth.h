@@ -59,6 +59,35 @@ struct SceneDepthDesc {
     uint8_t source;            // kDepthSource*
     uint8_t fail_reason;       // kDepthFail*
     uint8_t valid;             // 1 iff safe to read mip0_ptr for this frame
+    uint8_t snapshotted;       // 1 iff mip0_ptr now points to a frozen cached Onion RAM snapshot
+};
+
+// Live GTA VI HDR scene color / environment surface (for real round_him IBL & reflections).
+constexpr uint8_t kEnvSourceNone     = 0u;
+constexpr uint8_t kEnvSourceHalfHdrB = 1u;  // 0x0bd08328: permanent half-res R11G11B10F (Bloom HDR input)
+constexpr uint8_t kEnvSourceHalfHdrA = 2u;  // 0x0bd08318: permanent half-res R11G11B10F
+constexpr uint8_t kEnvSourceMainHdr  = 3u;  // 0x0c277220: permanent full-res R16G16B16A16F
+constexpr uint8_t kEnvSourceOverride = 4u;  // Synthetic override (unit tests)
+
+struct SceneEnvDesc {
+    const uint8_t* mip0_ptr;   // Validated CPU-readable base of mip 0
+    uint64_t base_va;
+    uint64_t mip0_offset;
+    uint64_t mip0_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t aligned_w;
+    uint32_t aligned_h;
+    float active_u_scale;      // DRS U ratio
+    float active_v_scale;      // DRS V ratio
+    float probe_rgb[3];        // Center-screen decoded linear HDR RGB (diagnostics)
+    uint8_t sw_mode;           // RDNA2 swizzle mode
+    uint8_t dxgi_format;       // 26=R11G11B10F, 10=R16G16B16A16F, 28/29=RGBA8, 87/91=BGRA8
+    uint8_t mip_count;
+    uint8_t bpp;               // 4 or 8 bytes per texel
+    uint8_t source;            // kEnvSource*
+    uint8_t fail_reason;       // kDepthFail*
+    uint8_t valid;             // 1 iff safe to read mip0_ptr
     uint8_t _pad;
 };
 
@@ -72,6 +101,19 @@ void scene_depth_set_override(const SceneDepthDesc* desc);
 // Returns true iff out->valid == 1.
 bool scene_depth_acquire(SceneDepthDesc* out, SceneDepthReadFn readable = nullptr);
 
+// Parallel worker-sliced Onion RAM snapshot of mip 0 (eliminates mid-frame GPU overwrite
+// flicker and slow WC Garlic reads across tile workers, with 0.00 ms Main Thread cost!).
+// Usage:
+//   1. Main thread calls scene_depth_acquire(&d) (0.001 ms, metadata + 5-pt probe only).
+//   2. Phase A workers call scene_depth_snapshot_slice(d, buf, cap, worker_id, num_workers).
+//   3. After Phase A barrier, worker 0 calls scene_depth_commit_snapshot(&d, buf, cap).
+size_t scene_depth_snapshot_bytes(const SceneDepthDesc& d);
+void scene_depth_snapshot_slice(const SceneDepthDesc& d,
+                                uint8_t* dst_buf, size_t dst_cap,
+                                uint32_t worker_id, uint32_t num_workers);
+bool scene_depth_commit_snapshot(SceneDepthDesc* d,
+                                 const uint8_t* snapshot_buf, size_t snapshot_cap);
+
 // Pure object-graph parser & validator (used by scene_depth_acquire and host unit tests).
 // Parses a grcRenderTarget / grcTextureView wrapper (+0x08 -> grcTexture*), validates T# card,
 // computes AGC reverse-mip mip-0 offset, applies DRS sub-rect scaling, and runs 5-point sanity probe.
@@ -79,14 +121,20 @@ bool scene_depth_acquire_from_objects(uint64_t rt_or_srv_va, uint64_t main_dsv_v
                                       float vp_w, float vp_h, float near_p, float far_p,
                                       SceneDepthReadFn readable, SceneDepthDesc* out);
 
-// Exact PS5 RDNA2 (GFX10 Oberon) 32bpp (4-byte/texel) swizzle & reverse-mip layout math.
+// Exact PS5 RDNA2 (GFX10 Oberon) 32bpp & 64bpp swizzle & reverse-mip layout math.
 bool scene_depth_sw_supported(uint32_t sw_mode);
 void scene_depth_tile_dims_32bpp(uint32_t sw_mode, uint32_t* out_tile_w, uint32_t* out_tile_h);
+void scene_depth_tile_dims_64bpp(uint32_t sw_mode, uint32_t* out_tile_w, uint32_t* out_tile_h);
 uint64_t scene_depth_mip0_layout_32bpp(uint32_t width, uint32_t height, uint32_t mips,
                                        uint32_t sw_mode, uint64_t* out_mip0_offset,
                                        uint64_t* out_mip0_bytes, uint32_t* out_aligned_w,
                                        uint32_t* out_aligned_h);
+uint64_t scene_depth_mip0_layout_64bpp(uint32_t width, uint32_t height, uint32_t mips,
+                                       uint32_t sw_mode, uint64_t* out_mip0_offset,
+                                       uint64_t* out_mip0_bytes, uint32_t* out_aligned_w,
+                                       uint32_t* out_aligned_h);
 uint32_t scene_depth_swizzle_offset_32bpp(uint32_t x, uint32_t y, uint32_t aligned_w, uint32_t sw_mode);
+uint32_t scene_depth_swizzle_offset_64bpp(uint32_t x, uint32_t y, uint32_t aligned_w, uint32_t sw_mode);
 
 // Lazy per-64x64-tile Reverse-Z depth pre-fill (thread-safe across workers, read-only on `d`).
 // Writes Reverse-Z depth [0.0 = far, 1.0 = near] into out_depth[ly * 64 + lx] for
@@ -137,8 +185,46 @@ float scene_depth_hud_visibility(const SceneDepthDesc& d,
 // Convert Reverse-Z depth [0..1] to linear camera-space metres (exact match to VIronMan shader_26).
 float scene_depth_to_metres(float rev_z, float near_plane, float far_plane);
 
-// Concise freestanding single-line diagnostic status (e.g. for periodic 5-second PS5 logs).
+// Concise freestanding single-line diagnostic status (legacy short form).
 void scene_depth_format_diag(const SceneDepthDesc& d, char* buf, size_t cap);
+
+// Dedicated non-truncated audit line for `[pe] d3d12-z:` (<200 chars): active depth layout,
+// snap status, live probe values (center/min/max/top/bot/right95), plus live cross-check of
+// full-res depth_copy_rt (0x0c39fc68) and half_depth_rt (0x0c2772b8).
+void scene_depth_format_audit(const SceneDepthDesc& d, char* buf, size_t cap,
+                              SceneDepthReadFn readable = nullptr);
+
+// -----------------------------------------------------------------------------
+// Live GTA VI HDR Scene Color / Environment Acquisition (for real round_him IBL)
+// -----------------------------------------------------------------------------
+
+void scene_env_set_override(const SceneEnvDesc* desc);
+
+// Acquire & validate GTA VI's permanent live HDR scene color surface (half-res R11G11B10F
+// Bloom input 0x0bd08328 -> 0x0bd08318 -> main HDR R16G16B16A16F 0x0c277220).
+bool scene_env_acquire(SceneEnvDesc* out, SceneDepthReadFn readable = nullptr);
+bool scene_env_acquire_from_objects(uint64_t rt_or_srv_va, uint64_t main_dsv_va,
+                                    float vp_w, float vp_h, uint8_t source_tag,
+                                    SceneDepthReadFn readable, SceneEnvDesc* out);
+
+// Exact freestanding HDR pixel decoders (R11G11B10_FLOAT & R16G16B16A16_FLOAT).
+void scene_env_decode_r11g11b10f(uint32_t packed, float out_rgb[3]);
+void scene_env_decode_rgba16f(uint64_t packed, float out_rgb[3]);
+
+// Subsample a gw x gh linear HDR radiance grid (out_rgb optional, size gw*gh*3) plus
+// sky/horizon/ground average linear RGB & mean luminance (<0.02 ms for 16x9 or 32x18!).
+bool scene_env_sample_grid(const SceneEnvDesc& env,
+                           uint32_t gw, uint32_t gh,
+                           float* out_rgb,
+                           float out_sky_rgb[3],
+                           float out_hor_rgb[3],
+                           float out_gnd_rgb[3],
+                           float* out_mean_luma);
+
+// Dedicated non-truncated audit line for `[pe] d3d12-env:` (<200 chars): active HDR surface
+// metrics + sky/hor/gnd linear RGB + probe of sky_cube (0x0c1a2870) & env_cube (0x0c258a08).
+void scene_env_format_audit(const SceneEnvDesc& env, char* buf, size_t cap,
+                            SceneDepthReadFn readable = nullptr);
 
 } // namespace ui
 } // namespace vp

@@ -87,13 +87,15 @@ bool ensure_hud_staging(FramePacket& pkt, uint32_t need_verts, uint32_t need_ind
 }
 
 bool suit_cb_has_vfx(const SuitCB& k) {
+    // Exact shader_09 L4277-4280 & L4548: K.jet_to[i].w is plume length in metres (>0.004m active),
+    // while K.jet[i].w is nozzle radius (~0.03-0.06m)!
     for (int i = 0; i < 4; i++) {
-        if (k.jet[i][3] > 0.001f) return true;
+        if (k.jet_to[i][3] > 0.004f) return true;
     }
     if (k.veil[3] > 0.001f) return true;
     if (k.cone[3] > 0.001f) return true;
     if (k.sea[3] > 0.001f) return true;
-    if (k.wave[0] >= 0.0f && k.wave[0] < 0.62f) return true;
+    if (k.wave[0] > 0.001f && k.wave[0] < 0.62f) return true;
     for (int i = 0; i < 8; i++) {
         for (int c = 0; c < 4; c++) {
             if (k.way_much[i][c] > 0.001f) return true;
@@ -124,7 +126,10 @@ void exec_copy_texture(const D3dTextureCopyLocation& dst_loc, uint32_t dst_x, ui
     // Skip redundant backbuffer -> env-capture / scratch copy (e.g. VIronMan 0x33dc30 every frame!):
     // transparent overlay swapchain backbuffer has no GTA VI game color, and blocking here previously
     // stalled the game thread on present_wait_idle() AND wiped the HUD tile cache every single frame!
-    if (src->persistent && !dst->persistent && !dst->is_rt) return;
+    if (src->persistent && !dst->persistent && !dst->is_rt) {
+        audit_copy_skipped_bb();
+        return;
+    }
 
     // Wait for async workers before mutating a texture they may be reading (e.g. HUD font atlas),
     // and bump ONLY this destination resource's upload_gen (never wipe HUD tiles using another atlas!).
@@ -181,7 +186,10 @@ void exec_copy_texture(const D3dTextureCopyLocation& dst_loc, uint32_t dst_x, ui
 void exec_copy_resource(Resource* dst, Resource* src) {
     if (!dst || !src || dst == src) return;
     // Skip redundant backbuffer -> game_color scratch copy (transparent overlay has no game color)
-    if (src->persistent && !dst->persistent) return;
+    if (src->persistent && !dst->persistent) {
+        audit_copy_skipped_bb();
+        return;
+    }
     if (dst->desc.dimension == kResDimTex2D && !dst->is_rt && !dst->is_ds) {
         present_wait_idle();
         dst->upload_gen++;
@@ -299,6 +307,9 @@ void record_spark_draw(FramePacket& pkt, const ExecState& st,
                static_cast<size_t>(n_impacts) * 64u);
     } else {
         rec.bone_idx = snapshot_bones(pkt, srv0_va);
+        rec.vb_va = st.vb0.gpu_va;
+        rec.vb_size = st.vb0.size;
+        rec.vb_stride = st.vb0.stride;
     }
 }
 
@@ -476,12 +487,15 @@ VP_MS int32_t cl_get_device(CommandList* self, const ComGuid*, void** ppv) {
     *ppv = d;
     return kOk;
 }
-VP_MS int32_t cl_stub_ok() { return kOk; }
-VP_MS void cl_stub_void() {}
+VP_MS int32_t cl_stub_ok() { audit_com_stub(AuditStubId::ClOtherOk); return kOk; }
+VP_MS void cl_stub_void() { audit_com_stub(AuditStubId::ClOtherVoid); }
+template <AuditStubId Id>
+VP_MS void cl_stub_void_as() { audit_com_stub(Id); }
 
-VP_MS uint32_t cl_get_type(CommandList* self) { return self->type; }
-VP_MS int32_t cl_close(CommandList*) { return kOk; }
+VP_MS uint32_t cl_get_type(CommandList* self) { audit_com_impl(); return self->type; }
+VP_MS int32_t cl_close(CommandList*) { audit_com_impl(); return kOk; }
 VP_MS int32_t cl_reset(CommandList* self, CommandAllocator*, PipelineState* pso) {
+    audit_com_impl();
     self->cmd_count = 0;
     self->init_pso = pso;
     return kOk;
@@ -907,7 +921,9 @@ void replay_cmdlist(CommandList* cl) {
                 exec_copy_resource(c.copy_res.dst, c.copy_res.src);
                 break;
             case CmdOp::DrawInstanced: {
+                audit_com_impl();
                 if (!st.pso) break;
+                audit_shader_used(st.pso);
                 if (st.pso->kind == PsoKind::PresentComposite) {
                     record_present_composite(g_staging, st);
                 } else if (st.pso->kind == PsoKind::SuitImpactSpark || st.pso->kind == PsoKind::SuitRepairSpark) {
@@ -917,7 +933,9 @@ void replay_cmdlist(CommandList* cl) {
                 break;
             }
             case CmdOp::DrawIndexed: {
+                audit_com_impl();
                 if (!st.pso) break;
+                audit_shader_used(st.pso);
                 switch (st.pso->kind) {
                     case PsoKind::SuitSolid:
                     case PsoKind::SuitForming:
@@ -938,6 +956,8 @@ void replay_cmdlist(CommandList* cl) {
                 break;
             }
             case CmdOp::Dispatch:
+                audit_com_impl();
+                if (st.pso) audit_shader_used(st.pso);
                 record_compute_dispatch(g_staging, st, c.dispatch.x, c.dispatch.y, c.dispatch.z);
                 break;
         }
@@ -964,16 +984,16 @@ void* g_cmdlist_vtable[60] = {
     reinterpret_cast<void*>(&cl_copy_texture),        // 16 CopyTextureRegion
     reinterpret_cast<void*>(&cl_copy_resource),       // 17 CopyResource
     reinterpret_cast<void*>(&cl_stub_void),           // 18 CopyTiles
-    reinterpret_cast<void*>(&cl_stub_void),           // 19 ResolveSubresource
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClResolveSubres>), // 19 ResolveSubresource
     reinterpret_cast<void*>(&cl_ia_set_topo),         // 20 IASetPrimitiveTopology
     reinterpret_cast<void*>(&cl_rs_set_viewports),    // 21 RSSetViewports
     reinterpret_cast<void*>(&cl_rs_set_scissors),     // 22 RSSetScissorRects
-    reinterpret_cast<void*>(&cl_stub_void),           // 23 OMSetBlendFactor
-    reinterpret_cast<void*>(&cl_stub_void),           // 24 OMSetStencilRef
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClBlendStencil>),  // 23 OMSetBlendFactor
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClBlendStencil>),  // 24 OMSetStencilRef
     reinterpret_cast<void*>(&cl_set_pso),             // 25 SetPipelineState
-    reinterpret_cast<void*>(&cl_stub_void),           // 26 ResourceBarrier
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClResourceBarrier>), // 26 ResourceBarrier
     reinterpret_cast<void*>(&cl_stub_void),           // 27 ExecuteBundle
-    reinterpret_cast<void*>(&cl_stub_void),           // 28 SetDescriptorHeaps
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClSetDescHeaps>),  // 28 SetDescriptorHeaps
     reinterpret_cast<void*>(&cl_set_compute_rs),      // 29 SetComputeRootSignature
     reinterpret_cast<void*>(&cl_set_gfx_rs),          // 30 SetGraphicsRootSignature
     reinterpret_cast<void*>(&cl_set_compute_table),   // 31 SetComputeRootDescriptorTable
@@ -994,17 +1014,17 @@ void* g_cmdlist_vtable[60] = {
     reinterpret_cast<void*>(&cl_om_set_rts),          // 46 OMSetRenderTargets
     reinterpret_cast<void*>(&cl_clear_dsv),           // 47 ClearDepthStencilView
     reinterpret_cast<void*>(&cl_clear_rtv),           // 48 ClearRenderTargetView
-    reinterpret_cast<void*>(&cl_stub_void),           // 49 ClearUnorderedAccessViewUint
-    reinterpret_cast<void*>(&cl_stub_void),           // 50 ClearUnorderedAccessViewFloat
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClClearUav>),      // 49 ClearUnorderedAccessViewUint
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClClearUav>),      // 50 ClearUnorderedAccessViewFloat
     reinterpret_cast<void*>(&cl_stub_void),           // 51 DiscardResource
-    reinterpret_cast<void*>(&cl_stub_void),           // 52 BeginQuery
-    reinterpret_cast<void*>(&cl_stub_void),           // 53 EndQuery
-    reinterpret_cast<void*>(&cl_stub_void),           // 54 ResolveQueryData
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 52 BeginQuery
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 53 EndQuery
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 54 ResolveQueryData
     reinterpret_cast<void*>(&cl_stub_void),           // 55 SetPredication
-    reinterpret_cast<void*>(&cl_stub_void),           // 56 SetMarker
-    reinterpret_cast<void*>(&cl_stub_void),           // 57 BeginEvent
-    reinterpret_cast<void*>(&cl_stub_void),           // 58 EndEvent
-    reinterpret_cast<void*>(&cl_stub_void),           // 59 ExecuteIndirect
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 56 SetMarker
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 57 BeginEvent
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClQueryOrEvent>),  // 58 EndEvent
+    reinterpret_cast<void*>(&cl_stub_void_as<AuditStubId::ClExecIndirect>),  // 59 ExecuteIndirect
 };
 
 } // namespace d3d12

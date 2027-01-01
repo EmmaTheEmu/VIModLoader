@@ -95,8 +95,10 @@ void host_d3d_overlay_commit(int slot, bool visible, float opacity = 1.0f);
 void host_d3d_overlay_cancel(int slot);
 void host_d3d_overlay_hide();
 
-// Real PS5 GTA VI scene depth buffer (Reverse-Z, lazy per-64x64-tile untile).
+// Real PS5 GTA VI scene depth buffer (Reverse-Z, parallel Onion snapshot + lazy per-tile untile).
 bool host_scene_depth_begin_frame();
+void host_scene_depth_snapshot_slice(uint32_t worker_id, uint32_t num_workers);
+bool host_scene_depth_commit_snapshot();
 bool host_scene_depth_available();
 void host_scene_depth_fill_tile(uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
                                 uint32_t tw, uint32_t th, float out[64 * 64], float z_bias = 0.0f);
@@ -106,4 +108,13 @@ void host_scene_depth_fill_tile_metres(uint32_t sw, uint32_t sh, uint32_t x0, ui
 float host_scene_depth_sample_uv(float u, float v);
 float host_scene_depth_hud_vis(float u, float v, float depth_m, float self_m, float behind_keep);
 void host_scene_depth_diag(char* buf, size_t cap);
+void host_scene_depth_audit(char* buf, size_t cap);
+
+// Real PS5 GTA VI live HDR scene color / environment IBL (for real round_him reflections & lighting).
+bool host_scene_env_begin_frame();
+bool host_scene_env_available();
+bool host_scene_env_sample_grid(uint32_t gw, uint32_t gh, float* out_rgb,
+                                float out_sky[3], float out_hor[3], float out_gnd[3],
+                                float* out_mean_luma);
+void host_scene_env_audit(char* buf, size_t cap);
 }

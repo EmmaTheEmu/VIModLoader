@@ -91,6 +91,11 @@ bool world_police_change(uint32_t entity, uint64_t id, uint32_t at, uint32_t was
 // - Ped flags (0x45b6a0): +0x4C bit 0x80 is persistent always-update config flag (0x6f88d25 / 0x48e3c95).
 // - Attachment ext (0x413850): +0x18 m_AttachChild, +0x20 m_AttachSibling (0x492d8a9 / 0x5d77bd6).
 // - Sub-entities (0x55e800): +0x2C/+0x30 array A, +0x3C/+0x40 array B (0x907ccf / 0x6e81904).
+// - CPed::SetMatrix (0x559ae0, CPed vtable 0xa4b7f50[+0x178]): void(CEntity*, const float mat[16],
+//   uint8_t updateRender, uint8_t updatePhys, uint8_t warpAnim). Updates [real+0x40..0x7F], spatial
+//   comp (0x55d1e0), phInst/phCollider via vtable[+0x1c8] (0x3a4b450 -> 0x28397e0 SyncPhysMatrix),
+//   and drawable/renderables (0x5514c0). Preserving row W lanes (+0x4C/+0x5C/+0x6C) and row 3 (+0x70
+//   local pos + packed int16 sector) matches Rockstar's SET_ENTITY_ROTATION (0x6e82c17..0x6e82cb1).
 constexpr uint64_t kPedComp6AnimFlagOff   = 0x213;
 constexpr uint8_t  kPedComp6AnimKeepBit   = 0x04;
 constexpr uint64_t kPedFlagsKeepAnimOff   = 0x4C;
@@ -136,6 +141,7 @@ constexpr uint64_t kSubEntCountAOff         = 0x2C;
 constexpr uint64_t kSubEntListAOff          = 0x30;
 constexpr uint64_t kSubEntCountBOff         = 0x3C;
 constexpr uint64_t kSubEntListBOff          = 0x40;
+constexpr uint64_t kEntitySetMatrixVoff     = 0x178;
 
 struct WorldAnimLodHookState {
     uint64_t target_entity;
@@ -181,6 +187,56 @@ struct WorldKeepAnimDiag {
 };
 
 inline bool world_valid_ptr(uint64_t p) { return p >= 0x10000 && !(p >> 47); }
+
+inline bool world_finite_f(float x) {
+    uint32_t bits = 0;
+    __builtin_memcpy(&bits, &x, sizeof bits);
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline bool world_valid_orthonormal_basis(const float right[4], const float fwd[4], const float up[4]) {
+    if (!right || !fwd || !up) return false;
+    for (int i = 0; i < 3; i++) {
+        if (!world_finite_f(right[i]) || !world_finite_f(fwd[i]) || !world_finite_f(up[i])) return false;
+    }
+    auto dot3 = [](const float a[4], const float b[4]) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    const float r2 = dot3(right, right);
+    const float f2 = dot3(fwd, fwd);
+    const float u2 = dot3(up, up);
+    if (r2 < 0.5f || r2 > 2.0f || f2 < 0.5f || f2 > 2.0f || u2 < 0.5f || u2 > 2.0f) return false;
+    const float rf = dot3(right, fwd);
+    const float ru = dot3(right, up);
+    const float fu = dot3(fwd, up);
+    if (rf < -0.25f || rf > 0.25f || ru < -0.25f || ru > 0.25f || fu < -0.25f || fu > 0.25f) return false;
+    const float cx = right[1] * fwd[2] - right[2] * fwd[1];
+    const float cy = right[2] * fwd[0] - right[0] * fwd[2];
+    const float cz = right[0] * fwd[1] - right[1] * fwd[0];
+    const float det = cx * up[0] + cy * up[1] + cz * up[2];
+    return det > 0.5f && det < 2.0f;
+}
+
+template <class SetMatrixFn>
+bool world_entity_apply_orientation(uint64_t real_entity, const float right[4], const float fwd[4], const float up[4],
+                                    uint64_t expected_vfn, SetMatrixFn call_set_matrix) {
+    if (!world_valid_ptr(real_entity) || !world_valid_orthonormal_basis(right, fwd, up)) return false;
+    uint64_t vtable = 0;
+    __builtin_memcpy(&vtable, reinterpret_cast<const void*>(real_entity), sizeof vtable);
+    if (!world_valid_ptr(vtable)) return false;
+    uint64_t vfn = 0;
+    __builtin_memcpy(&vfn, reinterpret_cast<const void*>(vtable + kEntitySetMatrixVoff), sizeof vfn);
+    if (!world_valid_ptr(vfn)) return false;
+    if (expected_vfn && vfn != expected_vfn) return false;
+
+    alignas(16) float mat[16];
+    __builtin_memcpy(mat, reinterpret_cast<const void*>(real_entity + 0x40), sizeof mat);
+    mat[0] = right[0]; mat[1] = right[1]; mat[2] = right[2];
+    mat[4] = fwd[0];   mat[5] = fwd[1];   mat[6] = fwd[2];
+    mat[8] = up[0];    mat[9] = up[1];    mat[10] = up[2];
+    call_set_matrix(vfn, real_entity, mat);
+    return true;
+}
 
 inline bool world_swap_fn_slot(uint64_t slot_va, uint64_t expected, uint64_t replacement) {
     if (!world_valid_ptr(slot_va) || !world_valid_ptr(expected) || !world_valid_ptr(replacement)) return false;
@@ -515,6 +571,7 @@ void world_ped_keep_anim_uninstall();
 WorldKeepAnimDiag world_ped_keep_anim_diag();
 bool world_ped_flight_step(uint64_t real_entity, const float cmd_vel[4], bool set_in_air);
 void world_ped_flight_end(uint64_t real_entity);
+bool world_entity_set_orientation(uint64_t real_entity, const float right[4], const float fwd[4], const float up[4]);
 uint64_t world_ui_mgr();
 
 }

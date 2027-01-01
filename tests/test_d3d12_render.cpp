@@ -114,8 +114,8 @@ void host_d3d_overlay_commit(int slot, bool visible, float opacity) {
 void host_d3d_overlay_cancel(int slot) { ui::d3d_overlay_cancel(slot); }
 void host_d3d_overlay_hide() { ui::d3d_overlay_hide(); }
 
-// Controllable scene depth mock for host D3D12 render tests
-// (real PS5 RDNA2 untiler is verified in tests/test_scene_depth.cpp).
+// Controllable scene depth & live HDR env mocks for host D3D12 render tests
+// (real PS5 RDNA2 32bpp/64bpp untilers are verified in tests/test_scene_depth.cpp).
 static bool g_mock_depth_enabled = false;
 static uint32_t g_mock_depth_split_x = 0; // pixels with x < split_x get g_mock_depth_near
 static uint32_t g_mock_depth_ref_w = 1920;
@@ -123,6 +123,13 @@ static float g_mock_depth_near = 0.0f;
 static float g_mock_depth_far = 0.0f;
 static float g_mock_depth_near_plane = 0.05f;
 static float g_mock_depth_far_plane = 5000.0f;
+static std::atomic<uint32_t> g_mock_snap_slices{0};
+static std::atomic<uint32_t> g_mock_snap_commits{0};
+
+static bool g_mock_env_enabled = false;
+static float g_mock_env_sky[3] = {0.2f, 0.4f, 0.9f};
+static float g_mock_env_hor[3] = {0.5f, 0.45f, 0.4f};
+static float g_mock_env_gnd[3] = {0.08f, 0.08f, 0.09f};
 
 static float mock_apply_metre_bias(float z, float bias_metres, float lens_x, float lens_y) {
     if (!std::isfinite(z) || z <= 0.0f || !std::isfinite(bias_metres) || bias_metres == 0.0f) return z > 0.0f ? z : 0.0f;
@@ -146,6 +153,14 @@ static float mock_depth_to_metres(float z) {
 }
 
 bool host_scene_depth_begin_frame() { return g_mock_depth_enabled; }
+void host_scene_depth_snapshot_slice(uint32_t, uint32_t) {
+    if (g_mock_depth_enabled) g_mock_snap_slices.fetch_add(1u, std::memory_order_relaxed);
+}
+bool host_scene_depth_commit_snapshot() {
+    if (!g_mock_depth_enabled) return false;
+    g_mock_snap_commits.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
 bool host_scene_depth_available() { return g_mock_depth_enabled; }
 void host_scene_depth_fill_tile(uint32_t, uint32_t, uint32_t x0, uint32_t, uint32_t tw, uint32_t th,
                                 float out[64 * 64], float) {
@@ -195,6 +210,40 @@ float host_scene_depth_hud_vis(float u, float, float depth_m, float self_m, floa
 }
 void host_scene_depth_diag(char* buf, size_t cap) {
     if (buf && cap) snprintf(buf, cap, g_mock_depth_enabled ? "mock" : "stub");
+}
+void host_scene_depth_audit(char* buf, size_t cap) {
+    if (buf && cap) snprintf(buf, cap, g_mock_depth_enabled ? "depth=mock snap=1" : "depth=off");
+}
+
+bool host_scene_env_begin_frame() { return g_mock_env_enabled; }
+bool host_scene_env_available() { return g_mock_env_enabled; }
+bool host_scene_env_sample_grid(uint32_t gw, uint32_t gh, float* out_rgb,
+                                float out_sky[3], float out_hor[3], float out_gnd[3],
+                                float* out_mean_luma) {
+    if (!g_mock_env_enabled || gw == 0u || gh == 0u) return false;
+    float lsum = 0.0f;
+    for (uint32_t gy = 0; gy < gh; gy++) {
+        const float v = (static_cast<float>(gy) + 0.5f) / static_cast<float>(gh);
+        const float* band = (v < 0.333f) ? g_mock_env_sky : ((v < 0.666f) ? g_mock_env_hor : g_mock_env_gnd);
+        for (uint32_t gx = 0; gx < gw; gx++) {
+            const float r = band[0], g = band[1], b = band[2];
+            if (out_rgb) {
+                const size_t base = (static_cast<size_t>(gy) * gw + gx) * 3u;
+                out_rgb[base + 0u] = r;
+                out_rgb[base + 1u] = g;
+                out_rgb[base + 2u] = b;
+            }
+            lsum += 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        }
+    }
+    if (out_sky) std::memcpy(out_sky, g_mock_env_sky, 12);
+    if (out_hor) std::memcpy(out_hor, g_mock_env_hor, 12);
+    if (out_gnd) std::memcpy(out_gnd, g_mock_env_gnd, 12);
+    if (out_mean_luma) *out_mean_luma = lsum / static_cast<float>(gw * gh);
+    return true;
+}
+void host_scene_env_audit(char* buf, size_t cap) {
+    if (buf && cap) snprintf(buf, cap, g_mock_env_enabled ? "env=mock" : "env=off");
 }
 
 // Legacy surface stubs (should NOT be used by new d3d12 path; fail loudly if called unexpectedly)
@@ -549,7 +598,10 @@ struct FramePlan {
     float form_progress = 0.55f;
     bool mode_damaged = false;
     bool draw_thrusters = false;
+    bool jets_zero_len = false;
+    bool draw_veil = false;
     bool draw_sparks = false;
+    bool draw_repair_motes = false;
     bool draw_composite_vfx = false;
     bool draw_hud = false;
     bool hud_upload_atlas = false;
@@ -557,6 +609,7 @@ struct FramePlan {
     float sun_dir[3] = {0.48f, -0.58f, 0.66f};
     float sun_reach = 1.0f;
     float depth_tol_m = 0.0f;
+    float part_tol_m = 0.0f;
     bool simulate_env_capture_copy = false;
     std::vector<HudVertex> hud_verts;
     HudC hud_c{};
@@ -982,7 +1035,10 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
     } else if (plan.depth_tol_m > 0.0f) {
         K.form[2] = plan.depth_tol_m;
     }
-    if (plan.mode_damaged) {
+    if (plan.part_tol_m > 0.0f) {
+        K.part[2] = plan.part_tol_m;
+    }
+    if (plan.mode_damaged || plan.draw_repair_motes) {
         // 8 heated battle-damage crack impact sites across chest, shoulders, helmet
         const float sites[8][4] = {
             { 0.00f, -0.10f,  0.35f, 0.95f},
@@ -997,21 +1053,25 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
         for (int i = 0; i < 8; i++) std::memcpy(K.sick[i], sites[i], 16);
     }
     if (plan.draw_thrusters || plan.draw_composite_vfx) {
-        // 4 jets: left/right palms & left/right boots (in camera-relative coords)
+        // Exact shader_09 L4277-4790 nozzle units:
+        //   jet[j].w    = nozzle radius in metres (~0.042m palms, ~0.055m boots)
+        //   jet_to[j].w = plume length in metres (~0.85m palms, ~1.35m boots; 0 = OFF!)
         const float ox = plan.suit_origin[0] - plan.cam.pos[0];
         const float oy = plan.suit_origin[1] - plan.cam.pos[1];
         const float oz = plan.suit_origin[2] - plan.cam.pos[2];
         const float jpos[4][4] = {
-            {ox - 0.45f, oy + 0.02f, oz - 0.15f, 1.0f},
-            {ox + 0.45f, oy + 0.02f, oz - 0.15f, 1.0f},
-            {ox - 0.16f, oy + 0.02f, oz - 1.24f, 1.0f},
-            {ox + 0.16f, oy + 0.02f, oz - 1.24f, 1.0f},
+            {ox - 0.45f, oy + 0.02f, oz - 0.10f, 0.045f},
+            {ox + 0.45f, oy + 0.02f, oz - 0.10f, 0.045f},
+            {ox - 0.16f, oy + 0.02f, oz - 1.15f, 0.055f},
+            {ox + 0.16f, oy + 0.02f, oz - 1.15f, 0.055f},
         };
+        const float lp = plan.jets_zero_len ? 0.0f : 0.85f;
+        const float lb = plan.jets_zero_len ? 0.0f : 1.35f;
         const float jdir[4][4] = {
-            {-0.15f, 0.05f, -0.98f, 0.75f},
-            { 0.15f, 0.05f, -0.98f, 0.75f},
-            {-0.05f, 0.05f, -0.99f, 1.05f},
-            { 0.05f, 0.05f, -0.99f, 1.05f},
+            {-0.18f, 0.05f, -0.98f, lp},
+            { 0.18f, 0.05f, -0.98f, lp},
+            {-0.05f, 0.05f, -0.99f, lb},
+            { 0.05f, 0.05f, -0.99f, lb},
         };
         for (int i = 0; i < 4; i++) {
             std::memcpy(K.jet[i], jpos[i], 16);
@@ -1019,6 +1079,16 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
             std::memcpy(K.jet0[i], jpos[i], 16);
             std::memcpy(K.jet0_to[i], jdir[i], 16);
         }
+    }
+    if (plan.draw_veil) {
+        // Exact shader_09 L4792-4960 veil OBB slipstream around shoulders & fingertips
+        const float ox = plan.suit_origin[0] - plan.cam.pos[0];
+        const float oy = plan.suit_origin[1] - plan.cam.pos[1];
+        const float oz = plan.suit_origin[2] - plan.cam.pos[2];
+        K.veil[0] = ox; K.veil[1] = oy; K.veil[2] = oz + 0.10f; K.veil[3] = 0.85f;
+        K.veil_to[0] = 0.0f; K.veil_to[1] = 0.25f; K.veil_to[2] = -0.968f; K.veil_to[3] = 1.40f;
+        K.veil_side[0] = 1.0f; K.veil_side[1] = 0.0f; K.veil_side[2] = 0.0f; K.veil_side[3] = 0.55f;
+        K.veil_up[0] = 0.0f; K.veil_up[1] = 0.968f; K.veil_up[2] = 0.25f; K.veil_up[3] = 0.35f;
     }
     if (plan.draw_composite_vfx) {
         const float ox = plan.suit_origin[0] - plan.cam.pos[0];
@@ -1043,17 +1113,27 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
     fill_identity_bones(static_cast<float*>(map_res(g_h.bones_before)), plan.cam.pos, plan.suit_origin);
 
     if (plan.draw_sparks) {
+        // Exact shader_15 64-byte impact burst layout: [0..2]=pos, [3]=age, [8..10]=normal, [11]=seed, [12..14]=vel, [15]=scale
         float* sp = static_cast<float*>(map_res(g_h.spark_buf));
         std::memset(sp, 0, 0x600);
         const float ox = plan.suit_origin[0] - plan.cam.pos[0];
         const float oy = plan.suit_origin[1] - plan.cam.pos[1];
         const float oz = plan.suit_origin[2] - plan.cam.pos[2];
-        for (int i = 0; i < 12; i++) {
-            const float ang = static_cast<float>(i) * 0.52f;
+        for (int i = 0; i < 6; i++) {
+            const float ang = static_cast<float>(i) * 1.047f;
             float* s = sp + i * 16;
-            s[0] = ox + std::cos(ang) * 0.25f; s[1] = oy - 0.12f; s[2] = oz + 0.25f + std::sin(ang) * 0.25f; s[3] = 0.25f;
-            s[4] = std::cos(ang) * 4.0f; s[5] = -1.5f; s[6] = std::sin(ang) * 4.0f; s[7] = 1.0f;
-            s[8] = 1.0f; s[9] = 0.65f; s[10] = 0.2f; s[11] = 1.0f;
+            s[0] = ox + std::cos(ang) * 0.22f;
+            s[1] = oy - 0.15f;
+            s[2] = oz + 0.22f + std::sin(ang) * 0.22f;
+            s[3] = 0.14f + 0.04f * static_cast<float>(i % 3); // active burst age in (0, 0.70s)
+            s[8] = std::cos(ang) * 0.7f;
+            s[9] = -0.6f;
+            s[10] = std::sin(ang) * 0.4f;
+            s[11] = 17.3f + static_cast<float>(i) * 9.7f;
+            s[12] = std::cos(ang) * 1.2f;
+            s[13] = -0.5f;
+            s[14] = 0.8f;
+            s[15] = 1.0f;
         }
     }
 
@@ -1174,12 +1254,17 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
             com_call<void>(g_h.cl, 13, draw_idx_count, 1u, 0u, 0, 0u);
         }
 
-        // 3. Optional procedural sparks (shader_15 + shader_14)
+        // 3. Optional procedural sparks (shader_15 + shader_14 impact streaks, shader_19 + shader_14 nanotech motes)
         if (plan.draw_sparks) {
             com_call<void>(g_h.cl, 25, g_h.pso_sparks);
             com_call<void>(g_h.cl, 40, 1u, gpu_va(g_h.spark_buf));
-            com_call<void>(g_h.cl, 12, 6u, 12u * 46u, 0u, 0u);
+            com_call<void>(g_h.cl, 12, 6u, 6u * 46u, 0u, 0u);
             com_call<void>(g_h.cl, 40, 1u, gpu_va(g_h.bones_now));
+        }
+        if (plan.draw_repair_motes) {
+            com_call<void>(g_h.cl, 25, g_h.pso_dmg_sparks);
+            com_call<void>(g_h.cl, 40, 1u, gpu_va(g_h.bones_now));
+            com_call<void>(g_h.cl, 12, 6u, 120u, 0u, 0u);
         }
 
         // 4. Composite CS (shader_09): suit + volumetric trails + Mach cone + thruster halos -> comp_uav
@@ -2402,10 +2487,10 @@ void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jit
                              40, 210, 255, 130, 40, 210, 255, 130);
     }
 
-    // 2. Perspective-tilted Top-Left F.R.I.D.A.Y. panel + SDF border + 80 skewed crisp/SDF glyph quads
+    // 2. Perspective-tilted Top-Left F.R.I.D.A.Y. panel + SDF border (realistic P.z=240px!) + 80 gradient/crisp/SDF glyphs
     push_hud_tilted_quad(hv, 52.f + jitter_x, 42.f + jitter_y, 560.f + jitter_x, 66.f + jitter_y,
                          542.f + jitter_x, 265.f + jitter_y, 44.f + jitter_x, 232.f + jitter_y,
-                         -1.f, -1.f, 1.f, 1.f, 18.f, 5.f, 0.f, 0.2f,
+                         -1.f, -1.f, 1.f, 1.f, 18.f, 5.f, 240.f, 0.2f,
                          30, 200, 255, 170, 30, 200, 255, 170);
     for (int row = 0; row < 5; row++) {
         for (int col = 0; col < 16; col++) {
@@ -2414,14 +2499,15 @@ void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jit
             const float mode = (row == 0) ? 1.0f : -1.0f; // Mode 5 SDF header + Mode 3 crisp glyphs
             const float p0 = (row == 0) ? 4.0f : 1.0f;
             const float p1 = (row == 0) ? 0.5f : 0.0f;
+            // Include per-vertex gradient glyphs (top bright cyan -> bottom deep blue) to verify gradient fast path!
             push_hud_tilted_quad(hv, bx, by, bx + 26.f, by + 1.4f, bx + 25.f, by + 27.4f, bx - 1.f, by + 26.f,
                                  (16.f + static_cast<float>(col * 18)) / kAW, 16.f / kAH,
                                  (38.f + static_cast<float>(col * 18)) / kAW, 54.f / kAH,
-                                 p0, p1, 0.f, mode, 170, 242, 255, 245, 170, 242, 255, 245);
+                                 p0, p1, 0.f, mode, 170, 242, 255, 245, 90, 195, 255, 220);
         }
     }
 
-    // 3. Curved Bottom Compass Arc + Speed/Alt Gauges (90 rotated Mode 4 ticks + 40 tilted text glyphs)
+    // 3. Curved Bottom Compass Arc + Speed/Alt Gauges (90 rotated Mode 4 ticks with REALISTIC P.z = 12..24 px!)
     for (int i = 0; i < 90; i++) {
         const float a = -0.9f + static_cast<float>(i) * (1.8f / 89.0f);
         const float ca = std::cos(a), sa = std::sin(a);
@@ -2433,7 +2519,7 @@ void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jit
         const float nx = sa * len, ny = -ca * len;
         push_hud_tilted_quad(hv, rx - tx, ry - ty, rx + tx, ry + ty,
                              rx + nx + tx, ry + ny + ty, rx + nx - tx, ry + ny - ty,
-                             -1.f, 0.f, 1.f, 1.f, 0.4f, 1.5f, 0.f, 0.0f,
+                             -1.f, 0.f, 1.f, 1.f, 0.4f, 1.5f, len, 0.0f,
                              80, 230, 255, 210, 80, 230, 255, 210);
     }
     for (int i = 0; i < 40; i++) {
@@ -2445,7 +2531,7 @@ void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jit
                              1.f, 0.f, 0.f, -1.0f, 150, 238, 255, 235, 150, 238, 255, 235);
     }
 
-    // 4. Top-Right Rotated Arc Reactor Dial (Mode 7 radial dot + 24 rotated Mode 4 bars)
+    // 4. Top-Right Rotated Arc Reactor Dial (Mode 7 radial dot + 24 rotated Mode 4 bars with REALISTIC P.z = 22px!)
     push_hud_tilted_quad(hv, 1615.f + jitter_x, 75.f + jitter_y, 1825.f + jitter_x, 60.f + jitter_y,
                          1840.f + jitter_x, 270.f + jitter_y, 1630.f + jitter_x, 285.f + jitter_y,
                          -1.f, -1.f, 1.f, 1.f, 0.7f, 0.15f, 0.f, 3.0f,
@@ -2459,11 +2545,14 @@ void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jit
         const float nx = ca * 22.f, ny = sa * 22.f;
         push_hud_tilted_quad(hv, cx - tx, cy - ty, cx + tx, cy + ty,
                              cx + nx + tx, cy + ny + ty, cx + nx - tx, cy + ny - ty,
-                             -1.f, 0.f, 1.f, 1.f, 0.5f, 1.2f, 0.f, 0.0f,
+                             -1.f, 0.f, 1.f, 1.f, 0.5f, 1.2f, 22.0f, 0.0f,
                              100, 240, 255, 225, 100, 240, 255, 225);
     }
 
-    // 5. Bottom-Right Tilted Integrity Silhouette (Mode 7b, P.z > 0.5)
+    // 5. Axis-aligned Quad Integrity Silhouette (P.z > 0.5, P.w < -0.5) + Tilted Integrity Silhouette
+    push_hud_quad(hv, 1480.f + jitter_x, 670.f + jitter_y, 1595.f + jitter_x, 935.f + jitter_y,
+                  512.f / kAW, 16.f / kAH, 608.f / kAW, 240.f / kAH,
+                  1.f, 0.f, 1.0f, -1.0f, 0, 0, 0, 255);
     push_hud_tilted_quad(hv, 1650.f + jitter_x, 670.f + jitter_y, 1790.f + jitter_x, 658.f + jitter_y,
                          1780.f + jitter_x, 935.f + jitter_y, 1640.f + jitter_x, 947.f + jitter_y,
                          512.f / kAW, 16.f / kAH, 608.f / kAW, 240.f / kAH,
@@ -2666,6 +2755,293 @@ void test_shader10_pbr_lighting_and_contrast_parity() {
     T_GT(std::get<4>(night), std::get<0>(night) * 6.0);
 }
 
+// ---------------------------------------------------------------------------
+// Test 11: Run 4 Exact shader_09 Thrusters (jet.w radius / jet_to.w length),
+//          Veil Slipstream, and shader_14/15/19 Analytic Sparks & Repair Motes
+// ---------------------------------------------------------------------------
+void test_run4_thrusters_veil_and_analytic_sparks() {
+    const std::string out_dir = vtest::render_out_dir();
+    vtest::ensure_dir(out_dir);
+
+    int ow = 0, oh = 0;
+    FramePlan base{};
+    base.render_w = 1920; base.render_h = 1080;
+    base.cam = {{0.0f, -2.90f, -0.15f}, {0.0f, 0.0f, -0.35f}, 58.0f, 0.05f, 5000.0f};
+    base.all_7_groups = false;
+
+    std::vector<uint32_t> img_base, img_off, img_jets, img_all_fx;
+    run_frame_and_decode(&base, &img_base, &ow, &oh);
+
+    // 1. Verify jet[j].w = 0.045m (radius) with jet_to[j].w = 0.0m (length == 0) emits ZERO plumes!
+    FramePlan off_plan = base;
+    off_plan.draw_thrusters = true;
+    off_plan.jets_zero_len = true;
+    run_frame_and_decode(&off_plan, &img_off, &ow, &oh);
+    d3d12::SuitAuditSnap snap_off{};
+    d3d12::suit_get_audit_snap(snap_off);
+    T_EQ(snap_off.active_jets, 0u);
+    int off_extra = 0;
+    for (size_t i = 0; i < img_off.size(); i++) {
+        if ((img_base[i] >> 24) < 8 && (img_off[i] >> 24) >= 16) off_extra++;
+    }
+    T_EQ(off_extra, 0);
+
+    // 2. Active 4-nozzle thrusters (palms + boots): bright white-gold Mach core + warm orange halo!
+    FramePlan jet_plan = base;
+    jet_plan.draw_thrusters = true;
+    run_frame_and_decode(&jet_plan, &img_jets, &ow, &oh);
+    d3d12::SuitAuditSnap snap_jets{};
+    d3d12::suit_get_audit_snap(snap_jets);
+    T_EQ(snap_jets.active_jets, 4u);
+    T_NEAR(snap_jets.jet_r[0], 0.045, 0.002);
+    T_NEAR(snap_jets.jet_len[2], 1.35, 0.02);
+
+    int jet_extra = 0, jet_hot_core = 0, jet_orange = 0;
+    for (size_t i = 0; i < img_jets.size(); i++) {
+        if ((img_base[i] >> 24) < 8 && (img_jets[i] >> 24) >= 24) {
+            jet_extra++;
+            const uint32_t r = (img_jets[i] >> 16) & 255u;
+            const uint32_t g = (img_jets[i] >> 8) & 255u;
+            const uint32_t b = img_jets[i] & 255u;
+            if (r > 215 && g > 175) jet_hot_core++;
+            if (r > 130 && r > b + 35) jet_orange++;
+        }
+    }
+    std::printf("    [Run4 Jets] active=%u extra_px=%d hot_core=%d warm_orange=%d\n",
+                snap_jets.active_jets, jet_extra, jet_hot_core, jet_orange);
+    T_GT(jet_extra, 1500);
+    T_GT(jet_hot_core, 150);
+    T_GT(jet_orange, 800);
+
+    // 3. Full flight VFX combo: 4 thrusters + veil slipstream + shader_15 ballistic sparks + shader_19 nanotech repair motes!
+    FramePlan fx_plan = base;
+    fx_plan.draw_thrusters = true;
+    fx_plan.draw_veil = true;
+    fx_plan.draw_sparks = true;
+    fx_plan.draw_repair_motes = true;
+    run_frame_and_decode(&fx_plan, &img_all_fx, &ow, &oh);
+    d3d12::SuitAuditSnap snap_fx{};
+    d3d12::suit_get_audit_snap(snap_fx);
+    T_CHECK(vtest::write_png_straight_argb_over_bg(out_dir + "/10_run4_thrusters_veil_sparks.png",
+                                                   img_all_fx.data(), ow, oh, 10, 14, 24));
+    T_EQ(snap_fx.veil_active, 1u);
+    T_GT(snap_fx.spark_quads, 100u);
+    int fx_over_jets = 0;
+    for (size_t i = 0; i < img_all_fx.size(); i++) {
+        if (img_all_fx[i] != img_jets[i]) fx_over_jets++;
+    }
+    std::printf("    [Run4 Veil+Sparks+Motes] veil=%u spark_quads=%u diff_over_jets=%d bloom_tiles=%u\n",
+                snap_fx.veil_active, snap_fx.spark_quads, fx_over_jets, snap_fx.bloom_tiles);
+    T_GT(fx_over_jets, 2000);
+    T_GT(snap_fx.bloom_tiles, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: Run 4 Standalone Arc Reactor Depth Tolerance (part.z == 0.040m),
+//          Parallel Onion Snapshot, Emissive Bloom Halo, and Silhouette FXAA
+// ---------------------------------------------------------------------------
+void test_run4_reactor_depth_tol_bloom_and_fxaa() {
+    // Isolate chest Arc Reactor triangles (mat_id == 3 near chest z in [0.15, 0.55], y < 0)
+    std::vector<uint32_t> reactor_idx;
+    const auto& verts = g_assets.suit_it.verts;
+    const auto& idx = g_assets.suit_it.indices;
+    const uint32_t n_idx = g_assets.suit_it.group_index_count[0];
+    for (uint32_t i = 0; i + 2 < n_idx; i += 3) {
+        const auto& v0 = verts[idx[i + 0]];
+        const auto& v1 = verts[idx[i + 1]];
+        const auto& v2 = verts[idx[i + 2]];
+        if ((v0.kind[0] & 63u) == 3u && v0.pos[1] < -0.05f && v0.pos[2] > 0.15f && v0.pos[2] < 0.50f &&
+            (v1.kind[0] & 63u) == 3u && (v2.kind[0] & 63u) == 3u) {
+            reactor_idx.push_back(idx[i + 0]);
+            reactor_idx.push_back(idx[i + 1]);
+            reactor_idx.push_back(idx[i + 2]);
+        }
+    }
+    T_GT(reactor_idx.size(), 90u);
+    T_LT(reactor_idx.size(), 60000u); // triggers g_standalone_reactor == true!
+
+    auto metres_to_rz = [](float m) -> float {
+        const float lx = (0.05f * 5000.0f) / (5000.0f - 0.05f);
+        const float ly = 1.0f / 5000.0f;
+        return (1.0f - m * ly) * lx / m;
+    };
+
+    // Camera at y = -1.60 -> chest reactor sits at ~1.43m depth!
+    FramePlan rp{};
+    rp.render_w = 1920; rp.render_h = 1080;
+    rp.cam = {{0.0f, -1.60f, 0.35f}, {0.0f, 0.0f, 0.35f}, 55.0f, 0.05f, 5000.0f};
+    rp.custom_indices = &reactor_idx;
+    rp.run_shadow = false;
+    rp.part_tol_m = 0.040f; // Exact VIronMan standalone reactor part.z (previously rejected by strict pm > 0.04f!)
+
+    // A. Unoccluded baseline + verify emissive bloom halo & FXAA!
+    g_mock_depth_enabled = false;
+    std::vector<uint32_t> img_r_open, img_r_shirt, img_r_back;
+    int ow = 0, oh = 0;
+    run_frame_and_decode(&rp, &img_r_open, &ow, &oh);
+    const PixelBox open_box = measure_box(img_r_open, ow, oh, 0, 0, -1, -1, 16);
+    d3d12::SuitAuditSnap s_open{};
+    d3d12::suit_get_audit_snap(s_open);
+    T_EQ(s_open.standalone_reactor, 1u);
+    T_GE(s_open.tol_m, 0.10f);
+    T_GT(s_open.bloom_tiles, 0u);
+    T_GT(open_box.count, 500);
+
+    // Count translucent antialiased/bloom halo pixels (0 < a < 240)
+    int soft_halo_px = 0;
+    for (uint32_t p : img_r_open) {
+        const uint32_t a = p >> 24;
+        if (a >= 8u && a <= 235u) soft_halo_px++;
+    }
+    T_GT(soft_halo_px, 100);
+
+    // B. Shirt / pyramid-dilated chest 5cm closer than reactor (~1.38m): MUST SURVIVE!
+    g_mock_snap_slices.store(0u, std::memory_order_relaxed);
+    g_mock_snap_commits.store(0u, std::memory_order_relaxed);
+    g_mock_depth_enabled = true;
+    g_mock_depth_split_x = 1920u;
+    g_mock_depth_near = metres_to_rz(1.38f);
+    run_frame_and_decode(&rp, &img_r_shirt, &ow, &oh);
+    const PixelBox shirt_box = measure_box(img_r_shirt, ow, oh, 0, 0, -1, -1, 16);
+    T_GT(g_mock_snap_slices.load(std::memory_order_relaxed), 0u);
+    T_GT(g_mock_snap_commits.load(std::memory_order_relaxed), 0u);
+
+    // C. Jason's back / wall 30cm closer than reactor (~1.10m): MUST BE 100% OCCLUDED!
+    g_mock_depth_near = metres_to_rz(1.10f);
+    run_frame_and_decode(&rp, &img_r_back, &ow, &oh);
+    const PixelBox back_box = measure_box(img_r_back, ow, oh, 0, 0, -1, -1, 16);
+    d3d12::SuitAuditSnap s_back{};
+    d3d12::suit_get_audit_snap(s_back);
+
+    std::printf("    [Run4 Reactor Z+Bloom+FXAA] tol=%.3f open=%d shirt@5cm=%d back@30cm=%d halo_px=%d zcull=%u/%u snap=%u/%u\n",
+                s_open.tol_m, open_box.count, shirt_box.count, back_box.count, soft_halo_px,
+                s_back.z_culled_px, s_back.z_tested_px,
+                g_mock_snap_slices.load(), g_mock_snap_commits.load());
+    T_GT(shirt_box.count, open_box.count / 2);
+    T_EQ(back_box.count, 0);
+    T_GT(s_back.z_culled_px, 100u);
+
+    g_mock_depth_enabled = false;
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: Run 4 Live GTA VI HDR Scene Color / IBL Reflections Parity
+// ---------------------------------------------------------------------------
+void test_run4_live_hdr_ibl_reflections() {
+    const std::string out_dir = vtest::render_out_dir();
+    vtest::ensure_dir(out_dir);
+
+    auto measure_rb = [](const std::vector<uint32_t>& img) {
+        double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+        int n = 0;
+        for (uint32_t p : img) {
+            if ((p >> 24) < 220u) continue;
+            const uint32_t r = (p >> 16) & 255u;
+            const uint32_t g = (p >> 8) & 255u;
+            const uint32_t b = p & 255u;
+            // Exclude emissive cyan Arc Reactor/eyes so we measure metallic armor reflection tint!
+            if (b > 165u && g > 155u && b > r + 25u) continue;
+            sum_r += r; sum_g += g; sum_b += b;
+            n++;
+        }
+        return std::make_tuple(n ? sum_r / n : 0.0, n ? sum_g / n : 0.0, n ? sum_b / n : 0.0);
+    };
+
+    FramePlan p{};
+    p.render_w = 1920; p.render_h = 1080;
+    p.cam = {{0.0f, -2.10f, 0.50f}, {0.0f, 0.0f, 0.08f}, 55.0f, 0.05f, 5000.0f};
+    p.all_7_groups = false;
+    p.use_custom_sun = true;
+    p.sun_dir[0] = 0.3f; p.sun_dir[1] = -0.4f; p.sun_dir[2] = 0.5f;
+    p.sun_reach = 0.0f; // shaded/indirect so reflections dominate!
+
+    // A. Cool cyan Vice City ocean/sky HDR environment
+    g_mock_env_enabled = true;
+    g_mock_env_sky[0] = 0.10f; g_mock_env_sky[1] = 0.75f; g_mock_env_sky[2] = 2.40f;
+    g_mock_env_hor[0] = 0.12f; g_mock_env_hor[1] = 0.90f; g_mock_env_hor[2] = 1.90f;
+    g_mock_env_gnd[0] = 0.04f; g_mock_env_gnd[1] = 0.12f; g_mock_env_gnd[2] = 0.25f;
+    std::vector<uint32_t> img_cool, img_warm, img_huge_hdr;
+    int ow = 0, oh = 0;
+    run_frame_and_decode(&p, &img_cool, &ow, &oh);
+    d3d12::SuitAuditSnap s_live{};
+    d3d12::suit_get_audit_snap(s_live);
+    T_EQ(s_live.live_ibl, 1u);
+
+    // B. Warm magenta/orange Vice City sunset neon HDR environment
+    g_mock_env_sky[0] = 2.60f; g_mock_env_sky[1] = 0.32f; g_mock_env_sky[2] = 0.85f;
+    g_mock_env_hor[0] = 3.20f; g_mock_env_hor[1] = 0.70f; g_mock_env_hor[2] = 0.18f;
+    g_mock_env_gnd[0] = 0.35f; g_mock_env_gnd[1] = 0.10f; g_mock_env_gnd[2] = 0.08f;
+    run_frame_and_decode(&p, &img_warm, &ow, &oh);
+    T_CHECK(vtest::write_png_straight_argb_over_bg(out_dir + "/11_run4_live_hdr_ibl_sunset.png",
+                                                   img_warm.data(), ow, oh, 28, 12, 24));
+
+    // C. Extreme raw unexposed HDR values (e.g. 24.0 linear!) MUST NOT blow out shaded armor!
+    g_mock_env_sky[0] = 24.0f; g_mock_env_sky[1] = 24.0f; g_mock_env_sky[2] = 24.0f;
+    g_mock_env_hor[0] = 20.0f; g_mock_env_hor[1] = 20.0f; g_mock_env_hor[2] = 20.0f;
+    g_mock_env_gnd[0] = 8.0f;  g_mock_env_gnd[1] = 8.0f;  g_mock_env_gnd[2] = 8.0f;
+    run_frame_and_decode(&p, &img_huge_hdr, &ow, &oh);
+    g_mock_env_enabled = false;
+
+    auto cool_rgb = measure_rb(img_cool);
+    auto warm_rgb = measure_rb(img_warm);
+    auto huge_rgb = measure_rb(img_huge_hdr);
+    const double cool_rb = std::get<0>(cool_rgb) / std::max(1.0, std::get<2>(cool_rgb));
+    const double warm_rb = std::get<0>(warm_rgb) / std::max(1.0, std::get<2>(warm_rgb));
+    const double huge_luma = 0.2126 * std::get<0>(huge_rgb) + 0.7152 * std::get<1>(huge_rgb) + 0.0722 * std::get<2>(huge_rgb);
+    std::printf("    [Run4 Live HDR IBL] cool=(%.1f,%.1f,%.1f R/B=%.2f) warm=(%.1f,%.1f,%.1f R/B=%.2f) hugeHDR_luma=%.1f\n",
+                std::get<0>(cool_rgb), std::get<1>(cool_rgb), std::get<2>(cool_rgb), cool_rb,
+                std::get<0>(warm_rgb), std::get<1>(warm_rgb), std::get<2>(warm_rgb), warm_rb, huge_luma);
+    T_GT(warm_rb, cool_rb * 1.45);
+    T_LT(huge_luma, 75.0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 14: Run 4 Mod-Agnostic D3D12 Coverage & Debug Auditor Self-Test
+// ---------------------------------------------------------------------------
+void test_run4_d3d12_coverage_auditor() {
+    T_CHECK(!d3d12::d3d12_get_audit_verbose());
+    d3d12::d3d12_set_audit_verbose(true);
+    T_CHECK(d3d12::d3d12_get_audit_verbose());
+    d3d12::d3d12_set_audit_verbose(false);
+    T_CHECK(!d3d12::d3d12_get_audit_verbose());
+
+    uint64_t impl_c = 0, stub_c = 0;
+    uint32_t notimpl_c = 0;
+    d3d12::audit_get_com_counts(impl_c, stub_c, notimpl_c);
+    T_GT(impl_c, 50ull);
+    T_EQ(notimpl_c, 0u);
+    T_GT(d3d12::audit_get_shader_draws(d3d12::ShaderId::PsSolid), 0ull);
+    T_GT(d3d12::audit_get_shader_draws(d3d12::ShaderId::PsHud), 0ull);
+
+    const uint32_t unk_before = d3d12::audit_get_unknown_shaders();
+    d3d12::audit_shader_created(d3d12::ShaderId::Unknown, 0x123456789abcdef0ull);
+    T_EQ(d3d12::audit_get_unknown_shaders(), unk_before + 1u);
+
+    d3d12::SuitAuditSnap s{};
+    d3d12::HudAuditSnap h{};
+    d3d12::suit_get_audit_snap(s);
+    d3d12::hud_get_audit_snap(h);
+
+    char l_ztol[256]{}, l_cov[256]{}, l_fx[256]{}, l_sh[256]{};
+    d3d12::audit_format_depth_line(s, nullptr, 0u, 0u, l_ztol, sizeof(l_ztol));
+    d3d12::audit_format_coverage_line(s, h, l_cov, sizeof(l_cov));
+    d3d12::audit_format_vfx_hud_line(s, h, l_fx, sizeof(l_fx));
+    d3d12::audit_format_shader_line(l_sh, sizeof(l_sh));
+
+    std::printf("    [Auditor lines]\n      %s (%zuB)\n      %s (%zuB)\n      %s (%zuB)\n      %s (%zuB)\n",
+                l_ztol, std::strlen(l_ztol), l_cov, std::strlen(l_cov),
+                l_fx, std::strlen(l_fx), l_sh, std::strlen(l_sh));
+    // Every audit line MUST stay well under logf()'s 256B truncation limit!
+    T_GT(std::strlen(l_ztol), 20u);
+    T_LT(std::strlen(l_ztol), 230u);
+    T_GT(std::strlen(l_cov), 30u);
+    T_LT(std::strlen(l_cov), 230u);
+    T_GT(std::strlen(l_fx), 20u);
+    T_LT(std::strlen(l_fx), 230u);
+    T_GT(std::strlen(l_sh), 15u);
+    T_LT(std::strlen(l_sh), 230u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2692,6 +3068,10 @@ int main(int argc, char** argv) {
     T_RUN(test_scene_depth_occlusion);
     T_RUN(test_realistic_vironman_stress_benchmark);
     T_RUN(test_shader10_pbr_lighting_and_contrast_parity);
+    T_RUN(test_run4_thrusters_veil_and_analytic_sparks);
+    T_RUN(test_run4_reactor_depth_tol_bloom_and_fxaa);
+    T_RUN(test_run4_live_hdr_ibl_reflections);
+    T_RUN(test_run4_d3d12_coverage_auditor);
 
     g_h.release_all();
     d3d12_forget(Gone{0, ~0ull});

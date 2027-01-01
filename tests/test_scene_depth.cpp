@@ -830,6 +830,541 @@ void test_performance_budget() {
     EXPECT(per_frame_b_ms < 5.0, "Single-threaded ASan 60-tile metre-biased decode well within budget");
 }
 
+// Helper encoders for R11G11B10_FLOAT and R16G16B16A16_FLOAT golden unit tests.
+uint32_t encode_uf11(float f) {
+    if (f <= 0.0f) return 0u;
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, 4u);
+    const uint32_t e = (bits >> 23) & 0xffu;
+    const uint32_t m = bits & 0x7fffffu;
+    if (e == 255u) return (31u << 6) | (m ? 1u : 0u);
+    if (e < 113u) {
+        // Subnormal
+        const int shift = 113 - static_cast<int>(e);
+        if (shift > 7) return 0u;
+        const uint32_t sig = (0x800000u | m) >> (17 + shift);
+        return sig & 0x3fu;
+    }
+    const uint32_t e5 = e - 112u;
+    if (e5 >= 31u) return (30u << 6) | 0x3fu;
+    return (e5 << 6) | (m >> 17);
+}
+
+uint32_t encode_uf10(float f) {
+    if (f <= 0.0f) return 0u;
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, 4u);
+    const uint32_t e = (bits >> 23) & 0xffu;
+    const uint32_t m = bits & 0x7fffffu;
+    if (e == 255u) return (31u << 5) | (m ? 1u : 0u);
+    if (e < 113u) {
+        const int shift = 113 - static_cast<int>(e);
+        if (shift > 6) return 0u;
+        const uint32_t sig = (0x800000u | m) >> (18 + shift);
+        return sig & 0x1fu;
+    }
+    const uint32_t e5 = e - 112u;
+    if (e5 >= 31u) return (30u << 5) | 0x1fu;
+    return (e5 << 5) | (m >> 18);
+}
+
+uint32_t pack_r11g11b10f(float r, float g, float b) {
+    return (encode_uf11(r) & 0x7ffu) |
+           ((encode_uf11(g) & 0x7ffu) << 11) |
+           ((encode_uf10(b) & 0x3ffu) << 22);
+}
+
+uint16_t encode_f16(float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, 4u);
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    const uint32_t e = (bits >> 23) & 0xffu;
+    const uint32_t m = bits & 0x7fffffu;
+    if (e == 255u) return static_cast<uint16_t>(sign | (31u << 10) | (m ? 1u : 0u));
+    if (e < 113u) {
+        const int shift = 113 - static_cast<int>(e);
+        if (shift > 11) return sign;
+        const uint32_t sig = (0x800000u | m) >> (13 + shift);
+        return static_cast<uint16_t>(sign | (sig & 0x3ffu));
+    }
+    const uint32_t e5 = e - 112u;
+    if (e5 >= 31u) return static_cast<uint16_t>(sign | (30u << 10) | 0x3ffu);
+    return static_cast<uint16_t>(sign | (e5 << 10) | (m >> 13));
+}
+
+uint64_t pack_rgba16f(float r, float g, float b, float a = 1.0f) {
+    return static_cast<uint64_t>(encode_f16(r)) |
+           (static_cast<uint64_t>(encode_f16(g)) << 16) |
+           (static_cast<uint64_t>(encode_f16(b)) << 32) |
+           (static_cast<uint64_t>(encode_f16(a)) << 48);
+}
+
+// =============================================================================
+// TEST 7: 4-Worker Parallel Onion RAM Snapshot & Mid-Frame GPU Mutation Immunity
+// =============================================================================
+void test_parallel_onion_snapshot() {
+    using namespace vp::ui;
+    printf("[TEST 7] 4-worker parallel Onion RAM snapshot & source-mutation immunity...\n");
+
+    constexpr uint32_t kPyrW = 1024u, kPyrH = 512u;
+    uint64_t off = 0u, sz = 0u;
+    uint32_t aw = 0u, ah = 0u;
+    scene_depth_mip0_layout_32bpp(kPyrW, kPyrH, 1u, kDepthSw256BS, &off, &sz, &aw, &ah);
+    EXPECT_EQ(sz, 2097152ull, "1024x512 SW_256B_S mip0 size is 2MB");
+
+    std::vector<float> linear(kPyrW * kPyrH, 0.0f);
+    for (uint32_t y = 0u; y < kPyrH; y++) {
+        for (uint32_t x = 0u; x < kPyrW; x++) {
+            const float z_m = 2.0f + 0.03f * static_cast<float>(x) + 0.05f * static_cast<float>(y);
+            linear[y * kPyrW + x] = metres_to_rev_z(z_m, 0.15f, 10000.0f);
+        }
+    }
+    std::vector<uint8_t> vram(static_cast<size_t>(sz), 0u);
+    swizzle_depth_32f(linear.data(), kPyrW, kPyrH, aw, kDepthSw256BS, vram.data());
+
+    SceneDepthDesc d{};
+    d.mip0_ptr = vram.data();
+    d.base_va = reinterpret_cast<uint64_t>(vram.data());
+    d.mip0_bytes = sz;
+    d.width = kPyrW;
+    d.height = kPyrH;
+    d.aligned_w = aw;
+    d.aligned_h = ah;
+    d.active_u_scale = 1.0f;
+    d.active_v_scale = 1.0f;
+    d.near_plane = 0.15f;
+    d.far_plane = 10000.0f;
+    d.probe_center = linear[(kPyrH / 2u) * kPyrW + (kPyrW / 2u)];
+    d.probe_min = 0.002f;
+    d.probe_max = 0.075f;
+    d.sw_mode = kDepthSw256BS;
+    d.dxgi_format = 41u;
+    d.mip_count = 10u;
+    d.bpp = 4u;
+    d.source = kDepthSourcePyramid;
+    d.valid = 1u;
+
+    EXPECT_EQ(scene_depth_snapshot_bytes(d), static_cast<size_t>(sz), "snapshot_bytes matches mip0_bytes");
+    SceneDepthDesc invalid_d{};
+    EXPECT_EQ(scene_depth_snapshot_bytes(invalid_d), 0u, "snapshot_bytes(invalid) == 0");
+
+    // Capture golden reference tile BEFORE snapshot/mutation
+    alignas(16) float ref_tile[64 * 64];
+    scene_depth_fill_tile(d, 1920u, 1080u, 640u, 320u, 64u, 64u, ref_tile);
+
+    // Undersized buffer must be rejected cleanly
+    std::vector<uint8_t> too_small(1024u, 0xAAu);
+    EXPECT(!scene_depth_commit_snapshot(&d, too_small.data(), too_small.size()),
+           "Undersized snapshot buffer rejected");
+    EXPECT_EQ(d.snapshotted, 0u, "snapshotted remains 0 on rejected commit");
+
+    // Test exact partition across worker counts 1, 3, 4, 7 on full 2MB buffer
+    std::vector<uint8_t> snap(static_cast<size_t>(sz), 0xCCu);
+    const uint32_t worker_counts[] = {1u, 3u, 4u, 7u};
+    for (uint32_t nw : worker_counts) {
+        memset(snap.data(), 0xCC, snap.size());
+        for (uint32_t w = 0u; w < nw; w++) {
+            scene_depth_snapshot_slice(d, snap.data(), snap.size(), w, nw);
+        }
+        EXPECT(memcmp(snap.data(), vram.data(), snap.size()) == 0,
+               "Parallel snapshot slices reconstruct exact bit-identical 2MB buffer");
+    }
+
+    // Test non-64B-aligned tail sizes (16B & 137B) under 4 workers
+    {
+        const size_t odd_sizes[] = {16u, 137u, 255u};
+        for (size_t osz : odd_sizes) {
+            std::vector<uint8_t> src(osz), dst(osz, 0x55u);
+            for (size_t i = 0u; i < osz; i++) src[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+            SceneDepthDesc td = d;
+            td.mip0_ptr = src.data();
+            td.mip0_bytes = osz;
+            for (uint32_t w = 0u; w < 4u; w++) {
+                scene_depth_snapshot_slice(td, dst.data(), dst.size(), w, 4u);
+            }
+            EXPECT(memcmp(dst.data(), src.data(), osz) == 0, "Odd-size 4-worker slice copy exact");
+        }
+    }
+
+    // Commit snapshot and mutate source VRAM (simulating mid-frame GPU Pass 0x41/0x42/0x52 overwrite!)
+    EXPECT(scene_depth_commit_snapshot(&d, snap.data(), snap.size()), "Commit snapshot succeeds");
+    EXPECT_EQ(d.snapshotted, 1u, "d.snapshotted == 1 after commit");
+    EXPECT(d.mip0_ptr == snap.data(), "d.mip0_ptr points to frozen Onion RAM buffer");
+
+    memset(vram.data(), 0xFF, vram.size()); // Destroy source Garlic VRAM!
+    alignas(16) float post_tile[64 * 64];
+    scene_depth_fill_tile(d, 1920u, 1080u, 640u, 320u, 64u, 64u, post_tile);
+    EXPECT(memcmp(ref_tile, post_tile, sizeof ref_tile) == 0,
+           "Frozen Onion snapshot is 100% immune to mid-frame GPU VRAM overwrite");
+
+    // Audit line check (must include snap=1, zc=, t=, b=, r95= and stay < 200 chars!)
+    char audit[256]{};
+    scene_depth_format_audit(d, audit, sizeof audit, nullptr);
+    printf("  audit(z): %s (len=%zu)\n", audit, strlen(audit));
+    EXPECT(strlen(audit) > 40u && strlen(audit) < 200u, "Depth audit line strictly < 200 chars");
+    EXPECT(strstr(audit, "src=pyr 1024x512 sw=1 m=10 drs=1.00x1.00 snap=1") != nullptr,
+           "Depth audit includes layout + snap=1");
+    EXPECT(strstr(audit, " t=") != nullptr && strstr(audit, " b=") != nullptr && strstr(audit, " r95=") != nullptr,
+           "Depth audit includes top/bot/r95 samples");
+
+    // Benchmark 2MB snapshot copy (4 slices sequentially; 4 workers ~= 1/4)
+    SceneDepthDesc bench_d = d;
+    bench_d.mip0_ptr = vram.data();
+    struct timespec t0{}, t1{};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    constexpr int kCopyIters = 40;
+    for (int it = 0; it < kCopyIters; it++) {
+        for (uint32_t w = 0u; w < 4u; w++) {
+            scene_depth_snapshot_slice(bench_d, snap.data(), snap.size(), w, 4u);
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double copy_ms =
+        ((static_cast<double>(t1.tv_sec - t0.tv_sec) * 1000.0) +
+         (static_cast<double>(t1.tv_nsec - t0.tv_nsec) * 1e-6)) /
+        static_cast<double>(kCopyIters);
+    printf("  2MB snapshot (1 thread): %.3f ms (4 workers ~= %.3f ms)\n", copy_ms, copy_ms * 0.25);
+    EXPECT(copy_ms < 25.0, "2MB Onion snapshot well within budget even under ASan");
+}
+
+// =============================================================================
+// TEST 8: 64bpp RDNA2 Swizzle, HDR Decoders, Live Scene Env Acquisition & IBL Grid
+// =============================================================================
+void test_64bpp_swizzle_and_hdr_env_ibl() {
+    using namespace vp::ui;
+    printf("[TEST 8] 64bpp RDNA2 swizzle, HDR decoders, SceneEnvDesc acquisition & IBL sampling...\n");
+
+    // 8A: Exact 64bpp swizzle vs Mesa PATTERNS_4K[3], PATTERNS_64K[3], & D3D12 64bpp Standard Swizzle!
+    static constexpr int8_t kPatS64[16] = {0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5, -5, 6, -6, 7};
+    static constexpr int8_t kPatD64[16] = {0, 0, 0, 1, -1, 2, 3, -2, -3, 4, -4, 5, -5, 6, -6, 7};
+    constexpr uint32_t kDx12XBytes64 = 0xAACFu;
+    constexpr uint32_t kDx12Y64      = 0x5530u;
+
+    for (uint32_t y = 0u; y < 64u; y++) {
+        for (uint32_t x = 0u; x < 128u; x++) {
+            const uint32_t dx12_64k = ref_pdep_u32(x * 8u, kDx12XBytes64) | ref_pdep_u32(y, kDx12Y64);
+            const uint32_t mesa_64k = ref_addrlib_in_tile(kPatS64, 16u, x, y);
+            const uint32_t got_64k  = scene_depth_swizzle_offset_64bpp(x, y, 128u, kDepthSw64KBS);
+            if (dx12_64k != mesa_64k || got_64k != dx12_64k) {
+                EXPECT_EQ(got_64k, dx12_64k, "64bpp SW_64KB_S mismatch vs D3D12 0xAACF/0x5530");
+                return;
+            }
+            if (x < 32u && y < 16u) {
+                const uint32_t got_4k = scene_depth_swizzle_offset_64bpp(x, y, 32u, kDepthSw4KBS);
+                if (got_4k != (dx12_64k & 0xfffu)) {
+                    EXPECT_EQ(got_4k, dx12_64k & 0xfffu, "64bpp SW_4KB_S mismatch");
+                    return;
+                }
+            }
+            if (x < 8u && y < 4u) {
+                const uint32_t got_256 = scene_depth_swizzle_offset_64bpp(x, y, 8u, kDepthSw256BS);
+                if (got_256 != (dx12_64k & 0xffu)) {
+                    EXPECT_EQ(got_256, dx12_64k & 0xffu, "64bpp SW_256B_S mismatch");
+                    return;
+                }
+            }
+            const uint32_t mesa_d = ref_addrlib_in_tile(kPatD64, 16u, x, y);
+            const uint32_t got_d  = scene_depth_swizzle_offset_64bpp(x, y, 128u, kDepthSw64KBD);
+            if (got_d != mesa_d) {
+                EXPECT_EQ(got_d, mesa_d, "64bpp SW_64KB_D mismatch vs Mesa PATTERNS_64K[3]");
+                return;
+            }
+            if (x < 32u && y < 16u) {
+                const uint32_t got_d4 = scene_depth_swizzle_offset_64bpp(x, y, 32u, kDepthSw4KBD);
+                if (got_d4 != (mesa_d & 0xfffu)) {
+                    EXPECT_EQ(got_d4, mesa_d & 0xfffu, "64bpp SW_4KB_D mismatch");
+                    return;
+                }
+            }
+            if (x < 8u && y < 4u) {
+                const uint32_t got_d256 = scene_depth_swizzle_offset_64bpp(x, y, 8u, kDepthSw256BD);
+                if (got_d256 != (mesa_d & 0xffu)) {
+                    EXPECT_EQ(got_d256, mesa_d & 0xffu, "64bpp SW_256B_D mismatch");
+                    return;
+                }
+            }
+        }
+    }
+    EXPECT(true, "All 128x64 SW_*_S and SW_*_D 64bpp coordinates match D3D12 + Mesa addrlib bit-for-bit");
+
+    // 64bpp multi-tile 256x128 bijections for all 7 supported modes
+    const uint32_t modes[] = {
+        kDepthSwLinear, kDepthSw256BS, kDepthSw256BD,
+        kDepthSw4KBS, kDepthSw4KBD, kDepthSw64KBS, kDepthSw64KBD
+    };
+    for (uint32_t m : modes) {
+        constexpr uint32_t W = 256u, H = 128u;
+        std::vector<uint8_t> seen(W * H, 0u);
+        bool ok = true;
+        for (uint32_t y = 0u; y < H && ok; y++) {
+            for (uint32_t x = 0u; x < W && ok; x++) {
+                const uint32_t off64 = scene_depth_swizzle_offset_64bpp(x, y, W, m);
+                if ((off64 & 7u) != 0u || (off64 >> 3) >= W * H || seen[off64 >> 3] != 0u) {
+                    ok = false;
+                } else {
+                    seen[off64 >> 3] = 1u;
+                }
+            }
+        }
+        EXPECT(ok, "Multi-tile 256x128 64bpp swizzle is a strict bijection");
+    }
+
+    // 64bpp mip0 layout checks (GTA VI main_hdr 2560x1440 1-mip SW_64KB_S aligns 1440 -> 1472!)
+    {
+        uint64_t off64 = 0u, sz64 = 0u;
+        uint32_t aw64 = 0u, ah64 = 0u;
+        const uint64_t tot64 = scene_depth_mip0_layout_64bpp(2560u, 1440u, 1u, kDepthSw64KBS, &off64, &sz64, &aw64, &ah64);
+        EXPECT_EQ(aw64, 2560u, "2560x1440 64bpp SW_64KB_S aligned_w");
+        EXPECT_EQ(ah64, 1472u, "2560x1440 64bpp SW_64KB_S aligned_h (1440 -> 1472)");
+        EXPECT_EQ(off64, 0ull, "1-mip 64bpp mip0_offset == 0");
+        EXPECT_EQ(tot64, 2560ull * 1472ull * 8ull, "2560x1440 64bpp SW_64KB_S total bytes");
+    }
+
+    // 8B: Golden tests for R11G11B10_FLOAT & R16G16B16A16_FLOAT decoders
+    {
+        float rgb[3] = {};
+        scene_env_decode_r11g11b10f(pack_r11g11b10f(0.0f, 1.0f, 1.5f), rgb);
+        EXPECT_NEAR(rgb[0], 0.0f, 1e-6f, "R11G11B10F decode 0.0");
+        EXPECT_NEAR(rgb[1], 1.0f, 1e-6f, "R11G11B10F decode 1.0");
+        EXPECT_NEAR(rgb[2], 1.5f, 1e-6f, "R11G11B10F decode 1.5");
+
+        scene_env_decode_r11g11b10f(pack_r11g11b10f(0.25f, 16.0f, 64.0f), rgb);
+        EXPECT_NEAR(rgb[0], 0.25f, 1e-6f, "R11G11B10F decode 0.25");
+        EXPECT_NEAR(rgb[1], 16.0f, 1e-5f, "R11G11B10F decode 16.0");
+        EXPECT_NEAR(rgb[2], 64.0f, 1e-4f, "R11G11B10F decode 64.0");
+
+        // Subnormals: m=1 -> 1/1048576 (uf11), 1/524288 (uf10)
+        scene_env_decode_r11g11b10f(1u | (1u << 11) | (1u << 22), rgb);
+        EXPECT_NEAR(rgb[0], 1.0f / 1048576.0f, 1e-9f, "uf11 smallest subnormal");
+        EXPECT_NEAR(rgb[1], 1.0f / 1048576.0f, 1e-9f, "uf11 G smallest subnormal");
+        EXPECT_NEAR(rgb[2], 1.0f / 524288.0f,  1e-9f, "uf10 B smallest subnormal");
+
+        // Inf / NaN -> 0.0f
+        scene_env_decode_r11g11b10f((31u << 6) | ((31u << 6 | 5u) << 11) | ((31u << 5) << 22), rgb);
+        EXPECT_EQ(rgb[0], 0.0f, "uf11 +Inf -> 0.0");
+        EXPECT_EQ(rgb[1], 0.0f, "uf11 NaN -> 0.0");
+        EXPECT_EQ(rgb[2], 0.0f, "uf10 +Inf -> 0.0");
+
+        // RGBA16F normal, subnormal, negative, Inf/NaN
+        scene_env_decode_rgba16f(pack_rgba16f(0.25f, 1.5f, 16.0f), rgb);
+        EXPECT_NEAR(rgb[0], 0.25f, 1e-6f, "RGBA16F decode 0.25");
+        EXPECT_NEAR(rgb[1], 1.5f,  1e-6f, "RGBA16F decode 1.5");
+        EXPECT_NEAR(rgb[2], 16.0f, 1e-5f, "RGBA16F decode 16.0");
+
+        const uint64_t sub_neg_inf =
+            static_cast<uint64_t>(1u) |                               // f16 smallest subnormal 2^-24
+            (static_cast<uint64_t>(encode_f16(-2.0f)) << 16) |        // negative -> clamped to 0
+            (static_cast<uint64_t>(31u << 10) << 32);                 // +Inf -> 0
+        scene_env_decode_rgba16f(sub_neg_inf, rgb);
+        EXPECT_NEAR(rgb[0], 1.0f / 16777216.0f, 1e-10f, "f16 smallest subnormal");
+        EXPECT_EQ(rgb[1], 0.0f, "f16 negative clamped to 0.0");
+        EXPECT_EQ(rgb[2], 0.0f, "f16 +Inf -> 0.0");
+    }
+
+    // 8C & 8D: Synthetic PS5 half-res R11G11B10F (Bloom HDR input) acquisition + IBL grid
+    {
+        constexpr uint32_t kW = 1280u, kH = 720u;
+        uint64_t off = 0u, sz = 0u;
+        uint32_t aw = 0u, ah = 0u;
+        scene_depth_mip0_layout_32bpp(kW, kH, 1u, kDepthSw256BS, &off, &sz, &aw, &ah);
+
+        void* raw = nullptr;
+        EXPECT_EQ(posix_memalign(&raw, 256u, static_cast<size_t>(sz)), 0, "256B alloc half-HDR");
+        uint8_t* const vram = static_cast<uint8_t*>(raw);
+        memset(vram, 0, static_cast<size_t>(sz));
+
+        // Paint Vice City scene: top 1/3 bright sky (1.5, 2.5, 4.0), middle 1/3 golden horizon
+        // (2.0, 1.25, 0.5), bottom 1/3 dark road (0.25, 0.25, 0.25)
+        const uint32_t p_sky = pack_r11g11b10f(1.5f, 2.5f, 4.0f);
+        const uint32_t p_hor = pack_r11g11b10f(2.0f, 1.25f, 0.5f);
+        const uint32_t p_gnd = pack_r11g11b10f(0.25f, 0.25f, 0.25f);
+        for (uint32_t y = 0u; y < kH; y++) {
+            const uint32_t px = (y < kH / 3u) ? p_sky : ((y < (2u * kH) / 3u) ? p_hor : p_gnd);
+            for (uint32_t x = 0u; x < kW; x++) {
+                const uint32_t o = scene_depth_swizzle_offset_32bpp(x, y, aw, kDepthSw256BS);
+                memcpy(vram + o, &px, 4u);
+            }
+        }
+
+        alignas(16) uint32_t card[8]{};
+        const uint64_t vram_va = reinterpret_cast<uint64_t>(vram);
+        make_rdna2_card(card, vram_va, kW, kH, kDepthSw256BS, 9u, 0ull);
+
+        alignas(16) uint8_t tex_obj[0x100]{};
+        const uint64_t card_va = reinterpret_cast<uint64_t>(card);
+        const uint16_t w16 = kW, h16 = kH;
+        const uint32_t tb32 = static_cast<uint32_t>(sz);
+        memcpy(tex_obj + kTexPixels, &vram_va, 8u);
+        memcpy(tex_obj + kTexWidth, &w16, 2u);
+        memcpy(tex_obj + kTexHeight, &h16, 2u);
+        tex_obj[0x3e] = 1u;
+        tex_obj[kTexFormat] = 26u; // DXGI_FORMAT_R11G11B10_FLOAT
+        tex_obj[0x42] = 1u;
+        memcpy(tex_obj + kTexBytes, &tb32, 4u);
+        memcpy(tex_obj + kTexCard, &card_va, 8u);
+
+        alignas(16) uint8_t rt_wrap[0x20]{};
+        const uint64_t tex_va = reinterpret_cast<uint64_t>(tex_obj);
+        memcpy(rt_wrap + 0x08, &tex_va, 8u);
+
+        g_regions.clear();
+        add_region(vram, static_cast<size_t>(sz), true);
+        add_region(card, sizeof card, true);
+        add_region(tex_obj, sizeof tex_obj, true);
+        add_region(rt_wrap, sizeof rt_wrap, true);
+
+        const uint64_t rt_va = reinterpret_cast<uint64_t>(rt_wrap);
+        SceneEnvDesc env{};
+        EXPECT(scene_env_acquire_from_objects(rt_va, 0ull, 0.0f, 0.0f, kEnvSourceHalfHdrB, &sim_readable, &env),
+               "Half-res R11G11B10F env acquisition succeeds");
+        EXPECT_EQ(env.valid, 1u, "env.valid == 1");
+        EXPECT_EQ(env.bpp, 4u, "R11G11B10F bpp == 4");
+        EXPECT_NEAR(env.probe_rgb[0], 2.0f,  1e-3f, "Center probe horizon R");
+        EXPECT_NEAR(env.probe_rgb[1], 1.25f, 1e-3f, "Center probe horizon G");
+        EXPECT_NEAR(env.probe_rgb[2], 0.5f,  1e-3f, "Center probe horizon B");
+
+        // Sample 16x9 linear HDR grid + sky/hor/gnd band averages
+        std::vector<float> grid(16u * 9u * 3u, 0.0f);
+        float sky[3] = {}, hor[3] = {}, gnd[3] = {}, luma = 0.0f;
+        EXPECT(scene_env_sample_grid(env, 16u, 9u, grid.data(), sky, hor, gnd, &luma),
+               "scene_env_sample_grid(16x9) succeeds");
+        EXPECT_NEAR(sky[0], 1.5f,  1e-3f, "Sky band R == 1.5");
+        EXPECT_NEAR(sky[1], 2.5f,  1e-3f, "Sky band G == 2.5");
+        EXPECT_NEAR(sky[2], 4.0f,  1e-3f, "Sky band B == 4.0");
+        EXPECT_NEAR(hor[0], 2.0f,  1e-3f, "Horizon band R == 2.0");
+        EXPECT_NEAR(hor[1], 1.25f, 1e-3f, "Horizon band G == 1.25");
+        EXPECT_NEAR(hor[2], 0.5f,  1e-3f, "Horizon band B == 0.5");
+        EXPECT_NEAR(gnd[0], 0.25f, 1e-3f, "Ground band R == 0.25");
+        EXPECT_NEAR(gnd[1], 0.25f, 1e-3f, "Ground band G == 0.25");
+        EXPECT_NEAR(gnd[2], 0.25f, 1e-3f, "Ground band B == 0.25");
+        const float exp_luma =
+            ((0.2126f * 1.5f + 0.7152f * 2.5f + 0.0722f * 4.0f) +
+             (0.2126f * 2.0f + 0.7152f * 1.25f + 0.0722f * 0.5f) +
+             (0.2126f * 0.25f + 0.7152f * 0.25f + 0.0722f * 0.25f)) / 3.0f;
+        EXPECT_NEAR(luma, exp_luma, 1e-3f, "Mean Rec.709 luminance matches analytical value");
+
+        // Audit line check (<200 chars, env=hdrB + sky/hor/gnd/L)
+        char env_audit[256]{};
+        scene_env_format_audit(env, env_audit, sizeof env_audit, nullptr);
+        printf("  audit(env): %s (len=%zu)\n", env_audit, strlen(env_audit));
+        EXPECT(strlen(env_audit) > 40u && strlen(env_audit) < 200u, "Env audit line strictly < 200 chars");
+        EXPECT(strstr(env_audit, "env=hdrB 1280x720 f=26 s=1") != nullptr, "Env audit header");
+        EXPECT(strstr(env_audit, "sky=1.50,2.50,4.00") != nullptr, "Env audit sky RGB");
+
+        // Rejection tests: DCC active, unreadable prot=0, NaN at center probe
+        SceneEnvDesc bad{};
+        make_rdna2_card(card, vram_va, kW, kH, kDepthSw256BS, 9u, 0x1050000000ull);
+        EXPECT(!scene_env_acquire_from_objects(rt_va, 0ull, 0.0f, 0.0f, kEnvSourceHalfHdrB, &sim_readable, &bad),
+               "DCC-compressed HDR target rejected");
+        EXPECT_EQ(bad.fail_reason, kDepthFailCompressed, "DCC fail_reason == Compressed");
+        make_rdna2_card(card, vram_va, kW, kH, kDepthSw256BS, 9u, 0ull);
+
+        g_regions[0].readable = false;
+        EXPECT(!scene_env_acquire_from_objects(rt_va, 0ull, 0.0f, 0.0f, kEnvSourceHalfHdrB, &sim_readable, &bad),
+               "Unreadable HDR VRAM safely rejected");
+        EXPECT_EQ(bad.fail_reason, kDepthFailUnreadable, "Unreadable HDR fail_reason");
+        g_regions[0].readable = true;
+
+        const uint32_t c_off = scene_depth_swizzle_offset_32bpp(kW / 2u, kH / 2u, aw, kDepthSw256BS);
+        const uint32_t nan_px = (31u << 6) | 1u;
+        memcpy(vram + c_off, &nan_px, 4u);
+        EXPECT(!scene_env_acquire_from_objects(rt_va, 0ull, 0.0f, 0.0f, kEnvSourceHalfHdrB, &sim_readable, &bad),
+               "NaN in HDR center probe rejected");
+        EXPECT_EQ(bad.fail_reason, kDepthFailBadValues, "NaN HDR fail_reason == BadValues");
+
+        // Benchmark 32x18 HDR IBL grid sampling
+        struct timespec t0{}, t1{};
+        std::vector<float> grid32(32u * 18u * 3u, 0.0f);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        constexpr int kEnvIters = 1000;
+        for (int it = 0; it < kEnvIters; it++) {
+            scene_env_sample_grid(env, 32u, 18u, grid32.data(), sky, hor, gnd, &luma);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double env_us =
+            (((static_cast<double>(t1.tv_sec - t0.tv_sec) * 1000.0) +
+              (static_cast<double>(t1.tv_nsec - t0.tv_nsec) * 1e-6)) * 1000.0) /
+            static_cast<double>(kEnvIters);
+        printf("  32x18 HDR IBL grid sample: %.2f us/frame\n", env_us);
+        EXPECT(env_us < 500.0, "32x18 HDR IBL grid sample < 0.5 ms even under ASan");
+
+        free(raw);
+    }
+
+    // 8E: Full-res RGBA16F (64bpp, SW_4KB_S) end-to-end acquisition + IBL sampling
+    {
+        constexpr uint32_t kW = 256u, kH = 144u;
+        uint64_t off = 0u, sz = 0u;
+        uint32_t aw = 0u, ah = 0u;
+        scene_depth_mip0_layout_64bpp(kW, kH, 1u, kDepthSw4KBS, &off, &sz, &aw, &ah);
+
+        void* raw = nullptr;
+        EXPECT_EQ(posix_memalign(&raw, 256u, static_cast<size_t>(sz)), 0, "256B alloc RGBA16F");
+        uint8_t* const vram = static_cast<uint8_t*>(raw);
+        memset(vram, 0, static_cast<size_t>(sz));
+
+        const uint64_t px_top = pack_rgba16f(0.5f, 1.0f, 3.0f);
+        const uint64_t px_bot = pack_rgba16f(100.0f, 0.5f, 0.25f); // R=100 clamped to 64.0 in sample_grid!
+        for (uint32_t y = 0u; y < kH; y++) {
+            const uint64_t px = (y < kH / 2u) ? px_top : px_bot;
+            for (uint32_t x = 0u; x < kW; x++) {
+                const uint32_t o = scene_depth_swizzle_offset_64bpp(x, y, aw, kDepthSw4KBS);
+                memcpy(vram + o, &px, 8u);
+            }
+        }
+
+        alignas(16) uint32_t card[8]{};
+        const uint64_t vram_va = reinterpret_cast<uint64_t>(vram);
+        make_rdna2_card(card, vram_va, kW, kH, kDepthSw4KBS, 9u, 0ull);
+
+        alignas(16) uint8_t tex_obj[0x100]{};
+        const uint64_t card_va = reinterpret_cast<uint64_t>(card);
+        const uint16_t w16 = kW, h16 = kH;
+        const uint32_t tb32 = static_cast<uint32_t>(sz);
+        memcpy(tex_obj + kTexPixels, &vram_va, 8u);
+        memcpy(tex_obj + kTexWidth, &w16, 2u);
+        memcpy(tex_obj + kTexHeight, &h16, 2u);
+        tex_obj[0x3e] = 1u;
+        tex_obj[kTexFormat] = 10u; // DXGI_FORMAT_R16G16B16A16_FLOAT
+        tex_obj[0x42] = 1u;
+        memcpy(tex_obj + kTexBytes, &tb32, 4u);
+        memcpy(tex_obj + kTexCard, &card_va, 8u);
+
+        alignas(16) uint8_t rt_wrap[0x20]{};
+        const uint64_t tex_va = reinterpret_cast<uint64_t>(tex_obj);
+        memcpy(rt_wrap + 0x08, &tex_va, 8u);
+
+        g_regions.clear();
+        add_region(vram, static_cast<size_t>(sz), true);
+        add_region(card, sizeof card, true);
+        add_region(tex_obj, sizeof tex_obj, true);
+        add_region(rt_wrap, sizeof rt_wrap, true);
+
+        SceneEnvDesc env{};
+        EXPECT(scene_env_acquire_from_objects(reinterpret_cast<uint64_t>(rt_wrap), 0ull, 0.0f, 0.0f,
+                                              kEnvSourceMainHdr, &sim_readable, &env),
+               "RGBA16F SW_4KB_S acquisition succeeds");
+        EXPECT_EQ(env.bpp, 8u, "RGBA16F bpp == 8");
+        float sky[3] = {}, hor[3] = {}, gnd[3] = {}, luma = 0.0f;
+        EXPECT(scene_env_sample_grid(env, 8u, 6u, nullptr, sky, hor, gnd, &luma), "RGBA16F grid sample succeeds");
+        EXPECT_NEAR(sky[0], 0.5f,  1e-3f, "RGBA16F sky R");
+        EXPECT_NEAR(sky[2], 3.0f,  1e-3f, "RGBA16F sky B");
+        EXPECT_NEAR(gnd[0], 64.0f, 1e-3f, "RGBA16F sun spike (100.0) safely clamped to 64.0");
+        EXPECT_NEAR(gnd[1], 0.5f,  1e-3f, "RGBA16F ground G");
+
+        // Override test
+        SceneEnvDesc ovr = env;
+        ovr.source = kEnvSourceOverride;
+        scene_env_set_override(&ovr);
+        SceneEnvDesc got{};
+        EXPECT(scene_env_acquire(&got, nullptr), "Env override succeeds without reader");
+        EXPECT_EQ(got.source, kEnvSourceOverride, "Env override source preserved");
+        scene_env_set_override(nullptr);
+
+        free(raw);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -839,6 +1374,8 @@ int main() {
     test_world_occlusion_and_cross_mode();
     test_metre_bias_and_hud_visibility();
     test_performance_budget();
+    test_parallel_onion_snapshot();
+    test_64bpp_swizzle_and_hdr_env_ibl();
 
     printf("\n================================================================\n");
     printf("test_scene_depth: %d passed, %d failed\n", g_pass, g_fail);

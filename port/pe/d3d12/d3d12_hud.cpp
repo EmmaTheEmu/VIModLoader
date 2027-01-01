@@ -71,13 +71,29 @@ uint8_t g_hud_prev_nonempty[kMaxTiles]{};
 uint64_t g_hud_cur_hash[kMaxTiles]{};
 uint8_t g_hud_cur_cacheable[kMaxTiles]{};
 
-// Per-frame HUD perf counters (reset in hud_prepare_frame, read by d3d12_present.cpp at frame end)
+// Per-frame HUD perf & audit counters (reset in hud_prepare_frame, read by d3d12_present.cpp)
 uint32_t g_hud_stat_quads = 0;
 uint32_t g_hud_stat_tris = 0;
 uint32_t g_hud_stat_cache_hits = 0;
 uint32_t g_hud_stat_cache_misses = 0;
 uint32_t g_hud_stat_qgen_px = 0;
 uint32_t g_hud_stat_tri_px = 0;
+uint32_t g_hud_audit_mode_fb[9]{};
+uint32_t g_hud_audit_q_pos_prims = 0;
+uint32_t g_hud_audit_q_pos_px = 0;
+
+inline uint32_t classify_hud_mode(float pz, float pw) {
+    if (pw > 4.5f) return 1u; // 3D raymarched beam
+    const bool is_crisp = (pw < -0.5f);
+    const bool is_sdf_g = (pw > 0.5f && pw < 1.5f);
+    if (pz > 0.5f && (is_crisp || is_sdf_g)) return 2u; // integrity silhouette
+    if (is_crisp) return 3u;  // crisp glyph
+    if (pw < 0.5f) return 4u; // SDF rounded rect / line
+    if (pw < 1.5f) return 5u; // SDF glyph
+    if (pw < 2.5f) return 6u; // flat solid
+    if (pw <= 3.5f) return 7u;// radial dot
+    return 8u;                // quad glow
+}
 
 // -----------------------------------------------------------------------------
 // SSE4.1 premultiplied-over blending helpers (exact match to blend_premul_over)
@@ -752,6 +768,9 @@ void hud_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
     g_hud_stat_cache_misses = 0;
     g_hud_stat_qgen_px = 0;
     g_hud_stat_tri_px = 0;
+    memset(g_hud_audit_mode_fb, 0, sizeof(g_hud_audit_mode_fb));
+    g_hud_audit_q_pos_prims = 0;
+    g_hud_audit_q_pos_px = 0;
 
     for (uint32_t w = 0; w < num_workers; w++) {
         g_hbins[w].prim_count = 0;
@@ -820,20 +839,18 @@ void hud_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t num
                 const uint32_t a8 = qp.quad.col >> 24;
                 if (a8 == 0u) continue;
                 float qx0 = qp.quad.x0, qy0 = qp.quad.y0, qx1 = qp.quad.x1, qy1 = qp.quad.y1;
-                const float p2 = qp.quad.p[2], p3 = qp.quad.p[3];
-                if (p2 <= 0.5f) {
-                    const float k_a = static_cast<float>(a8) * (1.0f / 255.0f) * rec.cb.opacity;
-                    if (p3 > 3.5f && p3 <= 4.5f) {
-                        const float mr = quad_glow_max_r(k_a);
-                        if (mr <= 0.0f) continue;
-                        tighten_radial_bbox(qx0, qy0, qx1, qy1, qp.quad.u0, qp.quad.v0,
-                                            qp.quad.du_dx, qp.quad.dv_dy, mr);
-                    } else if (p3 >= 2.5f && p3 <= 3.5f) {
-                        const float mr = radial_dot_max_r(k_a, qp.quad.p[0], qp.quad.p[1], p3);
-                        if (mr <= 0.0f) continue;
-                        tighten_radial_bbox(qx0, qy0, qx1, qy1, qp.quad.u0, qp.quad.v0,
-                                            qp.quad.du_dx, qp.quad.dv_dy, mr);
-                    }
+                const float p3 = qp.quad.p[3];
+                const float k_a = static_cast<float>(a8) * (1.0f / 255.0f) * rec.cb.opacity;
+                if (p3 > 3.5f && p3 <= 4.5f) {
+                    const float mr = quad_glow_max_r(k_a);
+                    if (mr <= 0.0f) continue;
+                    tighten_radial_bbox(qx0, qy0, qx1, qy1, qp.quad.u0, qp.quad.v0,
+                                        qp.quad.du_dx, qp.quad.dv_dy, mr);
+                } else if (p3 >= 2.5f && p3 <= 3.5f) {
+                    const float mr = radial_dot_max_r(k_a, qp.quad.p[0], qp.quad.p[1], p3);
+                    if (mr <= 0.0f) continue;
+                    tighten_radial_bbox(qx0, qy0, qx1, qy1, qp.quad.u0, qp.quad.v0,
+                                        qp.quad.du_dx, qp.quad.dv_dy, mr);
                 }
                 int32_t bx0, by0, bx1, by1;
                 if (clip_bbox_inclusive(qx0, qy0, qx1, qy1,
@@ -883,6 +900,14 @@ void hud_get_stats(uint32_t& out_quads, uint32_t& out_tris,
     out_misses = __atomic_load_n(&g_hud_stat_cache_misses, __ATOMIC_RELAXED);
     out_qgen_px = __atomic_load_n(&g_hud_stat_qgen_px, __ATOMIC_RELAXED);
     out_tri_px = __atomic_load_n(&g_hud_stat_tri_px, __ATOMIC_RELAXED);
+}
+
+void hud_get_audit_snap(HudAuditSnap& out) {
+    for (int m = 0; m < 9; m++) {
+        out.mode_fallback_px[m] = __atomic_load_n(&g_hud_audit_mode_fb[m], __ATOMIC_RELAXED);
+    }
+    out.q_pos_prims = __atomic_load_n(&g_hud_audit_q_pos_prims, __ATOMIC_RELAXED);
+    out.q_pos_px = __atomic_load_n(&g_hud_audit_q_pos_px, __ATOMIC_RELAXED);
 }
 
 bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_workers, bool& out_nonempty) {
@@ -1039,9 +1064,10 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     const float p0 = pr.quad.p[0], p1 = pr.quad.p[1], p2 = pr.quad.p[2], p3 = pr.quad.p[3];
                     const float q0 = pr.quad.q[0], q1 = pr.quad.q[1];
                     const bool q_fast_ok = !(use_scene_depth && q0 > 0.0f);
+                    if (q0 > 0.0f) __atomic_fetch_add(&g_hud_audit_q_pos_prims, 1u, __ATOMIC_RELAXED);
 
-                    // Ultra-fast flat solid quad path (P.w in (1.5, 2.5), P.z <= 0.5) — SSE4.1 vectorized
-                    if (q_fast_ok && p3 > 1.5f && p3 < 2.5f && p2 <= 0.5f) {
+                    // Ultra-fast flat solid quad path (Mode 6: 1.5 < P.w < 2.5, never silhouette!) — SSE4.1 vectorized
+                    if (q_fast_ok && p3 > 1.5f && p3 < 2.5f) {
                         const uint32_t sr = clamp_f_u8(cr * ca * cb.opacity);
                         const uint32_t sg = clamp_f_u8(cg * ca * cb.opacity);
                         const uint32_t sb = clamp_f_u8(cb_c * ca * cb.opacity);
@@ -1153,9 +1179,9 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // Fast SDF Rounded Rect / Line path (-0.5 <= P.w < 0.5, P.z <= 0.5):
+                    // Fast SDF Rounded Rect / Line path (Mode 4: -0.5 <= P.w < 0.5 — P.z is segment length in px!):
                     // Hoists scanline cosine & dy out of inner pixel loop + SSE4.1 interior span!
-                    if (q_fast_ok && p3 >= -0.5f && p3 < 0.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 >= -0.5f && p3 < 0.5f) {
                         if (ca * cb.opacity <= 0.002f) continue;
                         const float max_d = fast_max(0.5f, p1);
                         const float u_start = pr.quad.u0 + (static_cast<float>(bx0) + 0.5f - pr.quad.x0) * pr.quad.du_dx;
@@ -1342,9 +1368,9 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // Fast Radial Dot / Glow path (2.5 <= P.w <= 3.5, P.z <= 0.5):
+                    // Fast Radial Dot / Glow path (Mode 7: 2.5 <= P.w <= 3.5, never silhouette!):
                     // Hoists scanline + tight radius culling + SSE4.1 4-pixel inner loop!
-                    if (q_fast_ok && p3 >= 2.5f && p3 <= 3.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 >= 2.5f && p3 <= 3.5f) {
                         const float k_a = ca * cb.opacity;
                         const float max_r = radial_dot_max_r(k_a, p0, p1, p3);
                         if (max_r <= 0.0f) continue;
@@ -1430,9 +1456,9 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // Fast Quadratic Falloff Glow path (3.5 < P.w <= 4.5, P.z <= 0.5):
+                    // Fast Quadratic Falloff Glow path (Mode 8: 3.5 < P.w <= 4.5, never silhouette!):
                     // Tight zero-alpha radius culling + SSE4.1 4-pixel inner loop!
-                    if (q_fast_ok && p3 > 3.5f && p3 <= 4.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 > 3.5f && p3 <= 4.5f) {
                         const float k_a = ca * cb.opacity;
                         const float max_r = quad_glow_max_r(k_a);
                         if (max_r <= 0.0f) continue;
@@ -1490,9 +1516,77 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // General axis-aligned HUD quad (remaining shader_24 modes: Silhouette, 3D Beam)
+                    // Fast Integrity Silhouette Quad path (P.z > 0.5 && crisp P.w < -0.5):
+                    // Pre-unpacks 16-entry palette once per quad + skips transparent pixels before palette taps!
+                    if (q_fast_ok && p2 > 0.5f && p3 < -0.5f) {
+                        if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
+                        const int32_t aw = static_cast<int32_t>(atlas->width);
+                        const int32_t ah = static_cast<int32_t>(atlas->height);
+                        const uint32_t pitch = atlas->row_pitch;
+                        const uint8_t* const adata = atlas->data;
+                        const float faw = static_cast<float>(aw), fah = static_cast<float>(ah);
+                        const uint32_t shift_hi = (p2 > 1.5f) ? 6u : 0u;
+                        float pal_r[16], pal_g[16], pal_b[16], pal_a[16];
+                        for (uint32_t i = 0; i < 16u; i++) {
+                            unpack_rgba8(cb.part[i >> 2][i & 3u], pal_r[i], pal_g[i], pal_b[i], pal_a[i]);
+                        }
+                        const float hr = pal_r[14], hg = pal_g[14], hb = pal_b[14];
+                        const float mix_t = cr;
+                        const float u_start = pr.quad.u0 + (static_cast<float>(bx0) + 0.5f - pr.quad.x0) * pr.quad.du_dx;
+                        const float dfx = pr.quad.du_dx * faw;
+                        const float fx0_base = u_start * faw - 0.5f;
+                        const float off_part = cb.to_part[3];
+                        for (int32_t py = by0; py < by1; py++) {
+                            const float cy = static_cast<float>(py) + 0.5f;
+                            const float v = pr.quad.v0 + (cy - pr.quad.y0) * pr.quad.dv_dy;
+                            const float fy = v * fah - 0.5f;
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            float fx = fx0_base;
+                            float u = u_start;
+                            for (int32_t px = bx0; px < bx1; px++, fx += dfx, u += pr.quad.du_dx) {
+                                const float s = sample_atlas_bilinear(atlas, u, v);
+                                if (s <= 0.002f) continue;
+                                const float ptx = fast_min(fast_max(fx + off_part, -2.0f), faw + 1.0f);
+                                const float pty = fast_min(fast_max(fy, -2.0f), fah + 1.0f);
+                                const int32_t ix = fast_floor_i(ptx), iy = fast_floor_i(pty);
+                                const float ffx = ptx - static_cast<float>(ix), ffy = pty - static_cast<float>(iy);
+                                auto tap = [&](int32_t x, int32_t y, float w, float& ar, float& ag, float& ab, float& aa) __attribute__((always_inline)) {
+                                    if (x < 0 || y < 0 || x >= aw || y >= ah) return;
+                                    const uint8_t raw_b = adata[static_cast<size_t>(y) * pitch + static_cast<size_t>(x)];
+                                    uint32_t idx = static_cast<uint32_t>(static_cast<float>(raw_b) * (7.96875f / 255.0f) + 0.5f);
+                                    if (idx > 1u) idx += shift_hi;
+                                    if (idx > 15u) idx = 15u;
+                                    ar += pal_r[idx] * w; ag += pal_g[idx] * w;
+                                    ab += pal_b[idx] * w; aa += pal_a[idx] * w;
+                                };
+                                float pr_c = 0.f, pg_c = 0.f, pb_c = 0.f, pa_c = 0.f;
+                                const float omx = 1.0f - ffx, omy = 1.0f - ffy;
+                                tap(ix,     iy,     omx * omy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix + 1, iy,     ffx * omy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix,     iy + 1, omx * ffy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix + 1, iy + 1, ffx * ffy, pr_c, pg_c, pb_c, pa_c);
+                                const float r_c = pr_c + (hr - pr_c) * mix_t;
+                                const float g_c = pg_c + (hg - pg_c) * mix_t;
+                                const float b_c = pb_c + (hb - pb_c) * mix_t;
+                                const float a_c = (pa_c + (1.0f - pa_c) * mix_t) * ca * cb.opacity;
+                                const uint32_t sr = clamp_f_u8(r_c * s * a_c);
+                                const uint32_t sg = clamp_f_u8(g_c * s * a_c);
+                                const uint32_t sb = clamp_f_u8(b_c * s * a_c);
+                                const uint32_t sa = clamp_f_u8(clamp01(clamp01(s * 8.0f) * a_c * p0));
+                                if ((sr | sg | sb | sa) != 0u) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // General axis-aligned HUD quad (remaining shader_24 modes: 3D Beam, 3D depth-tested markers, SDF silhouette)
                     const uint32_t qgen_est = static_cast<uint32_t>(bx1 - bx0) * static_cast<uint32_t>(by1 - by0);
                     __atomic_fetch_add(&g_hud_stat_qgen_px, qgen_est, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&g_hud_audit_mode_fb[classify_hud_mode(p2, p3)], qgen_est, __ATOMIC_RELAXED);
+                    if (q0 > 0.0f) __atomic_fetch_add(&g_hud_audit_q_pos_px, qgen_est, __ATOMIC_RELAXED);
                     const float u_start = pr.quad.u0 + (static_cast<float>(bx0) + 0.5f - pr.quad.x0) * pr.quad.du_dx;
                     for (int32_t py = by0; py < by1; py++) {
                         const float cy = static_cast<float>(py) + 0.5f;
@@ -1619,14 +1713,16 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     const bool same_p01 = (hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0] &&
                                            hv0.p[1] == hv1.p[1] && hv0.p[1] == hv2.p[1]);
                     const float tp0 = hv0.p[0], tp1 = hv0.p[1], tp2 = hv0.p[2], tp3 = hv0.p[3];
-                    const bool t_fast_ok = !(use_scene_depth && (hv0.q[0] > 0.0f || hv1.q[0] > 0.0f || hv2.q[0] > 0.0f));
+                    const bool t_has_q = (hv0.q[0] > 0.0f || hv1.q[0] > 0.0f || hv2.q[0] > 0.0f);
+                    if (t_has_q) __atomic_fetch_add(&g_hud_audit_q_pos_prims, 1u, __ATOMIC_RELAXED);
+                    const bool t_fast_ok = !(use_scene_depth && t_has_q);
 
                     const __m128 vzero = _mm_setzero_ps();
                     const __m128 vone  = _mm_set1_ps(1.0f);
                     const __m128 vstep = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
 
-                    // 1. Fast Mode 6 (Flat Solid — uniform OR per-vertex gradient — 4-wide SSE4.1!)
-                    if (t_fast_ok && same_p23 && tp2 <= 0.5f && tp3 > 1.5f && tp3 < 2.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
+                    // 1. Fast Mode 6 (Flat Solid — uniform OR per-vertex gradient — 4-wide SSE4.1, never silhouette!)
+                    if (t_fast_ok && same_p23 && tp3 > 1.5f && tp3 < 2.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
                         if (same_col) {
                             const uint32_t sr = clamp_f_u8(c0r * c0a * cb.opacity);
                             const uint32_t sg = clamp_f_u8(c0g * c0a * cb.opacity);
@@ -1774,13 +1870,60 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                 }
                             }
                             continue;
+                        } else {
+                            // Gradient-colored tilted crisp glyph (!same_col)
+                            if (fast_max(c0a, fast_max(c1a, c2a)) * cb.opacity <= 0.002f) continue;
+                            float r_row, dr_dx, dr_dy, g_row, dg_dx, dg_dy, b_row, db_dx, db_dy, a_row, da_dx, da_dy;
+                            attr_grad(c0r, c1r, c2r, r_row, dr_dx, dr_dy);
+                            attr_grad(c0g, c1g, c2g, g_row, dg_dx, dg_dy);
+                            attr_grad(c0b, c1b, c2b, b_row, db_dx, db_dy);
+                            attr_grad(c0a, c1a, c2a, a_row, da_dx, da_dy);
+                            for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                                 fx_row += dfx_dy, fy_row += dfy_dy,
+                                 r_row += dr_dy, g_row += dg_dy, b_row += db_dy, a_row += da_dy) {
+                                int32_t rx0, rx1;
+                                if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                                uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                                const float off = static_cast<float>(rx0 - bx0);
+                                float fx = fx_row + off * dfx_dx, fy = fy_row + off * dfy_dx;
+                                float cr = r_row + off * dr_dx, cg = g_row + off * dg_dx;
+                                float cb_c = b_row + off * db_dx, ca = a_row + off * da_dx;
+                                for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx,
+                                     cr += dr_dx, cg += dg_dx, cb_c += db_dx, ca += da_dx) {
+                                    float s;
+                                    if (interior_uv) {
+                                        const int32_t ix = fast_floor_i(fx), iy = fast_floor_i(fy);
+                                        const uint8_t* const r0 = adata + static_cast<size_t>(iy) * pitch + ix;
+                                        const uint8_t* const r1 = r0 + pitch;
+                                        const uint32_t t00 = r0[0], t10 = r0[1], t01 = r1[0], t11 = r1[1];
+                                        if ((t00 | t10 | t01 | t11) == 0u) continue;
+                                        const float tx_f = fx - static_cast<float>(ix), ty_f = fy - static_cast<float>(iy);
+                                        const float top = static_cast<float>(t00) + static_cast<float>(static_cast<int32_t>(t10) - static_cast<int32_t>(t00)) * tx_f;
+                                        const float bot = static_cast<float>(t01) + static_cast<float>(static_cast<int32_t>(t11) - static_cast<int32_t>(t01)) * tx_f;
+                                        s = (top + (bot - top) * ty_f) * (1.0f / 255.0f);
+                                    } else {
+                                        s = sample_atlas_bilinear(atlas, (fx + 0.5f) / faw, (fy + 0.5f) / fah);
+                                    }
+                                    if (s <= 0.002f) continue;
+                                    const float k_a = ca * cb.opacity;
+                                    const uint32_t sr = clamp_f_u8(cr * k_a * s);
+                                    const uint32_t sg = clamp_f_u8(cg * k_a * s);
+                                    const uint32_t sb = clamp_f_u8(cb_c * k_a * s);
+                                    const uint32_t sa = clamp_f_u8(clamp01(clamp01(s * 8.0f) * k_a * tp0));
+                                    if ((sr | sg | sb | sa) != 0u) {
+                                        const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                        dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                    }
+                                }
+                            }
+                            continue;
                         }
                     }
 
-                    // 3. Fast Mode 5 (SDF Glyph — tilted HUD headers/numbers!)
-                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= 0.5f && tp3 < 1.5f && same_col) {
+                    // 3. Fast Mode 5 (SDF Glyph — tilted HUD headers/numbers, uniform OR gradient color!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= 0.5f && tp3 < 1.5f) {
                         if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
-                        if (c0a * cb.opacity <= 0.002f) continue;
+                        if (fast_max(c0a, fast_max(c1a, c2a)) * cb.opacity <= 0.002f) continue;
                         const int32_t aw = static_cast<int32_t>(atlas->width);
                         const int32_t ah = static_cast<int32_t>(atlas->height);
                         const uint32_t pitch = atlas->row_pitch;
@@ -1792,6 +1935,16 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
                         attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
                         attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        float r_row = c0r, dr_dx = 0.f, dr_dy = 0.f;
+                        float g_row = c0g, dg_dx = 0.f, dg_dy = 0.f;
+                        float b_row = c0b, db_dx = 0.f, db_dy = 0.f;
+                        float a_row = c0a, da_dx = 0.f, da_dy = 0.f;
+                        if (!same_col) {
+                            attr_grad(c0r, c1r, c2r, r_row, dr_dx, dr_dy);
+                            attr_grad(c0g, c1g, c2g, g_row, dg_dx, dg_dy);
+                            attr_grad(c0b, c1b, c2b, b_row, db_dx, db_dy);
+                            attr_grad(c0a, c1a, c2a, a_row, da_dx, da_dy);
+                        }
                         const float dfx_dx = du_dx * faw, dfx_dy = du_dy * faw;
                         const float dfy_dx = dv_dx * fah, dfy_dy = dv_dy * fah;
                         float fx_row = u_row * faw - 0.5f, fy_row = v_row * fah - 0.5f;
@@ -1804,16 +1957,19 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                                  u_min >= 0.0f && u_max < static_cast<float>(aw - 1) &&
                                                  v_min >= 0.0f && v_max < static_cast<float>(ah - 1);
                         for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
-                             fx_row += dfx_dy, fy_row += dfy_dy) {
+                             fx_row += dfx_dy, fy_row += dfy_dy,
+                             r_row += dr_dy, g_row += dg_dy, b_row += db_dy, a_row += da_dy) {
                             int32_t rx0, rx1;
                             if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
                             const float cy = static_cast<float>(py) + 0.5f;
                             const float op_scan = cb.opacity * (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f);
                             uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
                             const float off = static_cast<float>(rx0 - bx0);
-                            float fx = fx_row + off * dfx_dx;
-                            float fy = fy_row + off * dfy_dx;
-                            for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx) {
+                            float fx = fx_row + off * dfx_dx, fy = fy_row + off * dfy_dx;
+                            float cr = r_row + off * dr_dx, cg = g_row + off * dg_dx;
+                            float cb_c = b_row + off * db_dx, ca = a_row + off * da_dx;
+                            for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx,
+                                 cr += dr_dx, cg += dg_dx, cb_c += db_dx, ca += da_dx) {
                                 float s;
                                 if (interior_uv) {
                                     const int32_t ix = fast_floor_i(fx);
@@ -1837,10 +1993,10 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                 if (core <= 0.0f && glow <= 0.0f) continue;
                                 const float g2 = glow * glow;
                                 const float core_hi = core * 0.22f;
-                                const float r = c0a * ((c0r + (1.0f - c0r) * core_hi) * core + c0r * g2 * 0.42f) * op_scan;
-                                const float g = c0a * ((c0g + (1.0f - c0g) * core_hi) * core + c0g * g2 * 0.42f) * op_scan;
-                                const float b = c0a * ((c0b + (1.0f - c0b) * core_hi) * core + c0b * g2 * 0.42f) * op_scan;
-                                const float a = clamp01(c0a * (core * 0.92f + g2 * 0.45f) * cb.opacity);
+                                const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
+                                const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
+                                const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
+                                const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
                                 const uint32_t sr = clamp_f_u8(r);
                                 const uint32_t sg = clamp_f_u8(g);
                                 const uint32_t sb = clamp_f_u8(b);
@@ -1854,8 +2010,8 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // 4. Fast Mode 8 (Quadratic Falloff Glow, 3.5 < P.w <= 4.5, P.z <= 0.5 — 4-wide SSE4.1!)
-                    if (t_fast_ok && same_p23 && tp2 <= 0.5f && tp3 > 3.5f && tp3 <= 4.5f) {
+                    // 4. Fast Mode 8 (Quadratic Falloff Glow, 3.5 < P.w <= 4.5, never silhouette — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && tp3 > 3.5f && tp3 <= 4.5f) {
                         const float max_ca = fast_max(c0a, fast_max(c1a, c2a)) * cb.opacity;
                         const float max_r = quad_glow_max_r(max_ca);
                         if (max_r <= 0.0f) continue;
@@ -1934,8 +2090,8 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // 5. Fast Mode 4 (SDF Rounded Rect / Line, -0.5 <= P.w < 0.5, P.z <= 0.5 — 4-wide SSE4.1!)
-                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= -0.5f && tp3 < 0.5f) {
+                    // 5. Fast Mode 4 (SDF Rounded Rect / Line, -0.5 <= P.w < 0.5 — P.z is line length in px! 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp3 >= -0.5f && tp3 < 0.5f) {
                         const float inv_p1 = (tp1 > 0.0f) ? fast_rcp(tp1) : 0.0f;
                         const float max_d = fast_max(0.5f, tp1);
                         float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
@@ -2067,8 +2223,8 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // 6. Fast Mode 7 (Radial Dot / Glow, 2.5 <= P.w <= 3.5, P.z <= 0.5 — 4-wide SSE4.1!)
-                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= 2.5f && tp3 <= 3.5f &&
+                    // 6. Fast Mode 7 (Radial Dot / Glow, 2.5 <= P.w <= 3.5, never silhouette — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp3 >= 2.5f && tp3 <= 3.5f &&
                         hv0.q[0] == hv1.q[0] && hv0.q[0] == hv2.q[0] && same_col) {
                         const float k_a = c0a * cb.opacity;
                         const float max_r = radial_dot_max_r(k_a, tp0, tp1, tp3);
@@ -2261,7 +2417,11 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                             }
                         }
                     }
-                    if (loc_tri_px) __atomic_fetch_add(&g_hud_stat_tri_px, loc_tri_px, __ATOMIC_RELAXED);
+                    if (loc_tri_px) {
+                        __atomic_fetch_add(&g_hud_stat_tri_px, loc_tri_px, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&g_hud_audit_mode_fb[classify_hud_mode(tp2, tp3)], loc_tri_px, __ATOMIC_RELAXED);
+                        if (t_has_q) __atomic_fetch_add(&g_hud_audit_q_pos_px, loc_tri_px, __ATOMIC_RELAXED);
+                    }
                 }
             }
             ch_idx = ch.next;
