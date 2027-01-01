@@ -21,6 +21,7 @@
 #include "padgate.h"
 #include "pckeys.h"
 #include "page_sheet.h"
+#include "scene_depth.h"
 #include "spaced.h"
 #include "surface.h"
 #include "screen.h"
@@ -325,4 +326,33 @@ void host_d3d_overlay_clear_tile(int slot, int tx, int ty) { ui::d3d_overlay_cle
 void host_d3d_overlay_commit(int slot, bool visible, float opacity) { ui::d3d_overlay_commit(slot, visible, opacity); }
 void host_d3d_overlay_cancel(int slot) { ui::d3d_overlay_cancel(slot); }
 void host_d3d_overlay_hide() { ui::d3d_overlay_hide(); }
+
+namespace {
+ui::SceneDepthDesc g_scene_depth{};
+}
+
+bool host_scene_depth_begin_frame() {
+    return ui::scene_depth_acquire(&g_scene_depth, &host_readable);
+}
+bool host_scene_depth_available() {
+    return g_scene_depth.valid != 0u;
+}
+void host_scene_depth_fill_tile(uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                                uint32_t tw, uint32_t th, float out[64 * 64], float z_bias) {
+    ui::scene_depth_fill_tile(g_scene_depth, sw, sh, x0, y0, tw, th, out, z_bias);
+}
+void host_scene_depth_fill_tile_metres(uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                                       uint32_t tw, uint32_t th, float out[64 * 64],
+                                       float bias_metres, float lens_x, float lens_y) {
+    ui::scene_depth_fill_tile_metres_bias(g_scene_depth, sw, sh, x0, y0, tw, th, out, bias_metres, lens_x, lens_y);
+}
+float host_scene_depth_sample_uv(float u, float v) {
+    return ui::scene_depth_sample_uv(g_scene_depth, u, v);
+}
+float host_scene_depth_hud_vis(float u, float v, float depth_m, float self_m, float behind_keep) {
+    return ui::scene_depth_hud_visibility(g_scene_depth, u, v, depth_m, self_m, behind_keep);
+}
+void host_scene_depth_diag(char* buf, size_t cap) {
+    ui::scene_depth_format_diag(g_scene_depth, buf, cap);
+}
 }

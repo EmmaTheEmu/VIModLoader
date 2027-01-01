@@ -534,6 +534,7 @@ struct Resource {
     bool is_rt;
     bool is_ds;
     bool persistent;
+    uint64_t upload_gen;
 };
 
 struct DescriptorHeap {
@@ -749,6 +750,7 @@ struct HudDrawRecord {
     D3dViewport vp;
     D3dRect scissor;
     Resource* atlas_res;
+    uint64_t atlas_upload_gen;
     uint32_t vb_off;
     uint32_t vb_count;
     uint32_t ib_off;
@@ -1089,8 +1091,27 @@ void hud_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t num
 bool hud_tile_has_work(uint32_t tile_idx, uint32_t num_workers);
 void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                      uint32_t num_workers, WorkerTileBuf& buf);
+void hud_invalidate_tile_cache();
+bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_workers, bool& out_nonempty);
+void hud_tile_commit_cache(uint32_t tile_idx, bool nonempty);
 
 // d3d12_present.cpp
+struct LastFramePerf {
+    uint64_t worker_ticks;
+    uint64_t skin_ticks;
+    uint64_t bin_ticks;
+    uint64_t suit_ticks;
+    uint64_t hud_ticks;
+    uint64_t bc7_ticks;
+    uint32_t hud_quads;
+    uint32_t hud_tris;
+    uint32_t hud_hits;
+    uint32_t hud_misses;
+    uint32_t hud_qgen_px;
+    uint32_t hud_tri_px;
+    uint32_t num_workers;
+};
+void present_get_last_perf(LastFramePerf& out);
 VP_MS int32_t sc_present(SwapChain* self, uint32_t sync, uint32_t flags);
 VP_MS int32_t sc_present1(SwapChain* self, uint32_t sync, uint32_t flags, const void* params);
 void present_wait_idle();

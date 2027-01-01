@@ -121,10 +121,16 @@ void exec_copy_texture(const D3dTextureCopyLocation& dst_loc, uint32_t dst_x, ui
     Resource* const src = src_loc.resource;
     if (!dst || !src) return;
 
-    // Wait for async workers before mutating a texture they may be reading (e.g. HUD font atlas)
+    // Skip redundant backbuffer -> env-capture / scratch copy (e.g. VIronMan 0x33dc30 every frame!):
+    // transparent overlay swapchain backbuffer has no GTA VI game color, and blocking here previously
+    // stalled the game thread on present_wait_idle() AND wiped the HUD tile cache every single frame!
+    if (src->persistent && !dst->persistent && !dst->is_rt) return;
+
+    // Wait for async workers before mutating a texture they may be reading (e.g. HUD font atlas),
+    // and bump ONLY this destination resource's upload_gen (never wipe HUD tiles using another atlas!).
     if (dst->desc.dimension == kResDimTex2D && !dst->is_rt && !dst->is_ds) {
         present_wait_idle();
-        hud_invalidate_tile_cache();
+        dst->upload_gen++;
     }
     if (!ensure_resource_data(dst) || !ensure_resource_data(src)) return;
 
@@ -175,7 +181,11 @@ void exec_copy_texture(const D3dTextureCopyLocation& dst_loc, uint32_t dst_x, ui
 void exec_copy_resource(Resource* dst, Resource* src) {
     if (!dst || !src || dst == src) return;
     // Skip redundant backbuffer -> game_color scratch copy (transparent overlay has no game color)
-    if (src->persistent && dst->is_rt && !dst->persistent) return;
+    if (src->persistent && !dst->persistent) return;
+    if (dst->desc.dimension == kResDimTex2D && !dst->is_rt && !dst->is_ds) {
+        present_wait_idle();
+        dst->upload_gen++;
+    }
     if (!ensure_resource_data(dst) || !ensure_resource_data(src)) return;
     const size_t n = dst->data_size < src->data_size ? dst->data_size : src->data_size;
     if (n) memcpy(dst->data, src->data, n);
@@ -396,6 +406,7 @@ void record_hud_draw(FramePacket& pkt, const ExecState& st,
     rec.has_scissor = st.has_scissor;
     rec.scissor = st.scissor;
     rec.atlas_res = atlas;
+    rec.atlas_upload_gen = atlas ? atlas->upload_gen : 0ull;
     if (atlas) resource_addref(atlas);
     rec.vb_off = v_off;
     rec.vb_count = span_v;

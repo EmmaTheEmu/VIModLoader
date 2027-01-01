@@ -49,7 +49,11 @@ D3D12_RENDER_SRCS := \
 	$(ROOT)/port/web/raster.cpp \
 	$(ROOT)/port/web/font.cpp
 
-BINS := $(BUILD)/test_pc_ironman $(BUILD)/test_win32_compat $(BUILD)/test_d3d12_render
+SCENE_DEPTH_SRCS := \
+	test_scene_depth.cpp \
+	$(ROOT)/host/ui/scene_depth.cpp
+
+BINS := $(BUILD)/test_pc_ironman $(BUILD)/test_win32_compat $(BUILD)/test_d3d12_render $(BUILD)/test_scene_depth
 
 .PHONY: all build run clean
 
@@ -69,6 +73,9 @@ $(BUILD)/test_win32_compat: $(WIN32_COMPAT_SRCS) test_harness.h | $(BUILD)
 $(BUILD)/test_d3d12_render: $(D3D12_RENDER_SRCS) test_harness.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(D3D12_RENDER_SRCS) -o $@ $(LDFLAGS)
 
+$(BUILD)/test_scene_depth: $(SCENE_DEPTH_SRCS) $(ROOT)/host/ui/scene_depth.h $(ROOT)/host/ui/texobj.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(SCENE_DEPTH_SRCS) -o $@ $(LDFLAGS)
+
 run: build
 	@mkdir -p "$(TEST_OUT_DIR)"
 	@echo "================================================================"
@@ -83,6 +90,10 @@ run: build
 	@echo "Running test_d3d12_render (ASan + UBSan) -> $(TEST_OUT_DIR)..."
 	@echo "================================================================"
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 VI_REPO_DIR="$(abspath $(ROOT))" TEST_OUT_DIR="$(TEST_OUT_DIR)" "$(BUILD)/test_d3d12_render" "$(TEST_OUT_DIR)"
+	@echo "================================================================"
+	@echo "Running test_scene_depth (ASan + UBSan)..."
+	@echo "================================================================"
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 VI_REPO_DIR="$(abspath $(ROOT))" "$(BUILD)/test_scene_depth"
 
 clean:
 	rm -rf $(BUILD)

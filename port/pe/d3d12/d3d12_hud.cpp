@@ -1,6 +1,7 @@
 // VIModLoader. Copyright (C) 2026 flashierpeak. GPL-3.0: see LICENSE.
 // https://github.com/flashierpeak/VIModLoader
 #include "d3d12_internal.h"
+#include "host_api.h"
 
 namespace vp {
 namespace pe {
@@ -68,6 +69,7 @@ uint64_t g_hud_prev_hash[kMaxTiles]{};
 uint8_t g_hud_prev_valid[kMaxTiles]{};
 uint8_t g_hud_prev_nonempty[kMaxTiles]{};
 uint64_t g_hud_cur_hash[kMaxTiles]{};
+uint8_t g_hud_cur_cacheable[kMaxTiles]{};
 
 // Per-frame HUD perf counters (reset in hud_prepare_frame, read by d3d12_present.cpp at frame end)
 uint32_t g_hud_stat_quads = 0;
@@ -298,7 +300,7 @@ __attribute__((always_inline)) inline void eval_hud_pixel(
     float px, float py, float pz, float pw,
     float cr, float cg, float cb_c, float ca,
     float qx, float qy,
-    const HudCB& cb, const Resource* atlas,
+    const HudCB& cb, const Resource* atlas, bool use_scene_depth,
     float& out_r, float& out_g, float& out_b, float& out_a) {
 
     // 1. Integrity Silhouette palette lookup (P.z > 0.5 && (P.w < -0.5 || 0.5 < P.w < 1.5))
@@ -435,6 +437,12 @@ __attribute__((always_inline)) inline void eval_hud_pixel(
         g = ca * (core_a * (core_g - cg * halo_w) + cg * halo_w);
         b = ca * (core_a * (core_b - cb_c * halo_w) + cb_c * halo_w);
         a = ca * fast_max(core_a, halo_w * 0.55f);
+        if (use_scene_depth && cb.size[0] > 1.0f && cb.size[1] > 1.0f) {
+            // Exact shader_24 L509-575: 3D beam occluded by real PS5 scene depth (behind_keep = 0.0f!)
+            const float vis = host_scene_depth_hud_vis(screen_x / cb.size[0], screen_y / cb.size[1],
+                                                       depth_cam, cb.self, 0.0f);
+            r *= vis; g *= vis; b *= vis; a *= vis;
+        }
     } else if (is_crisp) {
         // 3. Crisp Bitmap Glyph (P.w < -0.5)
         const float s = sample_atlas_bilinear(atlas, u, v);
@@ -512,6 +520,13 @@ __attribute__((always_inline)) inline void eval_hud_pixel(
             g *= scan;
             b *= scan;
         }
+    }
+
+    // Exact shader_24 L509-575: 3D world HUD scanner markers / target brackets (Q.x = 1/depth_m, Q.y = behind_keep)
+    if (use_scene_depth && pw <= 4.5f && qx > 0.0f && cb.size[0] > 1.0f && cb.size[1] > 1.0f) {
+        const float vis = host_scene_depth_hud_vis(screen_x / cb.size[0], screen_y / cb.size[1],
+                                                   fast_rcp(qx), cb.self, qy);
+        r *= vis; g *= vis; b *= vis; a *= vis;
     }
 
     out_r = r * cb.opacity;
@@ -849,12 +864,14 @@ void hud_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t num
 void hud_invalidate_tile_cache() {
     memset(g_hud_prev_valid, 0, sizeof(g_hud_prev_valid));
     memset(g_hud_prev_nonempty, 0, sizeof(g_hud_prev_nonempty));
+    memset(g_hud_cur_cacheable, 0, sizeof(g_hud_cur_cacheable));
 }
 
 void hud_invalidate_tile(uint32_t tile_idx) {
     if (tile_idx >= kMaxTiles) return;
     g_hud_prev_valid[tile_idx] = 0u;
     g_hud_prev_nonempty[tile_idx] = 0u;
+    g_hud_cur_cacheable[tile_idx] = 0u;
 }
 
 void hud_get_stats(uint32_t& out_quads, uint32_t& out_tris,
@@ -876,6 +893,8 @@ bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_
     uint64_t h = 0xcbf29ce484222325ull;
     uint32_t seen_draw_mask = 0u;
     bool has_beam = false;
+    bool has_depth_3d = false;
+    const bool depth_active = (pkt.is_main_overlay && host_scene_depth_available());
     uint32_t prim_total = 0u;
 
     for (uint32_t w = 0; w < num_workers; w++) {
@@ -890,19 +909,31 @@ bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_
                 h = hash_mix(h, &pr.draw_idx, 4);
                 if (pr.is_quad) {
                     h = hash_mix(h, &pr.quad, sizeof(pr.quad));
-                    if (pr.quad.p[3] > 4.5f) has_beam = true;
+                    if (pr.quad.p[3] > 4.5f) { has_beam = true; has_depth_3d = true; }
+                    if (pr.quad.q[0] > 0.0f) has_depth_3d = true;
                 } else {
                     h = hash_mix(h, pr.tri.sx, sizeof(pr.tri.sx));
                     h = hash_mix(h, pr.tri.sy, sizeof(pr.tri.sy));
                     for (int k = 0; k < 3; k++) {
                         const HudVertex& hv = pkt.hud_verts[pr.tri.vidx[k]];
                         h = hash_mix(h, &hv, sizeof(hv));
-                        if (hv.p[3] > 4.5f) has_beam = true;
+                        if (hv.p[3] > 4.5f) { has_beam = true; has_depth_3d = true; }
+                        if (hv.q[0] > 0.0f) has_depth_3d = true;
                     }
                 }
             }
             ch_idx = ch.next;
         }
+    }
+    // Never serve stale HUD tile cache when tile contains a 3D depth-tested beam or scanner marker;
+    // mark tile uncacheable and invalidate prev so hud_tile_commit_cache() never re-commits a stale 2D hash!
+    if (depth_active && has_depth_3d) {
+        g_hud_cur_cacheable[tile_idx] = 0u;
+        g_hud_prev_valid[tile_idx] = 0u;
+        g_hud_prev_nonempty[tile_idx] = 0u;
+        __atomic_fetch_add(&g_hud_stat_cache_misses, 1u, __ATOMIC_RELAXED);
+        out_nonempty = false;
+        return false;
     }
     h = hash_mix(h, &prim_total, sizeof(prim_total));
     for (uint32_t d = 0; d < pkt.hud_draw_count; d++) {
@@ -921,11 +952,13 @@ bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_
         const uint32_t aw = rec.atlas_res ? rec.atlas_res->width : 0u;
         const uint32_t ah = rec.atlas_res ? rec.atlas_res->height : 0u;
         h = hash_mix(h, &atlas_ptr, sizeof(atlas_ptr));
+        h = hash_mix(h, &rec.atlas_upload_gen, sizeof(rec.atlas_upload_gen));
         h = hash_mix(h, &aw, 4);
         h = hash_mix(h, &ah, 4);
     }
 
     g_hud_cur_hash[tile_idx] = h;
+    g_hud_cur_cacheable[tile_idx] = 1u;
     if (g_hud_prev_valid[tile_idx] && g_hud_prev_hash[tile_idx] == h) {
         out_nonempty = (g_hud_prev_nonempty[tile_idx] != 0u);
         __atomic_fetch_add(&g_hud_stat_cache_hits, 1u, __ATOMIC_RELAXED);
@@ -938,6 +971,11 @@ bool hud_tile_unchanged(const FramePacket& pkt, uint32_t tile_idx, uint32_t num_
 
 void hud_tile_commit_cache(uint32_t tile_idx, bool nonempty) {
     if (tile_idx >= g_htotal_tiles) return;
+    if (!g_hud_cur_cacheable[tile_idx]) {
+        g_hud_prev_valid[tile_idx] = 0u;
+        g_hud_prev_nonempty[tile_idx] = 0u;
+        return;
+    }
     g_hud_prev_hash[tile_idx] = g_hud_cur_hash[tile_idx];
     g_hud_prev_valid[tile_idx] = 1u;
     g_hud_prev_nonempty[tile_idx] = nonempty ? 1u : 0u;
@@ -960,6 +998,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
     const int32_t y0 = static_cast<int32_t>(ty << kTileShift);
     const int32_t x1 = static_cast<int32_t>((tx << kTileShift) + kTileSize < pkt.width ? (tx << kTileShift) + kTileSize : pkt.width);
     const int32_t y1 = static_cast<int32_t>((ty << kTileShift) + kTileSize < pkt.height ? (ty << kTileShift) + kTileSize : pkt.height);
+    const bool use_scene_depth = (pkt.is_main_overlay && host_scene_depth_available());
 
     // Outer draw-order pass when >1 HUD draw exists (zero overhead for single-draw VIronMan).
     const bool multi_draw = (pkt.hud_draw_count > 1u);
@@ -999,9 +1038,10 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     unpack_rgba8(pr.quad.col, cr, cg, cb_c, ca);
                     const float p0 = pr.quad.p[0], p1 = pr.quad.p[1], p2 = pr.quad.p[2], p3 = pr.quad.p[3];
                     const float q0 = pr.quad.q[0], q1 = pr.quad.q[1];
+                    const bool q_fast_ok = !(use_scene_depth && q0 > 0.0f);
 
                     // Ultra-fast flat solid quad path (P.w in (1.5, 2.5), P.z <= 0.5) — SSE4.1 vectorized
-                    if (p3 > 1.5f && p3 < 2.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 > 1.5f && p3 < 2.5f && p2 <= 0.5f) {
                         const uint32_t sr = clamp_f_u8(cr * ca * cb.opacity);
                         const uint32_t sg = clamp_f_u8(cg * ca * cb.opacity);
                         const uint32_t sb = clamp_f_u8(cb_c * ca * cb.opacity);
@@ -1037,7 +1077,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     }
 
                     // Fast crisp bitmap glyph path (P.w < -0.5, P.z <= 0.5: vast majority of HUD text!)
-                    if (p3 < -0.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 < -0.5f && p2 <= 0.5f) {
                         if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
                         const float k_r = cr * ca * cb.opacity;
                         const float k_g = cg * ca * cb.opacity;
@@ -1115,7 +1155,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
 
                     // Fast SDF Rounded Rect / Line path (-0.5 <= P.w < 0.5, P.z <= 0.5):
                     // Hoists scanline cosine & dy out of inner pixel loop + SSE4.1 interior span!
-                    if (p3 >= -0.5f && p3 < 0.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 >= -0.5f && p3 < 0.5f && p2 <= 0.5f) {
                         if (ca * cb.opacity <= 0.002f) continue;
                         const float max_d = fast_max(0.5f, p1);
                         const float u_start = pr.quad.u0 + (static_cast<float>(bx0) + 0.5f - pr.quad.x0) * pr.quad.du_dx;
@@ -1203,40 +1243,99 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                         continue;
                     }
 
-                    // Fast SDF Glyph path (0.5 <= P.w < 1.5, P.z <= 0.5): hoisted scanline + interior bilinear
-                    if (p3 >= 0.5f && p3 < 1.5f && p2 <= 0.5f) {
+                    // Fast SDF Glyph path (0.5 <= P.w < 1.5, P.z <= 0.5): hoisted scanline + interior zero-skip
+                    if (q_fast_ok && p3 >= 0.5f && p3 < 1.5f && p2 <= 0.5f) {
                         if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
                         if (ca * cb.opacity <= 0.002f) continue;
                         const float inv_p1 = (p1 > 0.0f) ? fast_rcp(p1) : 0.0f;
                         const bool empty_visible = (p1 > 0.0f && (0.5f * p0 * 16.0f) < p1) || (0.5f * p0 * 16.0f < 0.55f);
+                        const int32_t aw = static_cast<int32_t>(atlas->width);
+                        const int32_t ah = static_cast<int32_t>(atlas->height);
+                        const uint32_t pitch = atlas->row_pitch;
+                        const uint8_t* const adata = atlas->data;
+                        const float faw = static_cast<float>(aw);
+                        const float fah = static_cast<float>(ah);
                         const float u_start = pr.quad.u0 + (static_cast<float>(bx0) + 0.5f - pr.quad.x0) * pr.quad.du_dx;
-                        for (int32_t py = by0; py < by1; py++) {
-                            const float cy = static_cast<float>(py) + 0.5f;
-                            const float v = pr.quad.v0 + (cy - pr.quad.y0) * pr.quad.dv_dy;
-                            const float scan = fast_cosf(cy * 2.0944f) * 0.05f + 0.95f;
-                            const float op_scan = cb.opacity * scan;
-                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                            float u = u_start;
-                            for (int32_t px = bx0; px < bx1; px++, u += pr.quad.du_dx) {
-                                const float s = sample_atlas_bilinear(atlas, u, v);
-                                if (s <= 0.001f && !empty_visible) continue;
-                                const float d16 = (0.5f - s) * p0 * 16.0f;
-                                const float core = clamp01(0.55f - d16);
-                                const float glow = (p1 > 0.0f) ? clamp01(1.0f - (d16 > 0.0f ? d16 : 0.0f) * inv_p1) : 0.0f;
-                                if (core <= 0.0f && glow <= 0.0f) continue;
-                                const float g2 = glow * glow;
-                                const float core_hi = core * 0.22f;
-                                const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
-                                const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
-                                const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
-                                const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
-                                const uint32_t sr = clamp_f_u8(r);
-                                const uint32_t sg = clamp_f_u8(g);
-                                const uint32_t sb = clamp_f_u8(b);
-                                const uint32_t sa = clamp_f_u8(a);
-                                if ((sr | sg | sb | sa) != 0u) {
-                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
-                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                        const float dfx = pr.quad.du_dx * faw;
+                        const float fx0_base = u_start * faw - 0.5f;
+                        const float fx_end = fx0_base + static_cast<float>(bx1 - bx0 - 1) * dfx;
+                        const float fy0_base = (pr.quad.v0 + (static_cast<float>(by0) + 0.5f - pr.quad.y0) * pr.quad.dv_dy) * fah - 0.5f;
+                        const float dfy = pr.quad.dv_dy * fah;
+                        const float fy_end = fy0_base + static_cast<float>(by1 - by0 - 1) * dfy;
+                        const bool interior_uv = is_finite_f(fx0_base) && is_finite_f(fx_end) &&
+                                                 is_finite_f(fy0_base) && is_finite_f(fy_end) &&
+                                                 fx0_base >= 0.0f && fx_end >= 0.0f &&
+                                                 fx0_base < static_cast<float>(aw - 1) && fx_end < static_cast<float>(aw - 1) &&
+                                                 fy0_base >= 0.0f && fy_end >= 0.0f &&
+                                                 fy0_base < static_cast<float>(ah - 1) && fy_end < static_cast<float>(ah - 1);
+                        const float p0_16 = p0 * 16.0f;
+                        if (interior_uv) {
+                            float fy = fy0_base;
+                            for (int32_t py = by0; py < by1; py++, fy += dfy) {
+                                const float cy = static_cast<float>(py) + 0.5f;
+                                const float op_scan = cb.opacity * (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f);
+                                const int32_t iy = fast_floor_i(fy);
+                                const float ty_f = fy - static_cast<float>(iy);
+                                const uint8_t* const r0 = adata + static_cast<size_t>(iy) * pitch;
+                                const uint8_t* const r1 = r0 + pitch;
+                                uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                                float fx = fx0_base;
+                                for (int32_t px = bx0; px < bx1; px++, fx += dfx) {
+                                    const int32_t ix = fast_floor_i(fx);
+                                    const uint32_t t00 = r0[ix], t10 = r0[ix + 1], t01 = r1[ix], t11 = r1[ix + 1];
+                                    if (!empty_visible && (t00 | t10 | t01 | t11) == 0u) continue;
+                                    const float tx_f = fx - static_cast<float>(ix);
+                                    const float top = static_cast<float>(t00) + static_cast<float>(static_cast<int32_t>(t10) - static_cast<int32_t>(t00)) * tx_f;
+                                    const float bot = static_cast<float>(t01) + static_cast<float>(static_cast<int32_t>(t11) - static_cast<int32_t>(t01)) * tx_f;
+                                    const float s = (top + (bot - top) * ty_f) * (1.0f / 255.0f);
+                                    const float d16 = (0.5f - s) * p0_16;
+                                    const float core = clamp01(0.55f - d16);
+                                    const float glow = (p1 > 0.0f) ? clamp01(1.0f - (d16 > 0.0f ? d16 : 0.0f) * inv_p1) : 0.0f;
+                                    if (core <= 0.0f && glow <= 0.0f) continue;
+                                    const float g2 = glow * glow;
+                                    const float core_hi = core * 0.22f;
+                                    const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
+                                    const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
+                                    const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
+                                    const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
+                                    const uint32_t sr = clamp_f_u8(r);
+                                    const uint32_t sg = clamp_f_u8(g);
+                                    const uint32_t sb = clamp_f_u8(b);
+                                    const uint32_t sa = clamp_f_u8(a);
+                                    if ((sr | sg | sb | sa) != 0u) {
+                                        const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                        dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int32_t py = by0; py < by1; py++) {
+                                const float cy = static_cast<float>(py) + 0.5f;
+                                const float v = pr.quad.v0 + (cy - pr.quad.y0) * pr.quad.dv_dy;
+                                const float op_scan = cb.opacity * (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f);
+                                uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                                float u = u_start;
+                                for (int32_t px = bx0; px < bx1; px++, u += pr.quad.du_dx) {
+                                    const float s = sample_atlas_bilinear(atlas, u, v);
+                                    if (s <= 0.001f && !empty_visible) continue;
+                                    const float d16 = (0.5f - s) * p0_16;
+                                    const float core = clamp01(0.55f - d16);
+                                    const float glow = (p1 > 0.0f) ? clamp01(1.0f - (d16 > 0.0f ? d16 : 0.0f) * inv_p1) : 0.0f;
+                                    if (core <= 0.0f && glow <= 0.0f) continue;
+                                    const float g2 = glow * glow;
+                                    const float core_hi = core * 0.22f;
+                                    const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
+                                    const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
+                                    const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
+                                    const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
+                                    const uint32_t sr = clamp_f_u8(r);
+                                    const uint32_t sg = clamp_f_u8(g);
+                                    const uint32_t sb = clamp_f_u8(b);
+                                    const uint32_t sa = clamp_f_u8(a);
+                                    if ((sr | sg | sb | sa) != 0u) {
+                                        const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                        dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                    }
                                 }
                             }
                         }
@@ -1245,7 +1344,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
 
                     // Fast Radial Dot / Glow path (2.5 <= P.w <= 3.5, P.z <= 0.5):
                     // Hoists scanline + tight radius culling + SSE4.1 4-pixel inner loop!
-                    if (p3 >= 2.5f && p3 <= 3.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 >= 2.5f && p3 <= 3.5f && p2 <= 0.5f) {
                         const float k_a = ca * cb.opacity;
                         const float max_r = radial_dot_max_r(k_a, p0, p1, p3);
                         if (max_r <= 0.0f) continue;
@@ -1333,7 +1432,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
 
                     // Fast Quadratic Falloff Glow path (3.5 < P.w <= 4.5, P.z <= 0.5):
                     // Tight zero-alpha radius culling + SSE4.1 4-pixel inner loop!
-                    if (p3 > 3.5f && p3 <= 4.5f && p2 <= 0.5f) {
+                    if (q_fast_ok && p3 > 3.5f && p3 <= 4.5f && p2 <= 0.5f) {
                         const float k_a = ca * cb.opacity;
                         const float max_r = quad_glow_max_r(k_a);
                         if (max_r <= 0.0f) continue;
@@ -1404,7 +1503,7 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                             const float cx = static_cast<float>(px) + 0.5f;
                             float fr, fg, fb, fa;
                             eval_hud_pixel(cx, cy, u, v, p0, p1, p2, p3, cr, cg, cb_c, ca, q0, q1,
-                                           cb, atlas, fr, fg, fb, fa);
+                                           cb, atlas, use_scene_depth, fr, fg, fb, fa);
                             const uint32_t sr = clamp_f_u8(fr);
                             const uint32_t sg = clamp_f_u8(fg);
                             const uint32_t sb = clamp_f_u8(fb);
@@ -1417,7 +1516,8 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     }
                 } else {
                     __atomic_fetch_add(&g_hud_stat_tris, 1u, __ATOMIC_RELAXED);
-                    // Arbitrary rotated / gradient HUD triangle
+                    // Arbitrary rotated / tilted / gradient HUD triangle — exact horizontal span solver +
+                    // precomputed affine gradients + 4-wide SSE4.1 kernels for ALL hot VIronMan HUD modes!
                     if (cb.opacity <= 0.001f) continue;
                     const float tx0 = pr.tri.sx[0], ty0 = pr.tri.sy[0];
                     const float tx1 = pr.tri.sx[1], ty1 = pr.tri.sy[1];
@@ -1440,233 +1540,726 @@ void hud_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                     unpack_rgba8(hv0.col, c0r, c0g, c0b, c0a);
                     unpack_rgba8(hv1.col, c1r, c1g, c1b, c1a);
                     unpack_rgba8(hv2.col, c2r, c2g, c2b, c2a);
+                    const bool same_col = (hv0.col == hv1.col && hv0.col == hv2.col);
 
                     const float a12 = ty1 - ty2, b12 = tx2 - tx1;
                     const float a20 = ty2 - ty0, b20 = tx0 - tx2;
                     const float a01 = ty0 - ty1, b01 = tx1 - tx0;
+                    const float inv_a12 = (a12 != 0.0f) ? (1.0f / a12) : 0.0f;
+                    const float inv_a20 = (a20 != 0.0f) ? (1.0f / a20) : 0.0f;
+                    const float inv_a01 = (a01 != 0.0f) ? (1.0f / a01) : 0.0f;
+
                     const float bias0 = (ty2 < ty1 || (ty2 == ty1 && tx2 > tx1)) ? 0.0f : -1e-5f;
                     const float bias1 = (ty0 < ty2 || (ty0 == ty2 && tx0 > tx2)) ? 0.0f : -1e-5f;
                     const float bias2 = (ty1 < ty0 || (ty1 == ty0 && tx1 > tx0)) ? 0.0f : -1e-5f;
 
                     const float px_s = static_cast<float>(bx0) + 0.5f;
                     const float py_s = static_cast<float>(by0) + 0.5f;
-                    float w0_row = (tx2 - tx1) * (py_s - ty1) - (ty2 - ty1) * (px_s - tx1) + bias0;
-                    float w1_row = (tx0 - tx2) * (py_s - ty2) - (ty0 - ty2) * (px_s - tx2) + bias1;
-                    float w2_row = (tx1 - tx0) * (py_s - ty0) - (ty1 - ty0) * (px_s - tx0) + bias2;
+                    const float w0_nb0 = b12 * (py_s - ty1) + a12 * (px_s - tx1);
+                    const float w1_nb0 = b20 * (py_s - ty2) + a20 * (px_s - tx2);
+                    float w0_row = w0_nb0 + bias0;
+                    float w1_row = w1_nb0 + bias1;
+                    float w2_row = b01 * (py_s - ty0) + a01 * (px_s - tx0) + bias2;
+
+                    // Exact horizontal scanline span solver (bit-exact top-left convention, zero per-pixel edge tests!)
+                    auto row_span = [&](float w0r, float w1r, float w2r, int32_t& rx0, int32_t& rx1) __attribute__((always_inline)) -> bool {
+                        int32_t lx = bx0, rx = bx1;
+                        const float max_d = static_cast<float>(bx1 - bx0);
+                        auto clip_e = [&](float w, float a, float inv_a) __attribute__((always_inline)) -> bool {
+                            if (a > 0.0f) {
+                                if (w < 0.0f) {
+                                    const float d = (-w) * inv_a;
+                                    if (!(d <= max_d)) return false;
+                                    int32_t sx = bx0 + fast_ceil_i(d) - 1;
+                                    if (sx > lx) lx = sx;
+                                }
+                            } else if (a < 0.0f) {
+                                if (w < 0.0f) return false;
+                                const float d = (-w) * inv_a;
+                                if (d < max_d) {
+                                    int32_t ex = bx0 + fast_floor_i(d) + 2;
+                                    if (ex < rx) rx = ex;
+                                }
+                            } else {
+                                if (w < 0.0f) return false;
+                            }
+                            return lx < rx;
+                        };
+                        if (!clip_e(w0r, a12, inv_a12)) return false;
+                        if (!clip_e(w1r, a20, inv_a20)) return false;
+                        if (!clip_e(w2r, a01, inv_a01)) return false;
+                        auto in_pt = [&](int32_t x) __attribute__((always_inline)) -> bool {
+                            const float dx = static_cast<float>(x - bx0);
+                            return (w0r + dx * a12) >= 0.0f &&
+                                   (w1r + dx * a20) >= 0.0f &&
+                                   (w2r + dx * a01) >= 0.0f;
+                        };
+                        while (lx < rx && !in_pt(lx)) lx++;
+                        while (rx > lx && !in_pt(rx - 1)) rx--;
+                        if (lx >= rx) return false;
+                        rx0 = lx; rx1 = rx;
+                        return true;
+                    };
+
+                    // Precomputed affine screen-space attribute gradients
+                    const float l0_0 = w0_nb0 * inv_area;
+                    const float l1_0 = w1_nb0 * inv_area;
+                    const float l2_0 = 1.0f - l0_0 - l1_0;
+                    const float dl0_dx = a12 * inv_area, dl1_dx = a20 * inv_area;
+                    const float dl0_dy = b12 * inv_area, dl1_dy = b20 * inv_area;
+
+                    auto attr_grad = [&](float f0, float f1, float f2, float& base, float& dx, float& dy) __attribute__((always_inline)) {
+                        base = l0_0 * f0 + l1_0 * f1 + l2_0 * f2;
+                        dx = (f0 - f2) * dl0_dx + (f1 - f2) * dl1_dx;
+                        dy = (f0 - f2) * dl0_dy + (f1 - f2) * dl1_dy;
+                    };
 
                     const bool same_p23 = (hv0.p[2] == hv1.p[2] && hv0.p[2] == hv2.p[2] &&
                                            hv0.p[3] == hv1.p[3] && hv0.p[3] == hv2.p[3]);
                     const bool same_p01 = (hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0] &&
                                            hv0.p[1] == hv1.p[1] && hv0.p[1] == hv2.p[1]);
-                    const float tp2 = hv0.p[2], tp3 = hv0.p[3];
+                    const float tp0 = hv0.p[0], tp1 = hv0.p[1], tp2 = hv0.p[2], tp3 = hv0.p[3];
+                    const bool t_fast_ok = !(use_scene_depth && (hv0.q[0] > 0.0f || hv1.q[0] > 0.0f || hv2.q[0] > 0.0f));
 
-                    // Fast Mode 6 (Flat Solid, uniform OR per-vertex color/alpha gradient!)
-                    if (same_p23 && tp2 <= 0.5f && tp3 > 1.5f && tp3 < 2.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
-                        const float tp0 = hv0.p[0];
-                        if (hv0.col == hv1.col && hv0.col == hv2.col) {
+                    const __m128 vzero = _mm_setzero_ps();
+                    const __m128 vone  = _mm_set1_ps(1.0f);
+                    const __m128 vstep = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+
+                    // 1. Fast Mode 6 (Flat Solid — uniform OR per-vertex gradient — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && tp2 <= 0.5f && tp3 > 1.5f && tp3 < 2.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
+                        if (same_col) {
                             const uint32_t sr = clamp_f_u8(c0r * c0a * cb.opacity);
                             const uint32_t sg = clamp_f_u8(c0g * c0a * cb.opacity);
                             const uint32_t sb = clamp_f_u8(c0b * c0a * cb.opacity);
                             const uint32_t sa = clamp_f_u8(clamp01(c0a * tp0 * cb.opacity));
                             if ((sr | sg | sb | sa) == 0u) continue;
-                            for (int32_t py = by0; py < by1; py++) {
-                                float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+                            for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01) {
+                                int32_t rx0, rx1;
+                                if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
                                 uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                                bool entered = false;
-                                for (int32_t px = bx0; px < bx1; px++) {
-                                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                                        entered = true;
-                                        const uint32_t lx = static_cast<uint32_t>(px - x0);
-                                        dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
-                                    } else if (entered) {
-                                        break;
-                                    }
-                                    w0 += a12; w1 += a20; w2 += a01;
+                                int32_t px = rx0;
+                                for (; px + 4 <= rx1; px += 4) {
+                                    blend_premul_over_4_const(dst_row + static_cast<uint32_t>(px - x0), sr, sg, sb, sa);
                                 }
-                                w0_row += b12; w1_row += b20; w2_row += b01;
+                                for (; px < rx1; px++) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
                             }
                         } else {
-                            for (int32_t py = by0; py < by1; py++) {
-                                float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+                            float r_row, dr_dx, dr_dy, g_row, dg_dx, dg_dy, b_row, db_dx, db_dy, a_row, da_dx, da_dy;
+                            attr_grad(c0r, c1r, c2r, r_row, dr_dx, dr_dy);
+                            attr_grad(c0g, c1g, c2g, g_row, dg_dx, dg_dy);
+                            attr_grad(c0b, c1b, c2b, b_row, db_dx, db_dy);
+                            attr_grad(c0a, c1a, c2a, a_row, da_dx, da_dy);
+                            const __m128 vop = _mm_set1_ps(cb.opacity);
+                            const __m128 vtp0 = _mm_set1_ps(tp0);
+                            const __m128 vth = _mm_set1_ps(0.0019f);
+                            const __m128 vdr4 = _mm_set1_ps(dr_dx * 4.0f), vdg4 = _mm_set1_ps(dg_dx * 4.0f);
+                            const __m128 vdb4 = _mm_set1_ps(db_dx * 4.0f), vda4 = _mm_set1_ps(da_dx * 4.0f);
+                            for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                                 r_row += dr_dy, g_row += dg_dy, b_row += db_dy, a_row += da_dy) {
+                                int32_t rx0, rx1;
+                                if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
                                 uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                                bool entered = false;
-                                for (int32_t px = bx0; px < bx1; px++) {
-                                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                                        entered = true;
-                                        const float l0 = w0 * inv_area;
-                                        const float l1 = w1 * inv_area;
-                                        const float l2 = 1.0f - l0 - l1;
-                                        const float ca = l0 * c0a + l1 * c1a + l2 * c2a;
-                                        const float k_a = ca * cb.opacity;
-                                        if (k_a > 0.0019f) {
-                                            const float cr = l0 * c0r + l1 * c1r + l2 * c2r;
-                                            const float cg = l0 * c0g + l1 * c1g + l2 * c2g;
-                                            const float cb_c = l0 * c0b + l1 * c1b + l2 * c2b;
-                                            const uint32_t sr = clamp_f_u8(cr * k_a);
-                                            const uint32_t sg = clamp_f_u8(cg * k_a);
-                                            const uint32_t sb = clamp_f_u8(cb_c * k_a);
-                                            const uint32_t sa = clamp_f_u8(clamp01(k_a * tp0));
-                                            if ((sr | sg | sb | sa) != 0u) {
-                                                const uint32_t lx = static_cast<uint32_t>(px - x0);
-                                                dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
-                                            }
-                                        }
-                                    } else if (entered) {
-                                        break;
+                                const float off = static_cast<float>(rx0 - bx0);
+                                float cr = r_row + off * dr_dx, cg = g_row + off * dg_dx;
+                                float cb_c = b_row + off * db_dx, ca = a_row + off * da_dx;
+                                int32_t px = rx0;
+                                if (px + 4 <= rx1) {
+                                    __m128 vr = _mm_add_ps(_mm_set1_ps(cr), _mm_mul_ps(_mm_set1_ps(dr_dx), vstep));
+                                    __m128 vg = _mm_add_ps(_mm_set1_ps(cg), _mm_mul_ps(_mm_set1_ps(dg_dx), vstep));
+                                    __m128 vb = _mm_add_ps(_mm_set1_ps(cb_c), _mm_mul_ps(_mm_set1_ps(db_dx), vstep));
+                                    __m128 va = _mm_add_ps(_mm_set1_ps(ca), _mm_mul_ps(_mm_set1_ps(da_dx), vstep));
+                                    for (; px + 4 <= rx1; px += 4, cr += dr_dx * 4.f, cg += dg_dx * 4.f, cb_c += db_dx * 4.f, ca += da_dx * 4.f,
+                                         vr = _mm_add_ps(vr, vdr4), vg = _mm_add_ps(vg, vdg4), vb = _mm_add_ps(vb, vdb4), va = _mm_add_ps(va, vda4)) {
+                                        const __m128 vka = _mm_mul_ps(va, vop);
+                                        if (_mm_movemask_ps(_mm_cmpgt_ps(vka, vth)) == 0) continue;
+                                        blend_premul_over_4_var(dst_row + static_cast<uint32_t>(px - x0),
+                                                                clamp_f_u8_4(_mm_mul_ps(vr, vka)),
+                                                                clamp_f_u8_4(_mm_mul_ps(vg, vka)),
+                                                                clamp_f_u8_4(_mm_mul_ps(vb, vka)),
+                                                                clamp_f_u8_4(_mm_mul_ps(vka, vtp0)));
                                     }
-                                    w0 += a12; w1 += a20; w2 += a01;
                                 }
-                                w0_row += b12; w1_row += b20; w2_row += b01;
+                                for (; px < rx1; px++, cr += dr_dx, cg += dg_dx, cb_c += db_dx, ca += da_dx) {
+                                    const float k_a = ca * cb.opacity;
+                                    if (k_a <= 0.0019f) continue;
+                                    const uint32_t sr = clamp_f_u8(cr * k_a);
+                                    const uint32_t sg = clamp_f_u8(cg * k_a);
+                                    const uint32_t sb = clamp_f_u8(cb_c * k_a);
+                                    const uint32_t sa = clamp_f_u8(clamp01(k_a * tp0));
+                                    if ((sr | sg | sb | sa) != 0u) {
+                                        const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                        dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                    }
+                                }
                             }
                         }
                         continue;
                     }
 
-                    // Fast Mode 8 (Quadratic Falloff Glow, 3.5 < P.w <= 4.5, P.z <= 0.5)
-                    if (same_p23 && tp2 <= 0.5f && tp3 > 3.5f && tp3 <= 4.5f) {
-                        for (int32_t py = by0; py < by1; py++) {
-                            float w0 = w0_row, w1 = w1_row, w2 = w2_row;
-                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                            bool entered = false;
-                            for (int32_t px = bx0; px < bx1; px++) {
-                                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                                    entered = true;
-                                    const float l0 = w0 * inv_area;
-                                    const float l1 = w1 * inv_area;
-                                    const float l2 = 1.0f - l0 - l1;
-                                    const float u = l0 * hv0.uv[0] + l1 * hv1.uv[0] + l2 * hv2.uv[0];
-                                    const float v = l0 * hv0.uv[1] + l1 * hv1.uv[1] + l2 * hv2.uv[1];
-                                    const float gf = 1.0f - (u * u + v * v);
-                                    if (gf > 0.0f) {
-                                        const float ca = l0 * c0a + l1 * c1a + l2 * c2a;
-                                        const float a = ca * cb.opacity * gf * gf;
-                                        if (a > 0.0019f) {
-                                            const float cr = l0 * c0r + l1 * c1r + l2 * c2r;
-                                            const float cg = l0 * c0g + l1 * c1g + l2 * c2g;
-                                            const float cb_c = l0 * c0b + l1 * c1b + l2 * c2b;
-                                            const uint32_t sr = clamp_f_u8(cr * a);
-                                            const uint32_t sg = clamp_f_u8(cg * a);
-                                            const uint32_t sb = clamp_f_u8(cb_c * a);
-                                            const uint32_t sa = clamp_f_u8(clamp01(a));
-                                            if ((sr | sg | sb | sa) != 0u) {
-                                                const uint32_t lx = static_cast<uint32_t>(px - x0);
-                                                dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
-                                            }
-                                        }
-                                    }
-                                } else if (entered) {
-                                    break;
-                                }
-                                w0 += a12; w1 += a20; w2 += a01;
-                            }
-                            w0_row += b12; w1_row += b20; w2_row += b01;
-                        }
-                        continue;
-                    }
-
-                    // Fast Mode 4 (SDF Rounded Rect / Line, -0.5 <= P.w < 0.5, P.z <= 0.5, hoisted scanline!)
-                    if (same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= -0.5f && tp3 < 0.5f) {
-                        const float tp0 = hv0.p[0], tp1 = hv0.p[1];
-                        const float inv_p1 = (tp1 > 0.0f) ? fast_rcp(tp1) : 0.0f;
-                        for (int32_t py = by0; py < by1; py++) {
-                            float w0 = w0_row, w1 = w1_row, w2 = w2_row;
-                            const float cy = static_cast<float>(py) + 0.5f;
-                            const float op_scan = cb.opacity * (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f);
-                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                            bool entered = false;
-                            for (int32_t px = bx0; px < bx1; px++) {
-                                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                                    entered = true;
-                                    const float l0 = w0 * inv_area;
-                                    const float l1 = w1 * inv_area;
-                                    const float l2 = 1.0f - l0 - l1;
-                                    const float u = l0 * hv0.uv[0] + l1 * hv1.uv[0] + l2 * hv2.uv[0];
-                                    const float v = l0 * hv0.uv[1] + l1 * hv1.uv[1] + l2 * hv2.uv[1];
-                                    const float dx = fast_abs(u) - tp0;
-                                    const float dy = fast_max(v - tp2, -v);
-                                    const float m = fast_max(dx, dy);
-                                    float d = m;
-                                    if (m > 0.0f) {
-                                        const float ex = dx > 0.0f ? dx : 0.0f;
-                                        const float ey = dy > 0.0f ? dy : 0.0f;
-                                        d = fast_sqrt(ex * ex + ey * ey);
-                                    }
-                                    const float core = clamp01(0.5f - d);
-                                    const float glow = (tp1 > 0.0f) ? clamp01(1.0f - (d > 0.0f ? d : 0.0f) * inv_p1) : 0.0f;
-                                    if (core > 0.0f || glow > 0.0f) {
-                                        const float ca = l0 * c0a + l1 * c1a + l2 * c2a;
-                                        const float cr = l0 * c0r + l1 * c1r + l2 * c2r;
-                                        const float cg = l0 * c0g + l1 * c1g + l2 * c2g;
-                                        const float cb_c = l0 * c0b + l1 * c1b + l2 * c2b;
-                                        const float g2 = glow * glow;
-                                        const float core_hi = core * 0.22f;
-                                        const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
-                                        const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
-                                        const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
-                                        const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
-                                        const uint32_t sr = clamp_f_u8(r);
-                                        const uint32_t sg = clamp_f_u8(g);
-                                        const uint32_t sb = clamp_f_u8(b);
-                                        const uint32_t sa = clamp_f_u8(a);
+                    // 2. Fast Mode 3 (Crisp Bitmap Glyph — tilted F.R.I.D.A.Y. / compass / speed / alt text!)
+                    if (t_fast_ok && same_p23 && tp2 <= 0.5f && tp3 < -0.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
+                        if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
+                        const int32_t aw = static_cast<int32_t>(atlas->width);
+                        const int32_t ah = static_cast<int32_t>(atlas->height);
+                        const uint32_t pitch = atlas->row_pitch;
+                        const uint8_t* const adata = atlas->data;
+                        const float faw = static_cast<float>(aw), fah = static_cast<float>(ah);
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        const float dfx_dx = du_dx * faw, dfx_dy = du_dy * faw;
+                        const float dfy_dx = dv_dx * fah, dfy_dy = dv_dy * fah;
+                        float fx_row = u_row * faw - 0.5f, fy_row = v_row * fah - 0.5f;
+                        const float u_min = fast_min(hv0.uv[0], fast_min(hv1.uv[0], hv2.uv[0])) * faw - 0.5f;
+                        const float u_max = fast_max(hv0.uv[0], fast_max(hv1.uv[0], hv2.uv[0])) * faw - 0.5f;
+                        const float v_min = fast_min(hv0.uv[1], fast_min(hv1.uv[1], hv2.uv[1])) * fah - 0.5f;
+                        const float v_max = fast_max(hv0.uv[1], fast_max(hv1.uv[1], hv2.uv[1])) * fah - 0.5f;
+                        const bool interior_uv = is_finite_f(u_min) && is_finite_f(u_max) &&
+                                                 is_finite_f(v_min) && is_finite_f(v_max) &&
+                                                 u_min >= 0.0f && u_max < static_cast<float>(aw - 1) &&
+                                                 v_min >= 0.0f && v_max < static_cast<float>(ah - 1);
+                        if (same_col) {
+                            const float k_r = c0r * c0a * cb.opacity;
+                            const float k_g = c0g * c0a * cb.opacity;
+                            const float k_b = c0b * c0a * cb.opacity;
+                            const float k_a = c0a * tp0 * cb.opacity;
+                            if (c0a * cb.opacity <= 0.002f) continue;
+                            for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                                 fx_row += dfx_dy, fy_row += dfy_dy) {
+                                int32_t rx0, rx1;
+                                if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                                uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                                const float off = static_cast<float>(rx0 - bx0);
+                                float fx = fx_row + off * dfx_dx;
+                                float fy = fy_row + off * dfy_dx;
+                                if (interior_uv) {
+                                    for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx) {
+                                        const int32_t ix = fast_floor_i(fx);
+                                        const int32_t iy = fast_floor_i(fy);
+                                        const uint8_t* const r0 = adata + static_cast<size_t>(iy) * pitch + ix;
+                                        const uint8_t* const r1 = r0 + pitch;
+                                        const uint32_t t00 = r0[0], t10 = r0[1], t01 = r1[0], t11 = r1[1];
+                                        if ((t00 | t10 | t01 | t11) == 0u) continue;
+                                        const float tx_f = fx - static_cast<float>(ix);
+                                        const float ty_f = fy - static_cast<float>(iy);
+                                        const float top = static_cast<float>(t00) + static_cast<float>(static_cast<int32_t>(t10) - static_cast<int32_t>(t00)) * tx_f;
+                                        const float bot = static_cast<float>(t01) + static_cast<float>(static_cast<int32_t>(t11) - static_cast<int32_t>(t01)) * tx_f;
+                                        const float s = (top + (bot - top) * ty_f) * (1.0f / 255.0f);
+                                        if (s <= 0.002f) continue;
+                                        const uint32_t sr = clamp_f_u8(k_r * s);
+                                        const uint32_t sg = clamp_f_u8(k_g * s);
+                                        const uint32_t sb = clamp_f_u8(k_b * s);
+                                        const uint32_t sa = clamp_f_u8(clamp01(clamp01(s * 8.0f) * k_a));
                                         if ((sr | sg | sb | sa) != 0u) {
                                             const uint32_t lx = static_cast<uint32_t>(px - x0);
                                             dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
                                         }
                                     }
-                                } else if (entered) {
-                                    break;
+                                } else {
+                                    for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx) {
+                                        const float s = sample_atlas_bilinear(atlas, (fx + 0.5f) / faw, (fy + 0.5f) / fah);
+                                        if (s <= 0.002f) continue;
+                                        const uint32_t sr = clamp_f_u8(k_r * s);
+                                        const uint32_t sg = clamp_f_u8(k_g * s);
+                                        const uint32_t sb = clamp_f_u8(k_b * s);
+                                        const uint32_t sa = clamp_f_u8(clamp01(clamp01(s * 8.0f) * k_a));
+                                        if ((sr | sg | sb | sa) != 0u) {
+                                            const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                            dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                        }
+                                    }
                                 }
-                                w0 += a12; w1 += a20; w2 += a01;
                             }
-                            w0_row += b12; w1_row += b20; w2_row += b01;
+                            continue;
                         }
-                        continue;
                     }
 
-                    uint32_t loc_tri_px = 0u;
-                    for (int32_t py = by0; py < by1; py++) {
-                        float w0 = w0_row, w1 = w1_row, w2 = w2_row;
-                        const float cy = static_cast<float>(py) + 0.5f;
-                        uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
-                        bool entered = false;
-                        for (int32_t px = bx0; px < bx1; px++) {
-                            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                                entered = true;
-                                loc_tri_px++;
-                                const float l0 = w0 * inv_area;
-                                const float l1 = w1 * inv_area;
-                                const float l2 = 1.0f - l0 - l1;
-                                const float u = l0 * hv0.uv[0] + l1 * hv1.uv[0] + l2 * hv2.uv[0];
-                                const float v = l0 * hv0.uv[1] + l1 * hv1.uv[1] + l2 * hv2.uv[1];
-                                const float p0 = l0 * hv0.p[0] + l1 * hv1.p[0] + l2 * hv2.p[0];
-                                const float p1 = l0 * hv0.p[1] + l1 * hv1.p[1] + l2 * hv2.p[1];
-                                const float p2 = l0 * hv0.p[2] + l1 * hv1.p[2] + l2 * hv2.p[2];
-                                const float p3 = l0 * hv0.p[3] + l1 * hv1.p[3] + l2 * hv2.p[3];
-                                const float cr = l0 * c0r + l1 * c1r + l2 * c2r;
-                                const float cg = l0 * c0g + l1 * c1g + l2 * c2g;
-                                const float cb_c = l0 * c0b + l1 * c1b + l2 * c2b;
-                                const float ca = l0 * c0a + l1 * c1a + l2 * c2a;
-                                const float q0 = l0 * hv0.q[0] + l1 * hv1.q[0] + l2 * hv2.q[0];
-                                const float q1 = l0 * hv0.q[1] + l1 * hv1.q[1] + l2 * hv2.q[1];
-
-                                float fr, fg, fb, fa;
-                                eval_hud_pixel(static_cast<float>(px) + 0.5f, cy,
-                                               u, v, p0, p1, p2, p3, cr, cg, cb_c, ca, q0, q1,
-                                               cb, atlas, fr, fg, fb, fa);
-                                const uint32_t sr = clamp_f_u8(fr);
-                                const uint32_t sg = clamp_f_u8(fg);
-                                const uint32_t sb = clamp_f_u8(fb);
-                                const uint32_t sa = clamp_f_u8(fa);
+                    // 3. Fast Mode 5 (SDF Glyph — tilted HUD headers/numbers!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= 0.5f && tp3 < 1.5f && same_col) {
+                        if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
+                        if (c0a * cb.opacity <= 0.002f) continue;
+                        const int32_t aw = static_cast<int32_t>(atlas->width);
+                        const int32_t ah = static_cast<int32_t>(atlas->height);
+                        const uint32_t pitch = atlas->row_pitch;
+                        const uint8_t* const adata = atlas->data;
+                        const float faw = static_cast<float>(aw), fah = static_cast<float>(ah);
+                        const float inv_p1 = (tp1 > 0.0f) ? fast_rcp(tp1) : 0.0f;
+                        const float p0_16 = tp0 * 16.0f;
+                        const bool empty_visible = (tp1 > 0.0f && (0.5f * p0_16) < tp1) || (0.5f * p0_16 < 0.55f);
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        const float dfx_dx = du_dx * faw, dfx_dy = du_dy * faw;
+                        const float dfy_dx = dv_dx * fah, dfy_dy = dv_dy * fah;
+                        float fx_row = u_row * faw - 0.5f, fy_row = v_row * fah - 0.5f;
+                        const float u_min = fast_min(hv0.uv[0], fast_min(hv1.uv[0], hv2.uv[0])) * faw - 0.5f;
+                        const float u_max = fast_max(hv0.uv[0], fast_max(hv1.uv[0], hv2.uv[0])) * faw - 0.5f;
+                        const float v_min = fast_min(hv0.uv[1], fast_min(hv1.uv[1], hv2.uv[1])) * fah - 0.5f;
+                        const float v_max = fast_max(hv0.uv[1], fast_max(hv1.uv[1], hv2.uv[1])) * fah - 0.5f;
+                        const bool interior_uv = is_finite_f(u_min) && is_finite_f(u_max) &&
+                                                 is_finite_f(v_min) && is_finite_f(v_max) &&
+                                                 u_min >= 0.0f && u_max < static_cast<float>(aw - 1) &&
+                                                 v_min >= 0.0f && v_max < static_cast<float>(ah - 1);
+                        for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                             fx_row += dfx_dy, fy_row += dfy_dy) {
+                            int32_t rx0, rx1;
+                            if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                            const float cy = static_cast<float>(py) + 0.5f;
+                            const float op_scan = cb.opacity * (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f);
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            const float off = static_cast<float>(rx0 - bx0);
+                            float fx = fx_row + off * dfx_dx;
+                            float fy = fy_row + off * dfy_dx;
+                            for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx) {
+                                float s;
+                                if (interior_uv) {
+                                    const int32_t ix = fast_floor_i(fx);
+                                    const int32_t iy = fast_floor_i(fy);
+                                    const uint8_t* const r0 = adata + static_cast<size_t>(iy) * pitch + ix;
+                                    const uint8_t* const r1 = r0 + pitch;
+                                    const uint32_t t00 = r0[0], t10 = r0[1], t01 = r1[0], t11 = r1[1];
+                                    if (!empty_visible && (t00 | t10 | t01 | t11) == 0u) continue;
+                                    const float tx_f = fx - static_cast<float>(ix);
+                                    const float ty_f = fy - static_cast<float>(iy);
+                                    const float top = static_cast<float>(t00) + static_cast<float>(static_cast<int32_t>(t10) - static_cast<int32_t>(t00)) * tx_f;
+                                    const float bot = static_cast<float>(t01) + static_cast<float>(static_cast<int32_t>(t11) - static_cast<int32_t>(t01)) * tx_f;
+                                    s = (top + (bot - top) * ty_f) * (1.0f / 255.0f);
+                                } else {
+                                    s = sample_atlas_bilinear(atlas, (fx + 0.5f) / faw, (fy + 0.5f) / fah);
+                                    if (!empty_visible && s <= 0.001f) continue;
+                                }
+                                const float d16 = (0.5f - s) * p0_16;
+                                const float core = clamp01(0.55f - d16);
+                                const float glow = (tp1 > 0.0f) ? clamp01(1.0f - (d16 > 0.0f ? d16 : 0.0f) * inv_p1) : 0.0f;
+                                if (core <= 0.0f && glow <= 0.0f) continue;
+                                const float g2 = glow * glow;
+                                const float core_hi = core * 0.22f;
+                                const float r = c0a * ((c0r + (1.0f - c0r) * core_hi) * core + c0r * g2 * 0.42f) * op_scan;
+                                const float g = c0a * ((c0g + (1.0f - c0g) * core_hi) * core + c0g * g2 * 0.42f) * op_scan;
+                                const float b = c0a * ((c0b + (1.0f - c0b) * core_hi) * core + c0b * g2 * 0.42f) * op_scan;
+                                const float a = clamp01(c0a * (core * 0.92f + g2 * 0.45f) * cb.opacity);
+                                const uint32_t sr = clamp_f_u8(r);
+                                const uint32_t sg = clamp_f_u8(g);
+                                const uint32_t sb = clamp_f_u8(b);
+                                const uint32_t sa = clamp_f_u8(a);
                                 if ((sr | sg | sb | sa) != 0u) {
                                     const uint32_t lx = static_cast<uint32_t>(px - x0);
                                     dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
                                 }
-                            } else if (entered) {
-                                break;
                             }
-                            w0 += a12; w1 += a20; w2 += a01;
                         }
-                        w0_row += b12; w1_row += b20; w2_row += b01;
+                        continue;
+                    }
+
+                    // 4. Fast Mode 8 (Quadratic Falloff Glow, 3.5 < P.w <= 4.5, P.z <= 0.5 — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && tp2 <= 0.5f && tp3 > 3.5f && tp3 <= 4.5f) {
+                        const float max_ca = fast_max(c0a, fast_max(c1a, c2a)) * cb.opacity;
+                        const float max_r = quad_glow_max_r(max_ca);
+                        if (max_r <= 0.0f) continue;
+                        const float max_r2 = max_r * max_r;
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        float r_row = c0r, dr_dx = 0.f, dr_dy = 0.f;
+                        float g_row = c0g, dg_dx = 0.f, dg_dy = 0.f;
+                        float b_row = c0b, db_dx = 0.f, db_dy = 0.f;
+                        float a_row = c0a, da_dx = 0.f, da_dy = 0.f;
+                        if (!same_col) {
+                            attr_grad(c0r, c1r, c2r, r_row, dr_dx, dr_dy);
+                            attr_grad(c0g, c1g, c2g, g_row, dg_dx, dg_dy);
+                            attr_grad(c0b, c1b, c2b, b_row, db_dx, db_dy);
+                            attr_grad(c0a, c1a, c2a, a_row, da_dx, da_dy);
+                        }
+                        const __m128 vmax_r2 = _mm_set1_ps(max_r2);
+                        const __m128 vop = _mm_set1_ps(cb.opacity);
+                        const __m128 vdu = _mm_set1_ps(du_dx), vdv = _mm_set1_ps(dv_dx);
+                        const __m128 vdu4 = _mm_set1_ps(du_dx * 4.0f), vdv4 = _mm_set1_ps(dv_dx * 4.0f);
+                        const __m128 vdr4 = _mm_set1_ps(dr_dx * 4.0f), vdg4 = _mm_set1_ps(dg_dx * 4.0f);
+                        const __m128 vdb4 = _mm_set1_ps(db_dx * 4.0f), vda4 = _mm_set1_ps(da_dx * 4.0f);
+                        for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                             u_row += du_dy, v_row += dv_dy, r_row += dr_dy, g_row += dg_dy, b_row += db_dy, a_row += da_dy) {
+                            int32_t rx0, rx1;
+                            if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            const float off = static_cast<float>(rx0 - bx0);
+                            float u = u_row + off * du_dx, v = v_row + off * dv_dx;
+                            float cr = r_row + off * dr_dx, cg = g_row + off * dg_dx;
+                            float cb_c = b_row + off * db_dx, ca = a_row + off * da_dx;
+                            int32_t px = rx0;
+                            if (px + 4 <= rx1) {
+                                __m128 vu = _mm_add_ps(_mm_set1_ps(u), _mm_mul_ps(vdu, vstep));
+                                __m128 vv = _mm_add_ps(_mm_set1_ps(v), _mm_mul_ps(vdv, vstep));
+                                __m128 vr = same_col ? _mm_set1_ps(c0r) : _mm_add_ps(_mm_set1_ps(cr), _mm_mul_ps(_mm_set1_ps(dr_dx), vstep));
+                                __m128 vg = same_col ? _mm_set1_ps(c0g) : _mm_add_ps(_mm_set1_ps(cg), _mm_mul_ps(_mm_set1_ps(dg_dx), vstep));
+                                __m128 vb = same_col ? _mm_set1_ps(c0b) : _mm_add_ps(_mm_set1_ps(cb_c), _mm_mul_ps(_mm_set1_ps(db_dx), vstep));
+                                __m128 va = same_col ? _mm_set1_ps(c0a) : _mm_add_ps(_mm_set1_ps(ca), _mm_mul_ps(_mm_set1_ps(da_dx), vstep));
+                                for (; px + 4 <= rx1; px += 4, u += du_dx * 4.f, v += dv_dx * 4.f,
+                                     vu = _mm_add_ps(vu, vdu4), vv = _mm_add_ps(vv, vdv4)) {
+                                    const __m128 r2 = _mm_add_ps(_mm_mul_ps(vu, vu), _mm_mul_ps(vv, vv));
+                                    if (_mm_movemask_ps(_mm_cmplt_ps(r2, vmax_r2)) != 0) {
+                                        const __m128 gf = _mm_max_ps(_mm_sub_ps(vone, r2), vzero);
+                                        const __m128 vka = _mm_mul_ps(_mm_mul_ps(va, vop), _mm_mul_ps(gf, gf));
+                                        blend_premul_over_4_var(dst_row + static_cast<uint32_t>(px - x0),
+                                                                clamp_f_u8_4(_mm_mul_ps(vr, vka)),
+                                                                clamp_f_u8_4(_mm_mul_ps(vg, vka)),
+                                                                clamp_f_u8_4(_mm_mul_ps(vb, vka)),
+                                                                clamp_f_u8_4(vka));
+                                    }
+                                    if (!same_col) {
+                                        cr += dr_dx * 4.f; cg += dg_dx * 4.f; cb_c += db_dx * 4.f; ca += da_dx * 4.f;
+                                        vr = _mm_add_ps(vr, vdr4); vg = _mm_add_ps(vg, vdg4);
+                                        vb = _mm_add_ps(vb, vdb4); va = _mm_add_ps(va, vda4);
+                                    }
+                                }
+                            }
+                            for (; px < rx1; px++, u += du_dx, v += dv_dx, cr += dr_dx, cg += dg_dx, cb_c += db_dx, ca += da_dx) {
+                                const float r2 = u * u + v * v;
+                                if (r2 >= max_r2) continue;
+                                const float gf = 1.0f - r2;
+                                const float a = ca * cb.opacity * gf * gf;
+                                if (a <= 0.0019f) continue;
+                                const uint32_t sr = clamp_f_u8(cr * a);
+                                const uint32_t sg = clamp_f_u8(cg * a);
+                                const uint32_t sb = clamp_f_u8(cb_c * a);
+                                const uint32_t sa = clamp_f_u8(clamp01(a));
+                                if ((sr | sg | sb | sa) != 0u) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 5. Fast Mode 4 (SDF Rounded Rect / Line, -0.5 <= P.w < 0.5, P.z <= 0.5 — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= -0.5f && tp3 < 0.5f) {
+                        const float inv_p1 = (tp1 > 0.0f) ? fast_rcp(tp1) : 0.0f;
+                        const float max_d = fast_max(0.5f, tp1);
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        float r_row = c0r, dr_dx = 0.f, dr_dy = 0.f;
+                        float g_row = c0g, dg_dx = 0.f, dg_dy = 0.f;
+                        float b_row = c0b, db_dx = 0.f, db_dy = 0.f;
+                        float a_row = c0a, da_dx = 0.f, da_dy = 0.f;
+                        if (!same_col) {
+                            attr_grad(c0r, c1r, c2r, r_row, dr_dx, dr_dy);
+                            attr_grad(c0g, c1g, c2g, g_row, dg_dx, dg_dy);
+                            attr_grad(c0b, c1b, c2b, b_row, db_dx, db_dy);
+                            attr_grad(c0a, c1a, c2a, a_row, da_dx, da_dy);
+                        }
+                        const __m128 vabs_m = _mm_set1_ps(-0.0f);
+                        const __m128 vp0 = _mm_set1_ps(tp0);
+                        const __m128 vp2 = _mm_set1_ps(tp2);
+                        const __m128 vinv_p1 = _mm_set1_ps(inv_p1);
+                        const __m128 vmax_d = _mm_set1_ps(max_d);
+                        const __m128 vhalf = _mm_set1_ps(0.5f);
+                        const __m128 vneg_half = _mm_set1_ps(-0.5f);
+                        const __m128 vop = _mm_set1_ps(cb.opacity);
+                        const __m128 vdu = _mm_set1_ps(du_dx), vdv = _mm_set1_ps(dv_dx);
+                        const __m128 vdu4 = _mm_set1_ps(du_dx * 4.0f), vdv4 = _mm_set1_ps(dv_dx * 4.0f);
+                        const __m128 vdr4 = _mm_set1_ps(dr_dx * 4.0f), vdg4 = _mm_set1_ps(dg_dx * 4.0f);
+                        const __m128 vdb4 = _mm_set1_ps(db_dx * 4.0f), vda4 = _mm_set1_ps(da_dx * 4.0f);
+                        const bool has_glow = (tp1 > 0.0f);
+                        const float inner_g2 = has_glow ? 1.0f : 0.0f;
+                        const float inner_r_base = same_col ? c0a * ((c0r + (1.0f - c0r) * 0.22f) + c0r * inner_g2 * 0.42f) * cb.opacity : 0.0f;
+                        const float inner_g_base = same_col ? c0a * ((c0g + (1.0f - c0g) * 0.22f) + c0g * inner_g2 * 0.42f) * cb.opacity : 0.0f;
+                        const float inner_b_base = same_col ? c0a * ((c0b + (1.0f - c0b) * 0.22f) + c0b * inner_g2 * 0.42f) * cb.opacity : 0.0f;
+                        const uint32_t inner_sa = same_col ? clamp_f_u8(clamp01(c0a * (0.92f + inner_g2 * 0.45f) * cb.opacity)) : 0u;
+
+                        for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                             u_row += du_dy, v_row += dv_dy, r_row += dr_dy, g_row += dg_dy, b_row += db_dy, a_row += da_dy) {
+                            int32_t rx0, rx1;
+                            if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                            const float cy = static_cast<float>(py) + 0.5f;
+                            const float scan = fast_cosf(cy * 2.0944f) * 0.05f + 0.95f;
+                            const float op_scan = cb.opacity * scan;
+                            const __m128 vop_scan = _mm_set1_ps(op_scan);
+                            const uint32_t inner_sr = same_col ? clamp_f_u8(inner_r_base * scan) : 0u;
+                            const uint32_t inner_sg = same_col ? clamp_f_u8(inner_g_base * scan) : 0u;
+                            const uint32_t inner_sb = same_col ? clamp_f_u8(inner_b_base * scan) : 0u;
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            const float off = static_cast<float>(rx0 - bx0);
+                            float u = u_row + off * du_dx, v = v_row + off * dv_dx;
+                            float cr = r_row + off * dr_dx, cg = g_row + off * dg_dx;
+                            float cb_c = b_row + off * db_dx, ca = a_row + off * da_dx;
+                            int32_t px = rx0;
+                            if (px + 4 <= rx1) {
+                                __m128 vu = _mm_add_ps(_mm_set1_ps(u), _mm_mul_ps(vdu, vstep));
+                                __m128 vv = _mm_add_ps(_mm_set1_ps(v), _mm_mul_ps(vdv, vstep));
+                                __m128 vr = same_col ? _mm_set1_ps(c0r) : _mm_add_ps(_mm_set1_ps(cr), _mm_mul_ps(_mm_set1_ps(dr_dx), vstep));
+                                __m128 vg = same_col ? _mm_set1_ps(c0g) : _mm_add_ps(_mm_set1_ps(cg), _mm_mul_ps(_mm_set1_ps(dg_dx), vstep));
+                                __m128 vb = same_col ? _mm_set1_ps(c0b) : _mm_add_ps(_mm_set1_ps(cb_c), _mm_mul_ps(_mm_set1_ps(db_dx), vstep));
+                                __m128 va = same_col ? _mm_set1_ps(c0a) : _mm_add_ps(_mm_set1_ps(ca), _mm_mul_ps(_mm_set1_ps(da_dx), vstep));
+                                for (; px + 4 <= rx1; px += 4, u += du_dx * 4.f, v += dv_dx * 4.f,
+                                     vu = _mm_add_ps(vu, vdu4), vv = _mm_add_ps(vv, vdv4)) {
+                                    const __m128 vdx = _mm_sub_ps(_mm_andnot_ps(vabs_m, vu), vp0);
+                                    const __m128 vdy = _mm_max_ps(_mm_sub_ps(vv, vp2), _mm_sub_ps(vzero, vv));
+                                    const __m128 vm = _mm_max_ps(vdx, vdy);
+                                    if (_mm_movemask_ps(_mm_cmplt_ps(vm, vmax_d)) != 0) {
+                                        if (same_col && _mm_movemask_ps(_mm_cmple_ps(vm, vneg_half)) == 0xf) {
+                                            blend_premul_over_4_const(dst_row + static_cast<uint32_t>(px - x0),
+                                                                      inner_sr, inner_sg, inner_sb, inner_sa);
+                                        } else {
+                                            const __m128 vex = _mm_max_ps(vdx, vzero);
+                                            const __m128 vey = _mm_max_ps(vdy, vzero);
+                                            const __m128 vd_out = _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(vex, vex), _mm_mul_ps(vey, vey)));
+                                            const __m128 vd = _mm_blendv_ps(vm, vd_out, _mm_cmpgt_ps(vm, vzero));
+                                            const __m128 vcore = _mm_min_ps(_mm_max_ps(_mm_sub_ps(vhalf, vd), vzero), vone);
+                                            const __m128 vglow = has_glow
+                                                ? _mm_min_ps(_mm_max_ps(_mm_sub_ps(vone, _mm_mul_ps(_mm_max_ps(vd, vzero), vinv_p1)), vzero), vone)
+                                                : vzero;
+                                            if (_mm_movemask_ps(_mm_or_ps(_mm_cmpgt_ps(vcore, vzero), _mm_cmpgt_ps(vglow, vzero))) != 0) {
+                                                const __m128 vg2 = _mm_mul_ps(vglow, vglow);
+                                                const __m128 vhi = _mm_mul_ps(vcore, _mm_set1_ps(0.22f));
+                                                const __m128 vg42 = _mm_mul_ps(vg2, _mm_set1_ps(0.42f));
+                                                const __m128 vkas = _mm_mul_ps(va, vop_scan);
+                                                const __m128 out_r = _mm_mul_ps(vkas, _mm_add_ps(_mm_mul_ps(_mm_add_ps(vr, _mm_mul_ps(_mm_sub_ps(vone, vr), vhi)), vcore), _mm_mul_ps(vr, vg42)));
+                                                const __m128 out_g = _mm_mul_ps(vkas, _mm_add_ps(_mm_mul_ps(_mm_add_ps(vg, _mm_mul_ps(_mm_sub_ps(vone, vg), vhi)), vcore), _mm_mul_ps(vg, vg42)));
+                                                const __m128 out_b = _mm_mul_ps(vkas, _mm_add_ps(_mm_mul_ps(_mm_add_ps(vb, _mm_mul_ps(_mm_sub_ps(vone, vb), vhi)), vcore), _mm_mul_ps(vb, vg42)));
+                                                const __m128 out_a = _mm_mul_ps(_mm_mul_ps(va, vop), _mm_add_ps(_mm_mul_ps(vcore, _mm_set1_ps(0.92f)), _mm_mul_ps(vg2, _mm_set1_ps(0.45f))));
+                                                blend_premul_over_4_var(dst_row + static_cast<uint32_t>(px - x0),
+                                                                        clamp_f_u8_4(out_r), clamp_f_u8_4(out_g),
+                                                                        clamp_f_u8_4(out_b), clamp_f_u8_4(out_a));
+                                            }
+                                        }
+                                    }
+                                    if (!same_col) {
+                                        cr += dr_dx * 4.f; cg += dg_dx * 4.f; cb_c += db_dx * 4.f; ca += da_dx * 4.f;
+                                        vr = _mm_add_ps(vr, vdr4); vg = _mm_add_ps(vg, vdg4);
+                                        vb = _mm_add_ps(vb, vdb4); va = _mm_add_ps(va, vda4);
+                                    }
+                                }
+                            }
+                            for (; px < rx1; px++, u += du_dx, v += dv_dx, cr += dr_dx, cg += dg_dx, cb_c += db_dx, ca += da_dx) {
+                                const float dx = fast_abs(u) - tp0;
+                                const float dy = fast_max(v - tp2, -v);
+                                const float m = fast_max(dx, dy);
+                                if (m >= max_d) continue;
+                                float d = m;
+                                if (m > 0.0f) {
+                                    const float ex = dx > 0.0f ? dx : 0.0f;
+                                    const float ey = dy > 0.0f ? dy : 0.0f;
+                                    d = fast_sqrt(ex * ex + ey * ey);
+                                }
+                                const float core = clamp01(0.5f - d);
+                                const float glow = has_glow ? clamp01(1.0f - (d > 0.0f ? d : 0.0f) * inv_p1) : 0.0f;
+                                if (core <= 0.0f && glow <= 0.0f) continue;
+                                const float g2 = glow * glow;
+                                const float core_hi = core * 0.22f;
+                                const float r = ca * ((cr + (1.0f - cr) * core_hi) * core + cr * g2 * 0.42f) * op_scan;
+                                const float g = ca * ((cg + (1.0f - cg) * core_hi) * core + cg * g2 * 0.42f) * op_scan;
+                                const float b = ca * ((cb_c + (1.0f - cb_c) * core_hi) * core + cb_c * g2 * 0.42f) * op_scan;
+                                const float a = clamp01(ca * (core * 0.92f + g2 * 0.45f) * cb.opacity);
+                                const uint32_t sr = clamp_f_u8(r);
+                                const uint32_t sg = clamp_f_u8(g);
+                                const uint32_t sb = clamp_f_u8(b);
+                                const uint32_t sa = clamp_f_u8(a);
+                                if ((sr | sg | sb | sa) != 0u) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 6. Fast Mode 7 (Radial Dot / Glow, 2.5 <= P.w <= 3.5, P.z <= 0.5 — 4-wide SSE4.1!)
+                    if (t_fast_ok && same_p23 && same_p01 && tp2 <= 0.5f && tp3 >= 2.5f && tp3 <= 3.5f &&
+                        hv0.q[0] == hv1.q[0] && hv0.q[0] == hv2.q[0] && same_col) {
+                        const float k_a = c0a * cb.opacity;
+                        const float max_r = radial_dot_max_r(k_a, tp0, tp1, tp3);
+                        if (max_r <= 0.0f) continue;
+                        const float max_r2 = max_r * max_r;
+                        const bool use_scan = (hv0.q[0] <= 0.0f);
+                        const float py_eff = (tp3 > 2.5f) ? tp1 : 0.0f;
+                        const float extra_g_k = 0.42f + 0.40f * py_eff;
+                        const float extra_a_k = 0.45f * (1.0f + py_eff);
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        const __m128 vdu = _mm_set1_ps(du_dx), vdv = _mm_set1_ps(dv_dx);
+                        const __m128 vdu4 = _mm_set1_ps(du_dx * 4.0f), vdv4 = _mm_set1_ps(dv_dx * 4.0f);
+                        const __m128 vcr = _mm_set1_ps(c0r), vcg = _mm_set1_ps(c0g), vcb = _mm_set1_ps(c0b);
+                        const __m128 vp0 = _mm_set1_ps(tp0), vka = _mm_set1_ps(k_a);
+                        const __m128 veg = _mm_set1_ps(extra_g_k), vea = _mm_set1_ps(extra_a_k);
+                        const __m128 vhi_k = _mm_set1_ps(0.22f), vcore_a = _mm_set1_ps(0.92f);
+                        const __m128 v055 = _mm_set1_ps(0.55f), v285 = _mm_set1_ps(2.857143f);
+                        const __m128 v3 = _mm_set1_ps(3.0f), v2 = _mm_set1_ps(2.0f);
+                        const __m128 vmax_r2 = _mm_set1_ps(max_r2);
+                        for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                             u_row += du_dy, v_row += dv_dy) {
+                            int32_t rx0, rx1;
+                            if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                            const float cy = static_cast<float>(py) + 0.5f;
+                            const float scan = use_scan ? (fast_cosf(cy * 2.0944f) * 0.05f + 0.95f) : 1.0f;
+                            const __m128 vkas = _mm_set1_ps(k_a * scan);
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            const float off = static_cast<float>(rx0 - bx0);
+                            float u = u_row + off * du_dx, v = v_row + off * dv_dx;
+                            int32_t px = rx0;
+                            if (px + 4 <= rx1) {
+                                __m128 vu = _mm_add_ps(_mm_set1_ps(u), _mm_mul_ps(vdu, vstep));
+                                __m128 vv = _mm_add_ps(_mm_set1_ps(v), _mm_mul_ps(vdv, vstep));
+                                for (; px + 4 <= rx1; px += 4, u += du_dx * 4.f, v += dv_dx * 4.f,
+                                     vu = _mm_add_ps(vu, vdu4), vv = _mm_add_ps(vv, vdv4)) {
+                                    const __m128 r2 = _mm_add_ps(_mm_mul_ps(vu, vu), _mm_mul_ps(vv, vv));
+                                    if (_mm_movemask_ps(_mm_cmplt_ps(r2, vmax_r2)) == 0) continue;
+                                    const __m128 glow = _mm_max_ps(_mm_sub_ps(vone, _mm_sqrt_ps(r2)), vzero);
+                                    const __m128 t = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_sub_ps(glow, v055), v285), vzero), vone);
+                                    const __m128 core = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(t, t), _mm_sub_ps(v3, _mm_mul_ps(v2, t))), vp0);
+                                    const __m128 g2 = _mm_mul_ps(glow, glow);
+                                    const __m128 core_hi = _mm_mul_ps(core, vhi_k);
+                                    const __m128 g_term = _mm_mul_ps(g2, veg);
+                                    const __m128 vr = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_add_ps(vcr, _mm_mul_ps(_mm_sub_ps(vone, vcr), core_hi)), core), _mm_mul_ps(vcr, g_term)), vkas);
+                                    const __m128 vg = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_add_ps(vcg, _mm_mul_ps(_mm_sub_ps(vone, vcg), core_hi)), core), _mm_mul_ps(vcg, g_term)), vkas);
+                                    const __m128 vb = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_add_ps(vcb, _mm_mul_ps(_mm_sub_ps(vone, vcb), core_hi)), core), _mm_mul_ps(vcb, g_term)), vkas);
+                                    const __m128 va = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(core, vcore_a), _mm_mul_ps(g2, vea)), vka);
+                                    blend_premul_over_4_var(dst_row + static_cast<uint32_t>(px - x0),
+                                                            clamp_f_u8_4(vr), clamp_f_u8_4(vg), clamp_f_u8_4(vb), clamp_f_u8_4(va));
+                                }
+                            }
+                            for (; px < rx1; px++, u += du_dx, v += dv_dx) {
+                                const float r2 = u * u + v * v;
+                                if (r2 >= max_r2) continue;
+                                const float glow = fast_max(1.0f - fast_sqrt(r2), 0.0f);
+                                const float t = clamp01((glow - 0.55f) * 2.857143f);
+                                const float core = (t * t * (3.0f - 2.0f * t)) * tp0;
+                                const float g2 = glow * glow;
+                                const float core_hi = core * 0.22f;
+                                const float kas = k_a * scan;
+                                const float r = kas * ((c0r + (1.0f - c0r) * core_hi) * core + c0r * g2 * extra_g_k);
+                                const float g = kas * ((c0g + (1.0f - c0g) * core_hi) * core + c0g * g2 * extra_g_k);
+                                const float b = kas * ((c0b + (1.0f - c0b) * core_hi) * core + c0b * g2 * extra_g_k);
+                                const float a = clamp01(k_a * (core * 0.92f + g2 * extra_a_k));
+                                const uint32_t sr = clamp_f_u8(r);
+                                const uint32_t sg = clamp_f_u8(g);
+                                const uint32_t sb = clamp_f_u8(b);
+                                const uint32_t sa = clamp_f_u8(a);
+                                if ((sr | sg | sb | sa) != 0u) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 7. Fast Mode 7b (Tilted Integrity Silhouette, P.z > 0.5 && crisp P.w < -0.5)
+                    if (t_fast_ok && same_p23 && same_col && tp2 > 0.5f && tp3 < -0.5f && hv0.p[0] == hv1.p[0] && hv0.p[0] == hv2.p[0]) {
+                        if (!atlas || !atlas->data || atlas->width == 0 || atlas->height == 0) continue;
+                        const int32_t aw = static_cast<int32_t>(atlas->width);
+                        const int32_t ah = static_cast<int32_t>(atlas->height);
+                        const uint32_t pitch = atlas->row_pitch;
+                        const uint8_t* const adata = atlas->data;
+                        const float faw = static_cast<float>(aw), fah = static_cast<float>(ah);
+                        const uint32_t shift_hi = (tp2 > 1.5f) ? 6u : 0u;
+                        // Pre-unpack 16-entry palette once per triangle!
+                        float pal_r[16], pal_g[16], pal_b[16], pal_a[16];
+                        for (uint32_t i = 0; i < 16u; i++) {
+                            unpack_rgba8(cb.part[i >> 2][i & 3u], pal_r[i], pal_g[i], pal_b[i], pal_a[i]);
+                        }
+                        const float hr = pal_r[14], hg = pal_g[14], hb = pal_b[14];
+                        const float mix_t = c0r;
+                        float u_row, du_dx, du_dy, v_row, dv_dx, dv_dy;
+                        attr_grad(hv0.uv[0], hv1.uv[0], hv2.uv[0], u_row, du_dx, du_dy);
+                        attr_grad(hv0.uv[1], hv1.uv[1], hv2.uv[1], v_row, dv_dx, dv_dy);
+                        const float dfx_dx = du_dx * faw, dfx_dy = du_dy * faw;
+                        const float dfy_dx = dv_dx * fah, dfy_dy = dv_dy * fah;
+                        float fx_row = u_row * faw - 0.5f, fy_row = v_row * fah - 0.5f;
+                        const float off_part = cb.to_part[3];
+                        for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01,
+                             fx_row += dfx_dy, fy_row += dfy_dy) {
+                            int32_t rx0, rx1;
+                            if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                            uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                            const float off = static_cast<float>(rx0 - bx0);
+                            float fx = fx_row + off * dfx_dx;
+                            float fy = fy_row + off * dfy_dx;
+                            for (int32_t px = rx0; px < rx1; px++, fx += dfx_dx, fy += dfy_dx) {
+                                // Check crisp coverage mask FIRST — skips ~65% transparent silhouette pixels before palette taps!
+                                const float s = sample_atlas_bilinear(atlas, (fx + 0.5f) / faw, (fy + 0.5f) / fah);
+                                if (s <= 0.002f) continue;
+                                const float ptx = fast_min(fast_max(fx + off_part, -2.0f), faw + 1.0f);
+                                const float pty = fast_min(fast_max(fy, -2.0f), fah + 1.0f);
+                                const int32_t ix = fast_floor_i(ptx), iy = fast_floor_i(pty);
+                                const float ffx = ptx - static_cast<float>(ix), ffy = pty - static_cast<float>(iy);
+                                auto tap = [&](int32_t x, int32_t y, float w, float& ar, float& ag, float& ab, float& aa) __attribute__((always_inline)) {
+                                    if (x < 0 || y < 0 || x >= aw || y >= ah) return;
+                                    const uint8_t raw_b = adata[static_cast<size_t>(y) * pitch + static_cast<size_t>(x)];
+                                    uint32_t idx = static_cast<uint32_t>(static_cast<float>(raw_b) * (7.96875f / 255.0f) + 0.5f);
+                                    if (idx > 1u) idx += shift_hi;
+                                    if (idx > 15u) idx = 15u;
+                                    ar += pal_r[idx] * w; ag += pal_g[idx] * w;
+                                    ab += pal_b[idx] * w; aa += pal_a[idx] * w;
+                                };
+                                float pr_c = 0.f, pg_c = 0.f, pb_c = 0.f, pa_c = 0.f;
+                                const float omx = 1.0f - ffx, omy = 1.0f - ffy;
+                                tap(ix,     iy,     omx * omy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix + 1, iy,     ffx * omy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix,     iy + 1, omx * ffy, pr_c, pg_c, pb_c, pa_c);
+                                tap(ix + 1, iy + 1, ffx * ffy, pr_c, pg_c, pb_c, pa_c);
+                                const float cr = pr_c + (hr - pr_c) * mix_t;
+                                const float cg = pg_c + (hg - pg_c) * mix_t;
+                                const float cb_v = pb_c + (hb - pb_c) * mix_t;
+                                const float ca_v = (pa_c + (1.0f - pa_c) * mix_t) * c0a * cb.opacity;
+                                const uint32_t sr = clamp_f_u8(cr * s * ca_v);
+                                const uint32_t sg = clamp_f_u8(cg * s * ca_v);
+                                const uint32_t sb = clamp_f_u8(cb_v * s * ca_v);
+                                const uint32_t sa = clamp_f_u8(clamp01(clamp01(s * 8.0f) * ca_v * tp0));
+                                if ((sr | sg | sb | sa) != 0u) {
+                                    const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                    dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Fallback: remaining general HUD triangles (3D plasma beams, varying P, gradient glyphs)
+                    uint32_t loc_tri_px = 0u;
+                    for (int32_t py = by0; py < by1; py++, w0_row += b12, w1_row += b20, w2_row += b01) {
+                        int32_t rx0, rx1;
+                        if (!row_span(w0_row, w1_row, w2_row, rx0, rx1)) continue;
+                        const float cy = static_cast<float>(py) + 0.5f;
+                        uint32_t* const dst_row = buf.rgba + (static_cast<uint32_t>(py - y0) << kTileShift);
+                        const float off = static_cast<float>(rx0 - bx0);
+                        float w0 = w0_row + off * a12;
+                        float w1 = w1_row + off * a20;
+                        for (int32_t px = rx0; px < rx1; px++, w0 += a12, w1 += a20) {
+                            loc_tri_px++;
+                            const float l0 = w0 * inv_area;
+                            const float l1 = w1 * inv_area;
+                            const float l2 = 1.0f - l0 - l1;
+                            const float u = l0 * hv0.uv[0] + l1 * hv1.uv[0] + l2 * hv2.uv[0];
+                            const float v = l0 * hv0.uv[1] + l1 * hv1.uv[1] + l2 * hv2.uv[1];
+                            const float p0 = l0 * hv0.p[0] + l1 * hv1.p[0] + l2 * hv2.p[0];
+                            const float p1 = l0 * hv0.p[1] + l1 * hv1.p[1] + l2 * hv2.p[1];
+                            const float p2 = l0 * hv0.p[2] + l1 * hv1.p[2] + l2 * hv2.p[2];
+                            const float p3 = l0 * hv0.p[3] + l1 * hv1.p[3] + l2 * hv2.p[3];
+                            const float cr = l0 * c0r + l1 * c1r + l2 * c2r;
+                            const float cg = l0 * c0g + l1 * c1g + l2 * c2g;
+                            const float cb_c = l0 * c0b + l1 * c1b + l2 * c2b;
+                            const float ca = l0 * c0a + l1 * c1a + l2 * c2a;
+                            const float q0 = l0 * hv0.q[0] + l1 * hv1.q[0] + l2 * hv2.q[0];
+                            const float q1 = l0 * hv0.q[1] + l1 * hv1.q[1] + l2 * hv2.q[1];
+
+                            float fr, fg, fb, fa;
+                            eval_hud_pixel(static_cast<float>(px) + 0.5f, cy,
+                                           u, v, p0, p1, p2, p3, cr, cg, cb_c, ca, q0, q1,
+                                           cb, atlas, use_scene_depth, fr, fg, fb, fa);
+                            const uint32_t sr = clamp_f_u8(fr);
+                            const uint32_t sg = clamp_f_u8(fg);
+                            const uint32_t sb = clamp_f_u8(fb);
+                            const uint32_t sa = clamp_f_u8(fa);
+                            if ((sr | sg | sb | sa) != 0u) {
+                                const uint32_t lx = static_cast<uint32_t>(px - x0);
+                                dst_row[lx] = blend_premul_over(dst_row[lx], sr, sg, sb, sa);
+                            }
+                        }
                     }
                     if (loc_tri_px) __atomic_fetch_add(&g_hud_stat_tri_px, loc_tri_px, __ATOMIC_RELAXED);
                 }

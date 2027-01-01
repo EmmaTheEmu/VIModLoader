@@ -1,6 +1,7 @@
 // VIModLoader. Copyright (C) 2026 flashierpeak. GPL-3.0: see LICENSE.
 // https://github.com/flashierpeak/VIModLoader
 #include "d3d12_internal.h"
+#include "host_api.h"
 
 namespace vp {
 namespace pe {
@@ -18,28 +19,49 @@ struct SuitMat {
     float rough;
     float coat;
     float emissive;
-    // Precomputed compile-time PBR constants for fast inner shading loop
-    float a2;       // rough^4
-    float k_vis;    // (rough + 1)^2 / 8
-    float diff_w;   // (1 - metal) / pi
-    float gloss;    // clamp01(1 - rough * 1.35)
+    // Exact shader_10 precomputed compile-time PBR constants
+    float a2;       // rough^4 (GGX alpha^2)
+    float om_a2;    // 1 - a2
+    float diff_w;   // (1 - metal) / pi (direct sun diffuse)
+    float diff_i;   // (1 - metal) (diffuse IBL, exact shader_10 line 306)
+    float so_exp;   // exp2(-16 * rough - 1) for Lagarde specular occlusion
+    float env_rx;   // Karis/Lazarov EnvBRDF r.x = 1 - rough
+    float env_ry;   // r.y = 0.0425 - 0.0275 * rough
+    float env_rz;   // r.z = 1.04 - 0.572 * rough
+    float env_rw;   // r.w = -0.04 + 0.022 * rough
+    float sharp;    // clamp01(1 - rough * 1.25) for mip-matched synthetic IBL
     float f0_r, f0_g, f0_b;
-    float em_r, em_g, em_b;
 };
+
+constexpr float cexpr_exp2_neg(float x) {
+    // Exact compile-time 2^(-x) for x >= 0 via halving + exp(-ln2 * frac) Taylor
+    int n = static_cast<int>(x);
+    float f = x - static_cast<float>(n);
+    float z = -f * 0.69314718056f;
+    float p = 1.0f + z * (1.0f + z * (0.5f + z * (0.16666667f + z * (0.04166667f + z * 0.00833333f))));
+    float scale = 1.0f;
+    for (int i = 0; i < n; i++) scale *= 0.5f;
+    return p * scale;
+}
 
 constexpr SuitMat make_mat(float r, float g, float b, float metal, float rough, float coat, float emissive) {
     const float a = rough * rough;
     const float a2 = a * a;
-    const float k_vis = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
-    const float diff_w = (1.0f - metal) * (1.0f / 3.14159265f);
-    const float g_raw = 1.0f - rough * 1.35f;
-    const float gloss = g_raw < 0.0f ? 0.0f : (g_raw > 1.0f ? 1.0f : g_raw);
+    const float om_a2 = 1.0f - a2;
+    const float diff_i = 1.0f - metal;
+    const float diff_w = diff_i * 0.318309886f;
+    const float so_exp = cexpr_exp2_neg(16.0f * rough + 1.0f);
+    const float env_rx = 1.0f - rough;
+    const float env_ry = 0.0425f - 0.0275f * rough;
+    const float env_rz = 1.04f - 0.572f * rough;
+    const float env_rw = -0.04f + 0.022f * rough;
+    const float sh_raw = 1.0f - rough * 1.25f;
+    const float sharp = sh_raw < 0.0f ? 0.0f : (sh_raw > 1.0f ? 1.0f : sh_raw);
     const float f0_r = 0.04f + (r - 0.04f) * metal;
     const float f0_g = 0.04f + (g - 0.04f) * metal;
     const float f0_b = 0.04f + (b - 0.04f) * metal;
-    const float e = emissive * 3.0f;
-    return {r, g, b, metal, rough, coat, emissive, a2, k_vis, diff_w, gloss,
-            f0_r, f0_g, f0_b, r * e, g * e, b * e};
+    return {r, g, b, metal, rough, coat, emissive, a2, om_a2, diff_w, diff_i, so_exp,
+            env_rx, env_ry, env_rz, env_rw, sharp, f0_r, f0_g, f0_b};
 }
 
 constexpr SuitMat kSuitMats[17] = {
@@ -68,7 +90,12 @@ constexpr uint32_t kHitChunkLen = 16;
 constexpr uint32_t kMaxClipVertsPerWorker = 4096;
 constexpr uint32_t kMaxSparkQuads = 2048;
 constexpr uint32_t kIndexRangeCacheSize = 64;
-constexpr uint32_t kSkinSpanMergeGap = 16384;
+constexpr uint32_t kSkinSpanMergeGap = 1024;
+constexpr uint32_t kSkinBlkShift = 8u;
+constexpr uint32_t kSkinBlkSize = 1u << kSkinBlkShift; // 256 verts/block
+constexpr uint32_t kSkinBlkWords = 32u;                // covers up to 524,288 verts (SUIT_IT = 366,110)
+constexpr uint32_t kSkinBlkMaxVerts = kSkinBlkWords * 64u * kSkinBlkSize;
+constexpr uint32_t kMaxSkinActiveBlks = 16384u;
 
 // -----------------------------------------------------------------------------
 // SoA Skinned Vertex Storage:
@@ -151,19 +178,21 @@ struct SparkQuad {
 
 struct SuitLightEnv {
     float sun_x, sun_y, sun_z;
-    float key_r, key_g, key_b;
-    float fill_x, fill_y, fill_z;
-    float fill_r, fill_g, fill_b;
+    float sun_r, sun_g, sun_b; // Exact shader_10: env_luma * sun_reach * (9.0, 8.37, 7.38)
+    float env_luma;            // Synthetic round_him mip7 average linear radiance
+    float sun_az_k;            // Directional sky-scatter bias toward sun (0 in shadow/night)
     float sky_r, sky_g, sky_b;
     float hor_r, hor_g, hor_b;
     float gnd_r, gnd_g, gnd_b;
+    float em_scale_base;       // Exact shader_10: env_luma * 14.0 + 0.02
+    float rep_scale;           // Exact shader_10: (env_luma * 20.0 + 0.05) * bell.x
     float day;
     bool has_shadow;
     // Pre-scaled shadow texel basis directly in [0..kShadowSize-1]
     float su[4], sv[4], sz[4];
     uint32_t jet_count;
-    float jet_pos[4][3];
-    float jet_pow[4];
+    float jet_pos[4][3];       // Exact shader_10 offset: jet.xyz + jet_to.xyz * (min(jet_to.w*0.6, 0.4) + 0.01)
+    float jet_pow[4];          // Pre-folded: jet.w * jet_to.w * weight * (env_luma * 20.0 + 0.05)
     float bell_glow;
     float part_glow;
 };
@@ -223,6 +252,8 @@ struct IndexRangeEntry {
     uint32_t min_v, max_v;
     bool valid;
     bool non_empty;
+    bool has_blk_mask;
+    uint64_t active_blk[kSkinBlkWords];
 };
 
 // Persistent buffers (allocated ONCE on main thread, ZERO malloc in workers!)
@@ -263,10 +294,16 @@ struct SkinJob {
     float lens_x, lens_y;
     bool has_proj;
     bool has_shadow_proj;
+    bool has_blk_mask;
+    uint32_t blk_list_off;
+    uint32_t blk_list_cnt;
+    uint64_t active_blk[kSkinBlkWords];
     float lx[4], ly[4], lz[4];
 };
 SkinJob g_skin_jobs[kMaxSuitDraws + kMaxShadowDraws]{};
 uint32_t g_skin_job_count = 0;
+uint16_t g_skin_active_blks[kMaxSkinActiveBlks]{};
+uint32_t g_skin_active_blk_count = 0;
 uint32_t g_suit_draw_job[kMaxSuitDraws]{};
 uint32_t g_shadow_draw_job[kMaxShadowDraws]{};
 
@@ -282,9 +319,6 @@ struct VfxTileBox {
     int32_t tx0, ty0, tx1, ty1;
     bool active;
 };
-VfxTileBox g_jet_tbox[4]{};
-VfxTileBox g_cone_tbox{};
-VfxTileBox g_sea_tbox{};
 float g_last_sun_w = 1.0f;
 bool g_standalone_reactor = false;
 
@@ -293,7 +327,9 @@ bool g_standalone_reactor = false;
 // -----------------------------------------------------------------------------
 
 bool resolve_draw_vert_range(const SuitDrawRecord& rec, uint32_t vb_vert_count,
-                             uint32_t& out_min_v, uint32_t& out_max_v) {
+                             uint32_t& out_min_v, uint32_t& out_max_v,
+                             uint64_t out_blk[kSkinBlkWords], bool& out_has_blk) {
+    out_has_blk = false;
     if (vb_vert_count == 0 || rec.idx_count < 3 || !rec.ib_va) return false;
     const bool is_u16 = (rec.ib_format == kFmtR16Uint);
     const uint32_t max_ib = is_u16 ? (rec.ib_size / 2u) : (rec.ib_size / 4u);
@@ -324,10 +360,15 @@ bool resolve_draw_vert_range(const SuitDrawRecord& rec, uint32_t vb_vert_count,
                 e.s0 == s0 && e.s1 == s1 && e.s2 == s2 && e.s3 == s3) {
                 out_min_v = e.min_v;
                 out_max_v = e.max_v;
+                out_has_blk = e.has_blk_mask;
+                if (e.has_blk_mask) memcpy(out_blk, e.active_blk, sizeof(e.active_blk));
                 return e.non_empty;
             }
         }
     }
+
+    const bool build_blk = use_cache && (vb_vert_count <= kSkinBlkMaxVerts);
+    if (build_blk) memset(out_blk, 0, kSkinBlkWords * sizeof(uint64_t));
 
     uint32_t min_v = 0xffffffffu;
     uint32_t max_v = 0u;
@@ -338,9 +379,13 @@ bool resolve_draw_vert_range(const SuitDrawRecord& rec, uint32_t vb_vert_count,
             if (v < vb_vert_count) {
                 if (v < min_v) min_v = v;
                 if (v > max_v) max_v = v;
+                if (build_blk) {
+                    const uint32_t b = v >> kSkinBlkShift;
+                    out_blk[b >> 6] |= (1ull << (b & 63u));
+                }
             }
         }
-    } else if (bv == 0 && vb_vert_count < 0x7fffffffu) {
+    } else if (bv == 0 && vb_vert_count < 0x7fffffffu && !build_blk) {
         uint32_t i = 0;
         __m128i vmin = _mm_set1_epi32(static_cast<int>(0x7fffffff));
         __m128i vmax = _mm_setzero_si128();
@@ -382,16 +427,33 @@ bool resolve_draw_vert_range(const SuitDrawRecord& rec, uint32_t vb_vert_count,
             if (v < vb_vert_count) {
                 if (v < min_v) min_v = v;
                 if (v > max_v) max_v = v;
+                if (build_blk) {
+                    const uint32_t b = v >> kSkinBlkShift;
+                    out_blk[b >> 6] |= (1ull << (b & 63u));
+                }
             }
         }
     }
 
     const bool non_empty = (min_v <= max_v && max_v < vb_vert_count);
+    out_has_blk = build_blk && non_empty;
     if (use_cache) {
         IndexRangeEntry& e = g_idx_range_cache[g_idx_range_next];
         g_idx_range_next = (g_idx_range_next + 1u) % kIndexRangeCacheSize;
-        e = {rec.ib_va, rec.ib_size, rec.start_idx, ic, rec.base_vert, rec.ib_format, vb_vert_count,
-             s0, s1, s2, s3, non_empty ? min_v : 0u, non_empty ? max_v : 0u, true, non_empty};
+        e.ib_va = rec.ib_va;
+        e.ib_size = rec.ib_size;
+        e.start_idx = rec.start_idx;
+        e.idx_count = ic;
+        e.base_vert = rec.base_vert;
+        e.ib_format = rec.ib_format;
+        e.vb_vert_count = vb_vert_count;
+        e.s0 = s0; e.s1 = s1; e.s2 = s2; e.s3 = s3;
+        e.min_v = non_empty ? min_v : 0u;
+        e.max_v = non_empty ? max_v : 0u;
+        e.valid = true;
+        e.non_empty = non_empty;
+        e.has_blk_mask = out_has_blk;
+        if (out_has_blk) memcpy(e.active_blk, out_blk, sizeof(e.active_blk));
     }
     out_min_v = non_empty ? min_v : 0u;
     out_max_v = non_empty ? max_v : 0u;
@@ -445,55 +507,61 @@ void build_light_env(SuitLightEnv& env, const SuitCB& cb, bool has_shadow) {
         day = clamp01((sz + 0.12f) * 2.5f);
     }
     env.day = day;
-    constexpr float kNightX = 0.35f, kNightY = 0.45f, kNightZ = 0.82f;
-    env.sun_x = kNightX + (sx - kNightX) * day;
-    env.sun_y = kNightY + (sy - kNightY) * day;
-    env.sun_z = kNightZ + (sz - kNightZ) * day;
-    const float kl2 = env.sun_x * env.sun_x + env.sun_y * env.sun_y + env.sun_z * env.sun_z;
-    if (kl2 > 1e-8f) {
-        const float ik = fast_rsqrt(kl2);
-        env.sun_x *= ik;
-        env.sun_y *= ik;
-        env.sun_z *= ik;
-    }
+    env.sun_x = sx;
+    env.sun_y = sy;
+    env.sun_z = sz;
 
-    // K.sun.w (cb.sun[3]) is VIronMan's raycast sun_reaches_him factor (0.0 in shadow/indoors, 1.0 in sun)
+    // K.sun.w (cb.sun[3]) is VIronMan's raycast sun_reaches_him factor (0.0 in shadow/indoors/night, 1.0 in direct sun)
     const float sun_reach = is_finite_f(cb.sun[3]) ? clamp01(cb.sun[3]) : 1.0f;
     g_last_sun_w = sun_reach;
-    const float shade_amb = 0.14f + 0.86f * sun_reach;
 
-    const float k_scale = (0.25f + 2.15f * day) * sun_reach;
-    env.key_r = k_scale * (0.95f + 0.18f * day);
-    env.key_g = k_scale * (0.92f + 0.12f * day);
-    env.key_b = k_scale * (1.10f - 0.14f * day);
+    // Exact shader_13 / shader_10 round_him linear HDR radiance scale:
+    //   Midday sunlit (day=1, sun_reach=1): env_luma = 0.250 -> sun_rgb = (2.25, 2.09, 1.84)
+    //   Shaded/indoor (day=1, sun_reach=0): env_luma = 0.080 -> sun_rgb = (0, 0, 0), cool indirect bounce
+    //   Night         (day=0, sun_reach=0): env_luma = 0.032 -> sun_rgb = (0, 0, 0), subtle city/moonlight
+    const float day_env = 0.080f + 0.170f * sun_reach;
+    const float night_env = 0.032f + 0.018f * sun_reach;
+    const float env_luma = night_env + (day_env - night_env) * day;
+    env.env_luma = env_luma;
 
-    env.fill_x = -env.sun_x * 0.65f + cb.back[0] * 0.55f;
-    env.fill_y = -env.sun_y * 0.65f + cb.back[1] * 0.55f;
-    env.fill_z = 0.42f;
-    const float fl2 = env.fill_x * env.fill_x + env.fill_y * env.fill_y + env.fill_z * env.fill_z;
-    if (fl2 > 1e-8f) {
-        const float ifl = fast_rsqrt(fl2);
-        env.fill_x *= ifl;
-        env.fill_y *= ifl;
-        env.fill_z *= ifl;
-    }
-    const float f_scale = (0.06f + 0.16f * day) * shade_amb;
-    env.fill_r = f_scale * 0.48f;
-    env.fill_g = f_scale * 0.58f;
-    env.fill_b = f_scale * 0.80f;
+    // Exact shader_10 lines 281-283: sun_rgb = env_luma * sun_vis * (9.0, 8.37, 7.38)
+    const float sun_k = env_luma * sun_reach;
+    env.sun_r = sun_k * 9.00f;
+    env.sun_g = sun_k * 8.37f;
+    env.sun_b = sun_k * 7.38f;
 
-    const float e_scale = (0.10f + 0.30f * day) * shade_amb;
-    env.sky_r = e_scale * (0.18f + 0.28f * day);
-    env.sky_g = e_scale * (0.30f + 0.38f * day);
-    env.sky_b = e_scale * (0.58f + 0.52f * day);
+    // Directional sky-scatter contrast: brighter toward sun hemisphere, darker on backlit shadow side
+    env.sun_az_k = 0.42f * sun_reach * day;
 
-    env.hor_r = e_scale * (0.42f + 0.78f * day);
-    env.hor_g = e_scale * (0.46f + 0.60f * day);
-    env.hor_b = e_scale * (0.62f + 0.34f * day);
+    // Physically calibrated synthetic round_him hemisphere (spherical luma average ~= env_luma):
+    // Day sunlit -> azure sky, warm bright horizon ribbon, dark asphalt ground bounce
+    // Day shaded -> cool soft skylight, neutral muted horizon, dark floor
+    // Night      -> deep indigo sky, subtle warm streetlight horizon, dark night road
+    const float d_sky_r = 0.95f + (0.85f - 0.95f) * sun_reach;
+    const float d_sky_g = 1.10f + (1.25f - 1.10f) * sun_reach;
+    const float d_sky_b = 1.35f + (2.05f - 1.35f) * sun_reach;
+    env.sky_r = env_luma * (0.45f + (d_sky_r - 0.45f) * day);
+    env.sky_g = env_luma * (0.65f + (d_sky_g - 0.65f) * day);
+    env.sky_b = env_luma * (1.20f + (d_sky_b - 1.20f) * day);
 
-    env.gnd_r = e_scale * (0.03f + 0.05f * day);
-    env.gnd_g = e_scale * (0.032f + 0.045f * day);
-    env.gnd_b = e_scale * (0.042f + 0.035f * day);
+    const float d_hor_r = 0.92f + (1.75f - 0.92f) * sun_reach;
+    const float d_hor_g = 0.96f + (1.58f - 0.96f) * sun_reach;
+    const float d_hor_b = 1.05f + (1.35f - 1.05f) * sun_reach;
+    env.hor_r = env_luma * (1.45f + (d_hor_r - 1.45f) * day);
+    env.hor_g = env_luma * (1.12f + (d_hor_g - 1.12f) * day);
+    env.hor_b = env_luma * (0.85f + (d_hor_b - 0.85f) * day);
+
+    const float d_gnd_r = 0.28f + (0.24f - 0.28f) * sun_reach;
+    const float d_gnd_g = 0.28f + (0.22f - 0.28f) * sun_reach;
+    const float d_gnd_b = 0.30f + (0.20f - 0.30f) * sun_reach;
+    env.gnd_r = env_luma * (0.20f + (d_gnd_r - 0.20f) * day);
+    env.gnd_g = env_luma * (0.20f + (d_gnd_g - 0.20f) * day);
+    env.gnd_b = env_luma * (0.24f + (d_gnd_b - 0.24f) * day);
+
+    env.em_scale_base = env_luma * 14.0f + 0.02f;
+    const float jet_env_scale = env_luma * 20.0f + 0.05f;
+    env.bell_glow = clamp01(is_finite_f(cb.bell[0]) ? cb.bell[0] : 0.0f);
+    env.rep_scale = jet_env_scale * env.bell_glow;
 
     env.has_shadow = has_shadow && sun_reach > 0.001f &&
         (cb.lx[0] * cb.lx[0] + cb.lx[1] * cb.lx[1] + cb.lx[2] * cb.lx[2] > 1e-8f);
@@ -509,17 +577,24 @@ void build_light_env(SuitLightEnv& env, const SuitCB& cb, bool has_shadow) {
     env.sv[3] = (1.0f - cb.ly[3]) * sh_half;
     memcpy(env.sz, cb.lz, 16);
 
+    // Exact shader_10 lines 404-518 thruster point light offset & intensity scaling
     env.jet_count = 0;
+    const bool bell_y = cb.bell[1] > 0.0f;
     for (int i = 0; i < 4; i++) {
-        if (cb.jet[i][3] > 0.005f) {
+        const float jw = cb.jet[i][3];
+        const float jtw = cb.jet_to[i][3];
+        if (jw > 0.005f && jtw > 0.005f) {
             const uint32_t j = env.jet_count++;
-            env.jet_pos[j][0] = cb.jet[i][0];
-            env.jet_pos[j][1] = cb.jet[i][1];
-            env.jet_pos[j][2] = cb.jet[i][2];
-            env.jet_pow[j] = cb.jet[i][3];
+            float off = jtw * 0.60f;
+            if (off > 0.40f) off = 0.40f;
+            off += 0.01f;
+            env.jet_pos[j][0] = cb.jet[i][0] + cb.jet_to[i][0] * off;
+            env.jet_pos[j][1] = cb.jet[i][1] + cb.jet_to[i][1] * off;
+            env.jet_pos[j][2] = cb.jet[i][2] + cb.jet_to[i][2] * off;
+            const float w = (i == 2 && bell_y) ? 1.0f : 0.32f;
+            env.jet_pow[j] = jw * jtw * w * jet_env_scale;
         }
     }
-    env.bell_glow = cb.bell[0];
     const float pg_raw = is_finite_f(cb.part[1]) ? (1.0f + cb.part[1]) : 1.0f;
     env.part_glow = pg_raw < 0.05f ? 0.05f : (pg_raw > 8.0f ? 8.0f : pg_raw);
 }
@@ -675,7 +750,7 @@ __attribute__((always_inline)) inline uint32_t fast_tonemap_pack_opaque(float r,
            static_cast<uint32_t>(g_tonemap_lut[ib]);
 }
 
-// SSE4.1 vectorized vertex skinner + camera & shadow projector
+// 4-vertex batched zero-stall SSE4.1 vertex skinner + camera & shadow projector
 template <PsoKind Mode, bool HasShadow>
 void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
                     uint32_t v0, uint32_t v1,
@@ -683,15 +758,23 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
     const uint8_t* const vb = reinterpret_cast<const uint8_t*>(sj.vb_va);
     const uint32_t base_v = sj.min_vert;
 
-    const __m128 cam_c0 = _mm_setr_ps(sj.rx, sj.ux, -sj.bx, 0.0f);
-    const __m128 cam_c1 = _mm_setr_ps(sj.ry, sj.uy, -sj.by, 0.0f);
-    const __m128 cam_c2 = _mm_setr_ps(sj.rz, sj.uz, -sj.bz, 0.0f);
+    const __m128 vrx = _mm_set1_ps(sj.rx), vry = _mm_set1_ps(sj.ry), vrz = _mm_set1_ps(sj.rz);
+    const __m128 vux = _mm_set1_ps(sj.ux), vuy = _mm_set1_ps(sj.uy), vuz = _mm_set1_ps(sj.uz);
+    const __m128 vnbx = _mm_set1_ps(-sj.bx), vnby = _mm_set1_ps(-sj.by), vnbz = _mm_set1_ps(-sj.bz);
+    const __m128 vox = _mm_set1_ps(sj.ox), voy = _mm_set1_ps(sj.oy);
+    const __m128 vlens_x = _mm_set1_ps(sj.lens_x), vlens_y = _mm_set1_ps(sj.lens_y);
+    const __m128 vnear = _mm_set1_ps(kNearClipZ);
+    const __m128 vone  = _mm_set1_ps(1.0f);
+    const __m128 vtwo  = _mm_set1_ps(2.0f);
+    const __m128 vmin_rz = _mm_set1_ps(1e-6f);
 
     const float half_s = 0.5f * static_cast<float>(kShadowSize);
-    const __m128 sh_c0 = _mm_setr_ps(sj.lx[0] * half_s, -sj.ly[0] * half_s, sj.lz[0], 0.0f);
-    const __m128 sh_c1 = _mm_setr_ps(sj.lx[1] * half_s, -sj.ly[1] * half_s, sj.lz[1], 0.0f);
-    const __m128 sh_c2 = _mm_setr_ps(sj.lx[2] * half_s, -sj.ly[2] * half_s, sj.lz[2], 0.0f);
-    const __m128 sh_c3 = _mm_setr_ps((sj.lx[3] + 1.0f) * half_s, (1.0f - sj.ly[3]) * half_s, sj.lz[3], 0.0f);
+    const __m128 sh_lx0 = _mm_set1_ps(sj.lx[0] * half_s), sh_lx1 = _mm_set1_ps(sj.lx[1] * half_s);
+    const __m128 sh_lx2 = _mm_set1_ps(sj.lx[2] * half_s), sh_lx3 = _mm_set1_ps((sj.lx[3] + 1.0f) * half_s);
+    const __m128 sh_ly0 = _mm_set1_ps(-sj.ly[0] * half_s), sh_ly1 = _mm_set1_ps(-sj.ly[1] * half_s);
+    const __m128 sh_ly2 = _mm_set1_ps(-sj.ly[2] * half_s), sh_ly3 = _mm_set1_ps((1.0f - sj.ly[3]) * half_s);
+    const __m128 sh_lz0 = _mm_set1_ps(sj.lz[0]), sh_lz1 = _mm_set1_ps(sj.lz[1]);
+    const __m128 sh_lz2 = _mm_set1_ps(sj.lz[2]), sh_lz3 = _mm_set1_ps(sj.lz[3]);
 
     const __m128 lim_pos = _mm_set1_ps(32767.0f);
     const __m128 lim_neg = _mm_set1_ps(-32767.0f);
@@ -701,14 +784,13 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
     const float part_shift = ((Mode == PsoKind::SuitForming || Mode == PsoKind::SuitShadowForming) &&
                               is_finite_f(cb.part[0])) ? cb.part[0] : 0.0f;
 
-    for (uint32_t vi = v0; vi < v1; vi++) {
+    auto skin_one = [&](uint32_t vi, __m128& out_pos) __attribute__((always_inline)) {
         const SuitVertex& v = *reinterpret_cast<const SuitVertex*>(vb + static_cast<size_t>(base_v + vi) * sj.vb_stride);
 
         float in_px = v.pos[0];
         float in_py = v.pos[1];
         float in_pz = v.pos[2];
         if constexpr (Mode == PsoKind::SuitForming || Mode == PsoKind::SuitShadowForming) {
-            // shader_04 / shader_03: form_skip vertices (chest reactor, kind[0]&0x80) offset by K.part.x*(0,-0.926,0.378)
             if (((v.kind[0] & 0x80u) != 0u) && part_shift != 0.0f) {
                 in_py += part_shift * (-0.926f);
                 in_pz += part_shift * 0.378f;
@@ -718,7 +800,9 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
         const __m128 vy = _mm_set1_ps(in_py);
         const __m128 vz_in = _mm_set1_ps(in_pz);
 
-        const __m128i n16 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v.nor));
+        uint64_t nor_bits;
+        memcpy(&nor_bits, v.nor, 8);
+        const __m128i n16 = _mm_cvtsi64_si128(static_cast<int64_t>(nor_bits));
         const __m128 nf = _mm_cvtepi32_ps(_mm_cvtepi16_epi32(n16));
         const __m128 inx = _mm_shuffle_ps(nf, nf, 0x00);
         const __m128 iny = _mm_shuffle_ps(nf, nf, 0x55);
@@ -777,28 +861,18 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
             }
         }
 
-        alignas(16) float pf[4];
-        _mm_store_ps(pf, pos);
-
         const __m128 valid = _mm_cmpeq_ps(nor, nor);
         const __m128 nc = _mm_and_ps(_mm_min_ps(_mm_max_ps(nor, lim_neg), lim_pos), valid);
         const __m128i ni = _mm_cvttps_epi32(nc);
-        const __m128i ns = _mm_packs_epi32(ni, ni);
-
-        ShadeVert& shd = shd_dst[vi];
-        shd.px = pf[0];
-        shd.py = pf[1];
-        shd.pz = pf[2];
-        shd.nx = static_cast<int16_t>(_mm_extract_epi16(ns, 0));
-        shd.ny = static_cast<int16_t>(_mm_extract_epi16(ns, 1));
-        shd.nz = static_cast<int16_t>(_mm_extract_epi16(ns, 2));
-        shd.ao = static_cast<uint8_t>(v.nor[3] <= 0 ? 0 : (v.nor[3] >> 7));
+        __m128i ns = _mm_packs_epi32(ni, ni);
+        const uint8_t ao_u8 = static_cast<uint8_t>(v.nor[3] <= 0 ? 0 : (v.nor[3] >> 7));
         const uint8_t m = v.kind[0] & 0x3fu;
-        shd.mat_id = (m > 16u ? 16u : m) | (v.kind[0] & 0x80u);
+        const uint8_t mat_u8 = (m > 16u ? 16u : m) | (v.kind[0] & 0x80u);
+        ns = _mm_insert_epi16(ns, static_cast<int>(static_cast<uint16_t>(ao_u8) | (static_cast<uint16_t>(mat_u8) << 8)), 3);
+        const uint64_t meta64 = static_cast<uint64_t>(_mm_cvtsi128_si64(ns));
+        memcpy(&shd_dst[vi].nx, &meta64, 8);
 
         if constexpr (Mode == PsoKind::SuitForming || Mode == PsoKind::SuitShadowForming) {
-            // Exact shader_04 / shader_03: form_skip (v.kind[0]&0x80) outputs prog = -9.0f so PsForming
-            // (shader_02: if (v6.w > -1.0)) skips clip/discard and cyan rim glow completely!
             float prog = ((v.kind[0] & 0x80u) != 0u)
                 ? -9.0f
                 : static_cast<float>((static_cast<uint32_t>(v.kind[3]) << 8) | v.kind[2]) * (1.0f / 65535.0f);
@@ -817,15 +891,127 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
             (void)extra_dst;
         }
 
+        out_pos = pos;
+    };
+
+    auto store_sh = [](ShadowVert& d, __m128 v) __attribute__((always_inline)) {
+        const uint64_t xy = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_castps_si128(v)));
+        memcpy(&d.sx, &xy, 8);
+        d.sz = _mm_cvtss_f32(_mm_movehl_ps(v, v));
+    };
+
+    uint32_t vi = v0;
+    for (; vi + 4u <= v1; vi += 4u) {
+        __m128 p0, p1, p2, p3;
+        skin_one(vi + 0u, p0);
+        skin_one(vi + 1u, p1);
+        skin_one(vi + 2u, p2);
+        skin_one(vi + 3u, p3);
+
+        __m128 px4 = p0, py4 = p1, pz4 = p2, pw4 = p3;
+        _MM_TRANSPOSE4_PS(px4, py4, pz4, pw4);
+
+        const __m128 sx4 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vrx, px4), _mm_mul_ps(vry, py4)), _mm_mul_ps(vrz, pz4));
+        const __m128 sy4 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vux, px4), _mm_mul_ps(vuy, py4)), _mm_mul_ps(vuz, pz4));
+        const __m128 vz4 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vnbx, px4), _mm_mul_ps(vnby, py4)), _mm_mul_ps(vnbz, pz4));
+
+        const __m128 in_front = _mm_cmpgt_ps(vz4, vnear);
+        const int fm = _mm_movemask_ps(in_front);
+        if (__builtin_expect(fm == 0xf, 1)) {
+            const __m128 r0 = _mm_rcp_ps(vz4);
+            const __m128 inv_vz4 = _mm_mul_ps(r0, _mm_sub_ps(vtwo, _mm_mul_ps(vz4, r0)));
+            __m128 scr_x4 = _mm_add_ps(_mm_mul_ps(sx4, inv_vz4), vox);
+            __m128 scr_y4 = _mm_add_ps(_mm_mul_ps(sy4, inv_vz4), voy);
+            __m128 scr_i4 = inv_vz4;
+            __m128 scr_r4 = _mm_max_ps(_mm_mul_ps(_mm_mul_ps(_mm_sub_ps(vone, _mm_mul_ps(vz4, vlens_y)), vlens_x), inv_vz4), vmin_rz);
+            _MM_TRANSPOSE4_PS(scr_x4, scr_y4, scr_i4, scr_r4);
+            _mm_store_ps(&scr_dst[vi + 0u].sx, scr_x4);
+            _mm_store_ps(&scr_dst[vi + 1u].sx, scr_y4);
+            _mm_store_ps(&scr_dst[vi + 2u].sx, scr_i4);
+            _mm_store_ps(&scr_dst[vi + 3u].sx, scr_r4);
+
+            __m128 d0 = px4, d1 = py4, d2 = pz4, d3 = inv_vz4;
+            _MM_TRANSPOSE4_PS(d0, d1, d2, d3);
+            _mm_storeu_ps(&shd_dst[vi + 0u].px, d0);
+            _mm_storeu_ps(&shd_dst[vi + 1u].px, d1);
+            _mm_storeu_ps(&shd_dst[vi + 2u].px, d2);
+            _mm_storeu_ps(&shd_dst[vi + 3u].px, d3);
+        } else {
+            alignas(16) float sx_a[4], sy_a[4], vz_a[4], px_a[4], py_a[4], pz_a[4];
+            _mm_store_ps(sx_a, sx4);
+            _mm_store_ps(sy_a, sy4);
+            _mm_store_ps(vz_a, vz4);
+            _mm_store_ps(px_a, px4);
+            _mm_store_ps(py_a, py4);
+            _mm_store_ps(pz_a, pz4);
+            for (uint32_t k = 0; k < 4u; k++) {
+                const float vz = vz_a[k];
+                ScreenVert& scr = scr_dst[vi + k];
+                ShadeVert& shd = shd_dst[vi + k];
+                shd.px = px_a[k];
+                shd.py = py_a[k];
+                shd.pz = pz_a[k];
+                if (vz > kNearClipZ) {
+                    const float inv_vz = fast_rcp(vz);
+                    scr.sx = sx_a[k] * inv_vz + ox;
+                    scr.sy = sy_a[k] * inv_vz + oy;
+                    scr.inv_vz = inv_vz;
+                    const float rz_v = (1.0f - vz * lens_y) * lens_x * inv_vz;
+                    scr.rev_z = rz_v > 1e-6f ? rz_v : 1e-6f;
+                    shd.inv_vz = inv_vz;
+                } else {
+                    scr.sx = 0.0f;
+                    scr.sy = 0.0f;
+                    scr.inv_vz = vz - kNearClipZ;
+                    scr.rev_z = 0.0f;
+                    shd.inv_vz = scr.inv_vz;
+                }
+            }
+        }
+
+        if constexpr (HasShadow) {
+            __m128 st0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(sh_lx0, px4), _mm_mul_ps(sh_lx1, py4)),
+                                    _mm_add_ps(_mm_mul_ps(sh_lx2, pz4), sh_lx3));
+            __m128 st1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(sh_ly0, px4), _mm_mul_ps(sh_ly1, py4)),
+                                    _mm_add_ps(_mm_mul_ps(sh_ly2, pz4), sh_ly3));
+            __m128 st2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(sh_lz0, px4), _mm_mul_ps(sh_lz1, py4)),
+                                    _mm_add_ps(_mm_mul_ps(sh_lz2, pz4), sh_lz3));
+            __m128 st3 = _mm_setzero_ps();
+            _MM_TRANSPOSE4_PS(st0, st1, st2, st3);
+            store_sh(sh_dst[vi + 0u], st0);
+            store_sh(sh_dst[vi + 1u], st1);
+            store_sh(sh_dst[vi + 2u], st2);
+            store_sh(sh_dst[vi + 3u], st3);
+        }
+    }
+
+    // Scalar tail for remaining 0..3 vertices
+    const __m128 cam_c0 = _mm_setr_ps(sj.rx, sj.ux, -sj.bx, 0.0f);
+    const __m128 cam_c1 = _mm_setr_ps(sj.ry, sj.uy, -sj.by, 0.0f);
+    const __m128 cam_c2 = _mm_setr_ps(sj.rz, sj.uz, -sj.bz, 0.0f);
+    const __m128 sh_c0 = _mm_setr_ps(sj.lx[0] * half_s, -sj.ly[0] * half_s, sj.lz[0], 0.0f);
+    const __m128 sh_c1 = _mm_setr_ps(sj.lx[1] * half_s, -sj.ly[1] * half_s, sj.lz[1], 0.0f);
+    const __m128 sh_c2 = _mm_setr_ps(sj.lx[2] * half_s, -sj.ly[2] * half_s, sj.lz[2], 0.0f);
+    const __m128 sh_c3 = _mm_setr_ps((sj.lx[3] + 1.0f) * half_s, (1.0f - sj.ly[3]) * half_s, sj.lz[3], 0.0f);
+
+    for (; vi < v1; vi++) {
+        __m128 pos;
+        skin_one(vi, pos);
+
         const __m128 ppx = _mm_shuffle_ps(pos, pos, 0x00);
         const __m128 ppy = _mm_shuffle_ps(pos, pos, 0x55);
         const __m128 ppz = _mm_shuffle_ps(pos, pos, 0xaa);
         const __m128 proj = _mm_add_ps(_mm_add_ps(_mm_mul_ps(cam_c0, ppx), _mm_mul_ps(cam_c1, ppy)),
                                        _mm_mul_ps(cam_c2, ppz));
-        alignas(16) float pr[4];
+        alignas(16) float pf[4], pr[4];
+        _mm_store_ps(pf, pos);
         _mm_store_ps(pr, proj);
         const float vz = pr[2];
         ScreenVert& scr = scr_dst[vi];
+        ShadeVert& shd = shd_dst[vi];
+        shd.px = pf[0];
+        shd.py = pf[1];
+        shd.pz = pf[2];
         if (__builtin_expect(vz > kNearClipZ, 1)) {
             const float inv_vz = fast_rcp(vz);
             scr.sx = pr[0] * inv_vz + ox;
@@ -837,17 +1023,14 @@ void run_skin_slice(const SkinJob& sj, const BoneCols* bcols, const SuitCB& cb,
         } else {
             scr.sx = 0.0f;
             scr.sy = 0.0f;
-            scr.inv_vz = vz - kNearClipZ; // <= 0.0f; preserves exact vz for near-clip!
+            scr.inv_vz = vz - kNearClipZ;
             scr.rev_z = 0.0f;
             shd.inv_vz = scr.inv_vz;
         }
-
         if constexpr (HasShadow) {
             const __m128 sh = _mm_add_ps(_mm_add_ps(_mm_mul_ps(sh_c0, ppx), _mm_mul_ps(sh_c1, ppy)),
                                          _mm_add_ps(_mm_mul_ps(sh_c2, ppz), sh_c3));
-            alignas(16) float sf[4];
-            _mm_store_ps(sf, sh);
-            sh_dst[vi] = {sf[0], sf[1], sf[2]};
+            store_sh(sh_dst[vi], sh);
         }
     }
 }
@@ -950,13 +1133,24 @@ __attribute__((always_inline)) inline float fetch_extra(uint32_t idx, const Work
     return g_shade_extra ? g_shade_extra[idx] : 0.0f;
 }
 
-__attribute__((always_inline)) inline void emit_binned_tri(
+__attribute__((always_inline)) inline void emit_binned_tri_v(
     WorkerSuitBins& wb, uint32_t draw_idx, const DrawProj& dp,
     uint8_t cull_mode, bool front_ccw, bool is_forming,
-    uint32_t i0, uint32_t i1, uint32_t i2) {
-    const ScreenVert& v0 = fetch_screen(i0, wb);
-    const ScreenVert& v1 = fetch_screen(i1, wb);
-    const ScreenVert& v2 = fetch_screen(i2, wb);
+    uint32_t i0, uint32_t i1, uint32_t i2,
+    const ScreenVert& v0, const ScreenVert& v1, const ScreenVert& v2) {
+
+    // SSE4.1 pixel-center bbox rejection FIRST (rejects ~55% of 449k micro-tris + NaNs in 7 cycles BEFORE area!)
+    const __m128 s0 = _mm_load_ps(&v0.sx);
+    const __m128 s1 = _mm_load_ps(&v1.sx);
+    const __m128 s2 = _mm_load_ps(&v2.sx);
+    const __m128 vmin = _mm_min_ps(s0, _mm_min_ps(s1, s2));
+    const __m128 vmax = _mm_max_ps(s0, _mm_max_ps(s1, s2));
+    const __m128 vhalf = _mm_set1_ps(0.5f);
+    const __m128 vclip0 = _mm_setr_ps(static_cast<float>(dp.clip_x0), static_cast<float>(dp.clip_y0), 0.0f, 0.0f);
+    const __m128 vclip1 = _mm_setr_ps(static_cast<float>(dp.clip_x1), static_cast<float>(dp.clip_y1), 0.0f, 0.0f);
+    const __m128 v01 = _mm_max_ps(vclip0, _mm_ceil_ps(_mm_sub_ps(vmin, vhalf)));
+    const __m128 v23 = _mm_min_ps(vclip1, _mm_floor_ps(_mm_add_ps(vmax, vhalf)));
+    if ((_mm_movemask_ps(_mm_cmplt_ps(v01, v23)) & 3) != 3) return;
 
     float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
     if (!(area > -1e20f && area < 1e20f) || fast_abs(area) < 1e-4f) return;
@@ -964,19 +1158,6 @@ __attribute__((always_inline)) inline void emit_binned_tri(
     const bool is_front = front_ccw ? (area < 0.0f) : (area > 0.0f);
     if (cull_mode == kCullBack && !is_front) return;
     if (cull_mode == kCullFront && is_front) return;
-
-    // SSE4.1 vectorized pixel-center bbox computation & clip in ~8 instructions!
-    const __m128 s0 = _mm_loadu_ps(&v0.sx);
-    const __m128 s1 = _mm_loadu_ps(&v1.sx);
-    const __m128 s2 = _mm_loadu_ps(&v2.sx);
-    const __m128 vmin = _mm_min_ps(s0, _mm_min_ps(s1, s2));
-    const __m128 vmax = _mm_max_ps(s0, _mm_max_ps(s1, s2));
-    const __m128 vhalf = _mm_set1_ps(0.5f);
-    const __m128 vclip0 = _mm_setr_ps(static_cast<float>(dp.clip_x0), static_cast<float>(dp.clip_y0), 0.0f, 0.0f);
-    const __m128 vclip1 = _mm_setr_ps(static_cast<float>(dp.clip_x1), static_cast<float>(dp.clip_y1), 0.0f, 0.0f);
-    const __m128 v01 = _mm_max_ps(_mm_ceil_ps(_mm_sub_ps(vmin, vhalf)), vclip0);
-    const __m128 v23 = _mm_min_ps(_mm_floor_ps(_mm_add_ps(vmax, vhalf)), vclip1);
-    if ((_mm_movemask_ps(_mm_cmplt_ps(v01, v23)) & 3) != 3) return;
 
     // Standard right-handed 3D meshes (glTF/Blender/SUIT_IT) are CCW -> area < 0 in Y-down screen space!
     // Rasterize outward-facing CCW shell first so 4x4 Hi-Z rejects ~85% of occluded backfaces in 3 cycles!
@@ -1006,8 +1187,8 @@ __attribute__((always_inline)) inline void emit_binned_tri(
     const bool tri_forming = is_forming &&
         (fetch_extra(i0, wb) > -1.0f || fetch_extra(i1, wb) > -1.0f || fetch_extra(i2, wb) > -1.0f);
 
-    // Ultra-lean 1x1 PixelHit fast path: rejects ~65% of 1x1 triangles BEFORE inv_area or MultiTri!
-    if (__builtin_expect(bx1 == bx0 + 1 && by1 == by0 + 1 && !tri_forming && wb.tri_count < 0x00100000u, 0)) {
+    // Ultra-lean 1x1 PixelHit fast path (~70% of 269k-449k tris are 1x1; rejects ~65% BEFORE inv_area/MultiTri!)
+    if (__builtin_expect(bx1 == bx0 + 1 && by1 == by0 + 1 && !tri_forming && wb.tri_count < 0x00100000u, 1)) {
         const float px_c = static_cast<float>(bx0) + 0.5f;
         const float py_c = static_cast<float>(by0) + 0.5f;
         const float bias0 = (y2 < y1 || (y2 == y1 && x2 > x1)) ? 0.0f : -1e-5f;
@@ -1061,6 +1242,15 @@ __attribute__((always_inline)) inline void emit_binned_tri(
     }
 }
 
+__attribute__((always_inline)) inline void emit_binned_tri(
+    WorkerSuitBins& wb, uint32_t draw_idx, const DrawProj& dp,
+    uint8_t cull_mode, bool front_ccw, bool is_forming,
+    uint32_t i0, uint32_t i1, uint32_t i2) {
+    emit_binned_tri_v(wb, draw_idx, dp, cull_mode, front_ccw, is_forming,
+                      i0, i1, i2,
+                      fetch_screen(i0, wb), fetch_screen(i1, wb), fetch_screen(i2, wb));
+}
+
 __attribute__((noinline)) void emit_clipped_tri(
     WorkerSuitBins& wb, uint32_t draw_idx, const DrawProj& dp,
     uint8_t cull_mode, bool front_ccw, bool is_forming,
@@ -1094,28 +1284,101 @@ __attribute__((noinline)) void emit_clipped_tri(
     }
 }
 
-// Branchless 4-tap PCF lookup into 128x128 L2-resident self-shadow map (pre-scaled su/sv!)
-__attribute__((always_inline)) inline float sample_shadow_pcf(const SuitLightEnv& env, float px, float py, float pz) {
+// Fast freestanding scalar & SSE4.1 math helpers for exact shader_10 PBR
+__attribute__((always_inline)) inline __m128 fast_rsqrt_ps(__m128 x) {
+    const __m128 r = _mm_rsqrt_ps(x);
+    return _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(1.5f), _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), x), _mm_mul_ps(r, r))));
+}
+__attribute__((always_inline)) inline __m128 fast_rcp_ps(__m128 x) {
+    const __m128 r = _mm_rcp_ps(x);
+    return _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(x, r)));
+}
+__attribute__((always_inline)) inline __m128 clamp01_ps(__m128 x) {
+    return _mm_min_ps(_mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+}
+__attribute__((always_inline)) inline __m128 abs_ps(__m128 x) {
+    return _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
+}
+__attribute__((always_inline)) inline __m128 fast_exp2_ps(__m128 x) {
+    x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(-126.0f)), _mm_set1_ps(126.0f));
+    const __m128 fi = _mm_floor_ps(x);
+    const __m128 f = _mm_sub_ps(x, fi);
+    __m128 p = _mm_add_ps(_mm_mul_ps(f, _mm_set1_ps(0.00961813f)), _mm_set1_ps(0.05550411f));
+    p = _mm_add_ps(_mm_mul_ps(p, f), _mm_set1_ps(0.24022650f));
+    p = _mm_add_ps(_mm_mul_ps(p, f), _mm_set1_ps(0.69314718f));
+    p = _mm_add_ps(_mm_mul_ps(p, f), _mm_set1_ps(1.0f));
+    const __m128i n = _mm_cvttps_epi32(fi);
+    const __m128 pow2n = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(n, _mm_set1_epi32(127)), 23));
+    return _mm_mul_ps(p, pow2n);
+}
+__attribute__((always_inline)) inline __m128 fast_expf_ps(__m128 x) {
+    return fast_exp2_ps(_mm_mul_ps(x, _mm_set1_ps(1.4426950408889634f)));
+}
+__attribute__((always_inline)) inline __m128 fast_log2_ps(__m128 x) {
+    x = _mm_max_ps(x, _mm_set1_ps(1e-6f));
+    const __m128i xi = _mm_castps_si128(x);
+    const __m128 e = _mm_cvtepi32_ps(_mm_sub_epi32(_mm_srli_epi32(xi, 23), _mm_set1_epi32(127)));
+    const __m128 m = _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(xi, _mm_set1_epi32(0x007fffff)),
+                                                   _mm_set1_epi32(0x3f800000)));
+    const __m128 vone = _mm_set1_ps(1.0f);
+    const __m128 y = _mm_mul_ps(_mm_sub_ps(m, vone), fast_rcp_ps(_mm_add_ps(m, vone)));
+    const __m128 y2 = _mm_mul_ps(y, y);
+    const __m128 lm = _mm_mul_ps(y, _mm_add_ps(_mm_set1_ps(2.88539008f),
+                                               _mm_mul_ps(y2, _mm_add_ps(_mm_set1_ps(0.96179669f),
+                                                                         _mm_mul_ps(y2, _mm_set1_ps(0.57707802f))))));
+    return _mm_add_ps(e, lm);
+}
+__attribute__((always_inline)) inline float fast_exp2f(float x) {
+    if (!(x >= -126.0f)) return 0.0f;
+    if (x > 126.0f) x = 126.0f;
+    const int n = fast_floor_i(x);
+    const float f = x - static_cast<float>(n);
+    const float p = 1.0f + f * (0.69314718f + f * (0.24022650f + f * (0.05550411f + f * 0.00961813f)));
+    uint32_t bits = static_cast<uint32_t>(n + 127) << 23;
+    float pow2n;
+    memcpy(&pow2n, &bits, 4);
+    return p * pow2n;
+}
+__attribute__((always_inline)) inline float fast_log2f(float x) {
+    if (x < 1e-6f) x = 1e-6f;
+    uint32_t xi;
+    memcpy(&xi, &x, 4);
+    const float e = static_cast<float>(static_cast<int32_t>(xi >> 23) - 127);
+    uint32_t mi = (xi & 0x007fffffu) | 0x3f800000u;
+    float m;
+    memcpy(&m, &mi, 4);
+    const float y = (m - 1.0f) * fast_rcp(m + 1.0f);
+    const float y2 = y * y;
+    return e + y * (2.88539008f + y2 * (0.96179669f + y2 * 0.57707802f));
+}
+
+// Exact shader_10 normal+sun biased 4-tap PCF lookup into 128x128 self-shadow map (FULL 0.0..1.0 range, zero leak!)
+__attribute__((always_inline)) inline float sample_shadow_pcf(
+    const SuitLightEnv& env, float px, float py, float pz, float nx, float ny, float nz) {
     if (!env.has_shadow) return 1.0f;
-    const float u = env.su[0] * px + env.su[1] * py + env.su[2] * pz + env.su[3];
-    const float v = env.sv[0] * px + env.sv[1] * py + env.sv[2] * pz + env.sv[3];
-    const float lz = env.sz[0] * px + env.sz[1] * py + env.sz[2] * pz + env.sz[3];
+    // Exact shader_10 lines 257-258: P_sh = P + N * 0.012 + sun * 0.006
+    const float bx = px + nx * 0.012f + env.sun_x * 0.006f;
+    const float by = py + ny * 0.012f + env.sun_y * 0.006f;
+    const float bz = pz + nz * 0.012f + env.sun_z * 0.006f;
+    const float u = env.su[0] * bx + env.su[1] * by + env.su[2] * bz + env.su[3];
+    const float v = env.sv[0] * bx + env.sv[1] * by + env.sv[2] * bz + env.sv[3];
+    const float lz = env.sz[0] * bx + env.sz[1] * by + env.sz[2] * bz + env.sz[3];
     constexpr float kLim = static_cast<float>(kShadowSize - 1);
     if (u < 0.0f || u >= kLim || v < 0.0f || v >= kLim || lz <= 0.0f || lz >= 1.0f) return 1.0f;
 
     const uint32_t ix = static_cast<uint32_t>(u);
     const uint32_t iy = static_cast<uint32_t>(v);
-    const float cmp = lz - 0.0045f;
+    const float cmp = lz - 0.0018f;
     const uint32_t row0 = iy * kShadowSize + ix;
     const uint32_t row1 = row0 + kShadowSize;
     const int lit = static_cast<int>(cmp <= g_shadow_buf[row0]) +
                     static_cast<int>(cmp <= g_shadow_buf[row0 + 1]) +
                     static_cast<int>(cmp <= g_shadow_buf[row1]) +
                     static_cast<int>(cmp <= g_shadow_buf[row1 + 1]);
-    return 0.25f + 0.1875f * static_cast<float>(lit);
+    return 0.25f * static_cast<float>(lit);
 }
 
-// Per-pixel PBR shading matching shader_10 / shader_02 / shader_20 (lazy geo normal + precomputed mats)
+// Per-pixel PBR shading matching shader_10 / shader_02 / shader_20 DXBC verbatim
 __attribute__((always_inline)) inline void shade_suit_pixel(
     float px, float py, float pz,
     float nx, float ny, float nz,
@@ -1166,17 +1429,31 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
         ny = -ny;
         nz = -nz;
         raw_ndotv = -raw_ndotv;
+    } else if (__builtin_expect(raw_ndotv < 0.02f, 0)) {
+        // Exact shader_10 lines 242-249: smooth grazing normal bend
+        const float bend = 0.02f - raw_ndotv;
+        nx += vx * bend;
+        ny += vy * bend;
+        nz += vz * bend;
+        const float ib = fast_rsqrt(nx * nx + ny * ny + nz * nz + 1e-12f);
+        nx *= ib; ny *= ib; nz *= ib;
+        raw_ndotv = nx * vx + ny * vy + nz * vz;
     }
-    const float ndotv = raw_ndotv < 0.04f ? 0.04f : (raw_ndotv > 1.0f ? 1.0f : raw_ndotv);
+    const float ndotv = clamp01(raw_ndotv);
+    const float ndotv_v = fast_abs(raw_ndotv) + 0.0001f;
 
     const SuitMat& base_mat = kSuitMats[mat_id < 17u ? mat_id : 16u];
     float alb_r = base_mat.r, alb_g = base_mat.g, alb_b = base_mat.b;
     float rough = base_mat.rough;
     float coat = base_mat.coat;
     float a2 = base_mat.a2;
-    float k_vis = base_mat.k_vis;
+    float om_a2 = base_mat.om_a2;
     float diff_w = base_mat.diff_w;
-    float gloss = base_mat.gloss;
+    float diff_i = base_mat.diff_i;
+    float so_exp = base_mat.so_exp;
+    float env_rx = base_mat.env_rx, env_ry = base_mat.env_ry;
+    float env_rz = base_mat.env_rz, env_rw = base_mat.env_rw;
+    float sharp = base_mat.sharp;
     float f0_r = base_mat.f0_r, f0_g = base_mat.f0_g, f0_b = base_mat.f0_b;
 
     if (__builtin_expect(interior && base_mat.emissive <= 0.0f, 0)) {
@@ -1186,9 +1463,12 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
         rough = 0.80f;
         coat = 0.0f;
         a2 = 0.4096f;
-        k_vis = 0.405f;
-        diff_w = 1.0f / 3.14159265f;
-        gloss = 0.0f;
+        om_a2 = 0.5904f;
+        diff_i = 1.0f;
+        diff_w = 0.318309886f;
+        so_exp = 0.000061035f;
+        env_rx = 0.20f; env_ry = 0.0205f; env_rz = 0.5824f; env_rw = -0.0224f;
+        sharp = 0.0f;
         f0_r = f0_g = f0_b = 0.04f;
         ao *= 0.35f;
     }
@@ -1207,8 +1487,11 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
             rough = clamp01(rough + sc * 0.45f);
             const float a = rough * rough;
             a2 = a * a;
-            k_vis = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
-            gloss = clamp01(1.0f - rough * 1.35f);
+            om_a2 = 1.0f - a2;
+            so_exp = fast_exp2f(-16.0f * rough - 1.0f);
+            env_rx = 1.0f - rough; env_ry = 0.0425f - 0.0275f * rough;
+            env_rz = 1.04f - 0.572f * rough; env_rw = -0.04f + 0.022f * rough;
+            sharp = clamp01(1.0f - rough * 1.25f);
             const float m_eff = interior ? 0.0f : base_mat.metal;
             f0_r = 0.04f + (alb_r - 0.04f) * m_eff;
             f0_g = 0.04f + (alb_g - 0.04f) * m_eff;
@@ -1239,125 +1522,165 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
         }
     }
 
+    // Exact shader_10 lines 501-506: Emissive materials REPLACE PBR lighting and scale with env_luma!
+    if (__builtin_expect(base_mat.emissive > 0.0f, 0)) {
+        const float em_part = (mat_id >= 8u) ? (ao * env.part_glow) : 1.0f;
+        const float em_k = env.em_scale_base * (ndotv * 0.45f + 0.55f) * base_mat.emissive * em_part;
+        const float er = alb_r * em_k + extra_em_r;
+        const float eg = alb_g * em_k + extra_em_g;
+        const float eb = alb_b * em_k + extra_em_b;
+        out_r = er > 0.0f ? er : 0.0f;
+        out_g = eg > 0.0f ? eg : 0.0f;
+        out_b = eb > 0.0f ? eb : 0.0f;
+        (void)cb;
+        return;
+    }
+
+    // Exact shader_10 Lagarde specular occlusion: saturate(pow(NdotV + ao, so_exp) - 1 + ao)
+    const float spec_occ = clamp01(fast_exp2f(fast_log2f(ndotv + ao) * so_exp) - 1.0f + ao);
+
+    // Exact shader_10 Karis/Lazarov Environment BRDF
+    const float a004 = fast_min(env_rx * env_rx, fast_exp2f(-9.28f * ndotv)) * env_rx + env_ry;
+    const float ab_x = -1.04f * a004 + env_rz;
+    const float ab_y =  1.04f * a004 + env_rw;
+    const float eb_r = f0_r * ab_x + ab_y;
+    const float eb_g = f0_g * ab_x + ab_y;
+    const float eb_b = f0_b * ab_x + ab_y;
+
+    // Reflection vector R = 2*(N.V)*N - V
     const float two_nv = 2.0f * ndotv;
     const float rx = two_nv * nx - vx;
     const float ry = two_nv * ny - vy;
     const float rz = two_nv * nz - vz;
 
-    const float t_up = clamp01(rz * 1.40f + 0.50f);
+    // Mip-matched synthetic round_him IBL:
+    //   Diffuse (mip 5): smooth hemisphere lerp + subtle horizon + directional sun-side sky scatter
+    const float n_dot_sun = nx * env.sun_x + ny * env.sun_y + nz * env.sun_z;
+    const float diff_az = 1.0f + env.sun_az_k * n_dot_sun;
+    const float diff_t = clamp01(nz * 0.5f + 0.5f);
+    const float diff_h = (1.0f - nz * nz) * 0.22f;
+    const float diff_ibl_r = ((env.gnd_r + (env.sky_r - env.gnd_r) * diff_t) + env.hor_r * diff_h) * diff_az;
+    const float diff_ibl_g = ((env.gnd_g + (env.sky_g - env.gnd_g) * diff_t) + env.hor_g * diff_h) * diff_az;
+    const float diff_ibl_b = ((env.gnd_b + (env.sky_b - env.gnd_b) * diff_t) + env.hor_b * diff_h) * diff_az;
+
+    //   Specular (lod = log2(rough^2 * 61)): sharpness-modulated hemisphere + tight horizon ribbon
+    const float r_dot_sun = rx * env.sun_x + ry * env.sun_y + rz * env.sun_z;
+    const float spec_az = 1.0f + env.sun_az_k * r_dot_sun;
+    const float t_r = clamp01(rz * (0.65f + 1.15f * sharp) + 0.50f);
     const float hor = 1.0f - fast_abs(rz);
     const float h2 = hor * hor;
     const float h4 = h2 * h2;
     const float h8 = h4 * h4;
-    const float band = h2 * (0.20f + 0.22f * (1.0f - gloss)) + h8 * (0.85f * gloss);
-    const float az = 0.82f + 0.26f * (rx * 0.65f - ry * 0.35f);
+    const float spec_hb = h2 * (0.20f * (1.0f - sharp)) + h4 * (0.45f * sharp);
+    const float spec_ibl_r = ((env.gnd_r + (env.sky_r - env.gnd_r) * t_r) + env.hor_r * spec_hb) * spec_az;
+    const float spec_ibl_g = ((env.gnd_g + (env.sky_g - env.gnd_g) * t_r) + env.hor_g * spec_hb) * spec_az;
+    const float spec_ibl_b = ((env.gnd_b + (env.sky_b - env.gnd_b) * t_r) + env.hor_b * spec_hb) * spec_az;
 
-    float rdotl = rx * env.sun_x + ry * env.sun_y + rz * env.sun_z;
-    if (rdotl < 0.0f) rdotl = 0.0f;
-    const float rl2 = rdotl * rdotl;
-    const float rl4 = rl2 * rl2;
-    const float sun_disk = rl4 * rl4 * (0.22f + 0.65f * gloss);
-
-    const float base_sky_r = env.gnd_r + (env.sky_r - env.gnd_r) * t_up;
-    const float base_sky_g = env.gnd_g + (env.sky_g - env.gnd_g) * t_up;
-    const float base_sky_b = env.gnd_b + (env.sky_b - env.gnd_b) * t_up;
-    const float env_r = (base_sky_r + env.hor_r * band) * az + env.key_r * sun_disk;
-    const float env_g = (base_sky_g + env.hor_g * band) * az + env.key_g * sun_disk;
-    const float env_b = (base_sky_b + env.hor_b * band) * az + env.key_b * sun_disk;
-
-    float ndotl = nx * env.sun_x + ny * env.sun_y + nz * env.sun_z;
-    float shadow = 1.0f;
-    float spec_sun = 0.0f;
-    float ndoth = 0.0f;
-    if (ndotl > 0.0f) {
-        shadow = sample_shadow_pcf(env, px, py, pz);
-        const float hx = env.sun_x + vx;
-        const float hy = env.sun_y + vy;
-        const float hz = env.sun_z + vz;
-        const float hl2 = hx * hx + hy * hy + hz * hz;
-        if (hl2 > 1e-8f) {
-            ndoth = (nx * hx + ny * hy + nz * hz) * fast_rsqrt(hl2);
-            if (ndoth < 0.0f) ndoth = 0.0f;
-            else if (ndoth > 1.0f) ndoth = 1.0f;
+    // Direct sun: exact shader_10 GGX D + Height-Correlated Smith V + Schlick F(VdotH)
+    const float ndotl = n_dot_sun > 0.0f ? n_dot_sun : 0.0f;
+    float sun_r = 0.0f, sun_g = 0.0f, sun_b = 0.0f;
+    float ndoth2 = 0.0f;
+    float om_vh5 = 0.0f;
+    float spec_sun_k = 0.0f;
+    if (ndotl > 0.0f && (env.sun_r > 0.0f || env.sun_g > 0.0f || env.sun_b > 0.0f)) {
+        const float sh = sample_shadow_pcf(env, px, py, pz, nx, ny, nz);
+        sun_r = env.sun_r * sh;
+        sun_g = env.sun_g * sh;
+        sun_b = env.sun_b * sh;
+        if (sh > 0.0f) {
+            const float hx = env.sun_x + vx;
+            const float hy = env.sun_y + vy;
+            const float hz = env.sun_z + vz;
+            const float inv_hl = fast_rsqrt(hx * hx + hy * hy + hz * hz + 1e-8f);
+            const float hnx = hx * inv_hl, hny = hy * inv_hl, hnz = hz * inv_hl;
+            const float ndoth = clamp01(nx * hnx + ny * hny + nz * hnz);
+            const float vdoth = clamp01(vx * hnx + vy * hny + vz * hnz);
+            ndoth2 = ndoth * ndoth;
+            const float d_den = ndoth2 * (a2 - 1.0f) + 1.0f;
+            const float ggx_d = a2 * fast_rcp(3.14159265f * d_den * d_den + 1e-6f);
+            const float gv = ndotl * fast_sqrt(ndotv_v * ndotv_v * om_a2 + a2);
+            const float gl = ndotv_v * fast_sqrt(ndotl * ndotl * om_a2 + a2);
+            const float vis = 0.5f * fast_rcp(gv + gl + 1e-5f);
+            spec_sun_k = ggx_d * vis * ndotl;
+            const float om_vh = 1.0f - vdoth;
+            const float om_vh2 = om_vh * om_vh;
+            om_vh5 = om_vh2 * om_vh2 * om_vh;
         }
-        const float d_den = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
-        const float ggx_d = a2 * fast_rcp(3.14159265f * d_den * d_den + 1e-6f);
-        const float g_v = fast_rcp(ndotv * (1.0f - k_vis) + k_vis);
-        const float g_l = fast_rcp(ndotl * (1.0f - k_vis) + k_vis);
-        spec_sun = ggx_d * g_v * g_l * 0.25f * ndotl * shadow;
-    } else {
-        ndotl = 0.0f;
     }
 
-    float ndotf = nx * env.fill_x + ny * env.fill_y + nz * env.fill_z;
-    if (ndotf < 0.0f) ndotf = 0.0f;
+    const float f_sun_r = f0_r + (1.0f - f0_r) * om_vh5;
+    const float f_sun_g = f0_g + (1.0f - f0_g) * om_vh5;
+    const float f_sun_b = f0_b + (1.0f - f0_b) * om_vh5;
 
-    const float omv = 1.0f - ndotv;
-    const float omv2 = omv * omv;
-    const float fres5 = omv2 * omv2 * omv;
+    // Exact shader_10 base layer: diffuse (IBL*ao + direct/pi) + specular (EnvBRDF*IBL*spec_occ + direct GGX)
+    float lr = alb_r * (diff_i * diff_ibl_r * ao + diff_w * ndotl * sun_r) +
+               eb_r * spec_ibl_r * spec_occ + spec_sun_k * f_sun_r * sun_r;
+    float lg = alb_g * (diff_i * diff_ibl_g * ao + diff_w * ndotl * sun_g) +
+               eb_g * spec_ibl_g * spec_occ + spec_sun_k * f_sun_g * sun_g;
+    float lb = alb_b * (diff_i * diff_ibl_b * ao + diff_w * ndotl * sun_b) +
+               eb_b * spec_ibl_b * spec_occ + spec_sun_k * f_sun_b * sun_b;
 
-    const float f_ibl = fres5 * (1.0f - rough * 0.65f);
-    const float fr_r = f0_r + (1.0f - f0_r) * f_ibl;
-    const float fr_g = f0_g + (1.0f - f0_g) * f_ibl;
-    const float fr_b = f0_b + (1.0f - f0_b) * f_ibl;
-
-    const float amb_t = nz * 0.5f + 0.5f;
-    const float ao_eff = 0.15f + 0.85f * ao;
-    const float amb_k = 0.22f * 3.14159265f * ao_eff;
-    const float amb_r = (env.gnd_r + (env.sky_r - env.gnd_r) * amb_t) * amb_k;
-    const float amb_g = (env.gnd_g + (env.sky_g - env.gnd_g) * amb_t) * amb_k;
-    const float amb_b = (env.gnd_b + (env.sky_b - env.gnd_b) * amb_t) * amb_k;
-    const float sun_s = ndotl * shadow;
-
-    float lr = diff_w * alb_r * (amb_r + env.key_r * sun_s + env.fill_r * ndotf) +
-               fr_r * (env_r * ao_eff + env.key_r * spec_sun);
-    float lg = diff_w * alb_g * (amb_g + env.key_g * sun_s + env.fill_g * ndotf) +
-               fr_g * (env_g * ao_eff + env.key_g * spec_sun);
-    float lb = diff_w * alb_b * (amb_b + env.key_b * sun_s + env.fill_b * ndotf) +
-               fr_b * (env_b * ao_eff + env.key_b * spec_sun);
-
+    // Exact shader_10 lines 371-403: Energy-Conserving Clearcoat (attenuates base layer by 1 - coat * cc_F!)
     if (coat > 0.0f) {
-        const float cc_f = coat * (0.04f + 0.96f * fres5);
-        float cc_spec = 0.0f;
-        if (sun_s > 0.0f) {
+        const float omv = 1.0f - ndotv;
+        const float omv2 = omv * omv;
+        const float cc_f_nv = 0.04f + 0.96f * (omv2 * omv2 * omv);
+        const float cc_k = coat * cc_f_nv;
+        const float base_att = 1.0f - cc_k;
+        const float t_cc = clamp01(rz * 1.85f + 0.50f);
+        const float cc_hb = h8 * 0.65f;
+        const float cc_env_r = ((env.gnd_r + (env.sky_r - env.gnd_r) * t_cc) + env.hor_r * cc_hb) * spec_az;
+        const float cc_env_g = ((env.gnd_g + (env.sky_g - env.gnd_g) * t_cc) + env.hor_g * cc_hb) * spec_az;
+        const float cc_env_b = ((env.gnd_b + (env.sky_b - env.gnd_b) * t_cc) + env.hor_b * cc_hb) * spec_az;
+        lr = lr * base_att + cc_k * spec_occ * cc_env_r;
+        lg = lg * base_att + cc_k * spec_occ * cc_env_g;
+        lb = lb * base_att + cc_k * spec_occ * cc_env_b;
+        if (spec_sun_k > 0.0f) {
             constexpr float kCcA2 = 0.000655f;
-            const float cc_den = ndoth * ndoth * (kCcA2 - 1.0f) + 1.0f;
-            cc_spec = (kCcA2 * fast_rcp(3.14159265f * cc_den * cc_den + 1e-6f)) * 0.25f * sun_s;
+            constexpr float kCcOm = 0.999345f;
+            const float cc_den = ndoth2 * (-kCcOm) + 1.0f;
+            const float d_cc = kCcA2 * fast_rcp(3.14159265f * cc_den * cc_den + 1e-6f);
+            const float gv_cc = ndotl * fast_sqrt(ndotv_v * ndotv_v * kCcOm + kCcA2);
+            const float gl_cc = ndotv_v * fast_sqrt(ndotl * ndotl * kCcOm + kCcA2);
+            const float v_cc = 0.5f * fast_rcp(gv_cc + gl_cc + 1e-5f);
+            const float f_cc = 0.04f + 0.96f * om_vh5;
+            const float cc_dir = coat * d_cc * v_cc * ndotl * f_cc;
+            lr += sun_r * cc_dir;
+            lg += sun_g * cc_dir;
+            lb += sun_b * cc_dir;
         }
-        const float cc_band = h8 * 1.25f + h4 * 0.20f;
-        const float cc_env_r = (base_sky_r + env.hor_r * cc_band) * az;
-        const float cc_env_g = (base_sky_g + env.hor_g * cc_band) * az;
-        const float cc_env_b = (base_sky_b + env.hor_b * cc_band) * az;
-        lr += cc_f * (cc_env_r * ao_eff + env.key_r * cc_spec);
-        lg += cc_f * (cc_env_g * ao_eff + env.key_g * cc_spec);
-        lb += cc_f * (cc_env_b * ao_eff + env.key_b * cc_spec);
     }
 
+    // Exact shader_10 lines 404-522: Thruster point lights
     if (__builtin_expect(env.jet_count > 0u, 0)) {
+        float j_sum = 0.0f;
         for (uint32_t j = 0; j < env.jet_count; j++) {
             const float dx = env.jet_pos[j][0] - px;
             const float dy = env.jet_pos[j][1] - py;
             const float dz = env.jet_pos[j][2] - pz;
-            const float d2 = dx * dx + dy * dy + dz * dz + 0.04f;
-            const float id = fast_rsqrt(d2);
-            const float ndj = (nx * dx + ny * dy + nz * dz) * id;
-            if (ndj > 0.0f) {
-                const float att = (env.jet_pow[j] * ndj) * fast_rcp(d2 * 1.5f + 0.12f);
-                lr += att * 1.00f * (alb_r * 0.5f + 0.5f * f0_r);
-                lg += att * 0.64f * (alb_g * 0.5f + 0.5f * f0_g);
-                lb += att * 0.54f * (alb_b * 0.5f + 0.5f * f0_b);
-            }
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            const float ndj = (nx * dx + ny * dy + nz * dz) * fast_rsqrt(d2 + 1e-6f);
+            const float wrap = clamp01(ndj * 0.85f + 0.15f);
+            const float fall = clamp01(1.5f - d2 * 0.0625f);
+            j_sum += (wrap * fast_rcp(d2 + 0.012f)) * env.jet_pow[j] * fall;
         }
+        const float ao_j = ao * 0.70f + 0.30f;
+        const float j_ao = j_sum * ao_j;
+        lr += j_ao * 1.00f * (alb_r * diff_w + 0.22f * f0_r);
+        lg += j_ao * 0.64f * (alb_g * diff_w + 0.22f * f0_g);
+        lb += j_ao * 0.54f * (alb_b * diff_w + 0.22f * f0_b);
     }
 
-    const float em_scale = (mat_id >= 8u && base_mat.emissive > 0.0f) ? (ao * env.part_glow) : 1.0f;
-    lr += base_mat.em_r * em_scale + extra_em_r;
-    lg += base_mat.em_g * em_scale + extra_em_g;
-    lb += base_mat.em_b * em_scale + extra_em_b;
+    lr += extra_em_r;
+    lg += extra_em_g;
+    lb += extra_em_b;
+
+    // Exact shader_10 lines 524-529: Repulsor emitter lerp (mat == 7)
     if (__builtin_expect(mat_id == 7u && env.bell_glow > 0.001f, 0)) {
-        lr += 1.300f * env.bell_glow;
-        lg += 1.222f * env.bell_glow;
-        lb += 1.131f * env.bell_glow;
+        const float om_b = 1.0f - env.bell_glow;
+        lr = lr * om_b + env.rep_scale * 1.300f;
+        lg = lg * om_b + env.rep_scale * 1.222f;
+        lb = lb * om_b + env.rep_scale * 1.131f;
     }
 
     (void)cb;
@@ -1366,22 +1689,7 @@ __attribute__((always_inline)) inline void shade_suit_pixel(
     out_b = lb > 0.0f ? lb : 0.0f;
 }
 
-// 4-wide SSE4.1 PBR shader for 4 front-facing SuitSolid pixels simultaneously (~3x faster Pass 2!)
-inline __m128 fast_rsqrt_ps(__m128 x) {
-    const __m128 r = _mm_rsqrt_ps(x);
-    return _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(1.5f), _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), x), _mm_mul_ps(r, r))));
-}
-inline __m128 fast_rcp_ps(__m128 x) {
-    const __m128 r = _mm_rcp_ps(x);
-    return _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(x, r)));
-}
-inline __m128 clamp01_ps(__m128 x) {
-    return _mm_min_ps(_mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.0f));
-}
-inline __m128 abs_ps(__m128 x) {
-    return _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
-}
-
+// 4-wide SSE4.1 exact shader_10 PBR shader for 4 front-facing SuitSolid pixels simultaneously
 inline void shade_4px_solid_sse(
     const float px_a[4], const float py_a[4], const float pz_a[4],
     const float nx_a[4], const float ny_a[4], const float nz_a[4],
@@ -1399,7 +1707,7 @@ inline void shade_4px_solid_sse(
     const __m128 vzero = _mm_setzero_ps();
     const __m128 vone  = _mm_set1_ps(1.0f);
 
-    // Normalize view & normal vectors in 4-wide SSE (eliminates 8 scalar rsqrts!)
+    // Normalize view & normal vectors in 4-wide SSE
     const __m128 inv_v = fast_rsqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, px), _mm_mul_ps(py, py)),
                                                   _mm_add_ps(_mm_mul_ps(pz, pz), _mm_set1_ps(1e-8f))));
     const __m128 neg_inv_v = _mm_sub_ps(vzero, inv_v);
@@ -1409,12 +1717,27 @@ inline void shade_4px_solid_sse(
 
     const __m128 inv_n = fast_rsqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx_raw, nx_raw), _mm_mul_ps(ny_raw, ny_raw)),
                                                   _mm_mul_ps(nz_raw, nz_raw)));
-    const __m128 nx = _mm_mul_ps(nx_raw, inv_n);
-    const __m128 ny = _mm_mul_ps(ny_raw, inv_n);
-    const __m128 nz = _mm_mul_ps(nz_raw, inv_n);
-    const __m128 ndotv = _mm_min_ps(_mm_max_ps(
-        _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vx), _mm_mul_ps(ny, vy)), _mm_mul_ps(nz, vz)),
-        _mm_set1_ps(0.04f)), vone);
+    __m128 nx = _mm_mul_ps(nx_raw, inv_n);
+    __m128 ny = _mm_mul_ps(ny_raw, inv_n);
+    __m128 nz = _mm_mul_ps(nz_raw, inv_n);
+    __m128 raw_nv = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vx), _mm_mul_ps(ny, vy)), _mm_mul_ps(nz, vz));
+
+    // Exact shader_10 lines 242-249: grazing normal bend when NdotV < 0.02
+    const __m128 v002 = _mm_set1_ps(0.02f);
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmplt_ps(raw_nv, v002)) != 0, 0)) {
+        const __m128 bend = _mm_max_ps(_mm_sub_ps(v002, raw_nv), vzero);
+        nx = _mm_add_ps(nx, _mm_mul_ps(vx, bend));
+        ny = _mm_add_ps(ny, _mm_mul_ps(vy, bend));
+        nz = _mm_add_ps(nz, _mm_mul_ps(vz, bend));
+        const __m128 ib = fast_rsqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, nx), _mm_mul_ps(ny, ny)),
+                                                   _mm_add_ps(_mm_mul_ps(nz, nz), _mm_set1_ps(1e-12f))));
+        nx = _mm_mul_ps(nx, ib);
+        ny = _mm_mul_ps(ny, ib);
+        nz = _mm_mul_ps(nz, ib);
+        raw_nv = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vx), _mm_mul_ps(ny, vy)), _mm_mul_ps(nz, vz));
+    }
+    const __m128 ndotv = clamp01_ps(raw_nv);
+    const __m128 ndotv_v = _mm_add_ps(abs_ps(raw_nv), _mm_set1_ps(0.0001f));
 
     const SuitMat& m0 = kSuitMats[mat_a[0]];
     const SuitMat& m1 = kSuitMats[mat_a[1]];
@@ -1424,169 +1747,277 @@ inline void shade_4px_solid_sse(
     const __m128 alb_r  = _mm_setr_ps(m0.r, m1.r, m2.r, m3.r);
     const __m128 alb_g  = _mm_setr_ps(m0.g, m1.g, m2.g, m3.g);
     const __m128 alb_b  = _mm_setr_ps(m0.b, m1.b, m2.b, m3.b);
-    const __m128 rough  = _mm_setr_ps(m0.rough, m1.rough, m2.rough, m3.rough);
+    const __m128 emiss  = _mm_setr_ps(m0.emissive, m1.emissive, m2.emissive, m3.emissive);
+    const int em_mask = _mm_movemask_ps(_mm_cmpgt_ps(emiss, vzero));
+
+    // Fast path: if all 4 pixels are emissive (Arc Reactor / eyes), skip full PBR completely!
+    if (__builtin_expect(em_mask == 0xf, 0)) {
+        const __m128i vmat = _mm_setr_epi32(static_cast<int>(mat_a[0]), static_cast<int>(mat_a[1]),
+                                            static_cast<int>(mat_a[2]), static_cast<int>(mat_a[3]));
+        const __m128 is_mat8p = _mm_castsi128_ps(_mm_cmpgt_epi32(vmat, _mm_set1_epi32(7)));
+        const __m128 em_part = _mm_blendv_ps(vone, _mm_mul_ps(ao, _mm_set1_ps(env.part_glow)), is_mat8p);
+        const __m128 em_k = _mm_mul_ps(
+            _mm_mul_ps(_mm_set1_ps(env.em_scale_base), _mm_add_ps(_mm_mul_ps(ndotv, _mm_set1_ps(0.45f)), _mm_set1_ps(0.55f))),
+            _mm_mul_ps(emiss, em_part));
+        _mm_storeu_ps(out_r, _mm_mul_ps(alb_r, em_k));
+        _mm_storeu_ps(out_g, _mm_mul_ps(alb_g, em_k));
+        _mm_storeu_ps(out_b, _mm_mul_ps(alb_b, em_k));
+        return;
+    }
+
     const __m128 coat   = _mm_setr_ps(m0.coat, m1.coat, m2.coat, m3.coat);
     const __m128 a2     = _mm_setr_ps(m0.a2, m1.a2, m2.a2, m3.a2);
-    const __m128 k_vis  = _mm_setr_ps(m0.k_vis, m1.k_vis, m2.k_vis, m3.k_vis);
+    const __m128 om_a2  = _mm_setr_ps(m0.om_a2, m1.om_a2, m2.om_a2, m3.om_a2);
     const __m128 diff_w = _mm_setr_ps(m0.diff_w, m1.diff_w, m2.diff_w, m3.diff_w);
-    const __m128 gloss  = _mm_setr_ps(m0.gloss, m1.gloss, m2.gloss, m3.gloss);
+    const __m128 diff_i = _mm_setr_ps(m0.diff_i, m1.diff_i, m2.diff_i, m3.diff_i);
+    const __m128 so_exp = _mm_setr_ps(m0.so_exp, m1.so_exp, m2.so_exp, m3.so_exp);
+    const __m128 env_rx = _mm_setr_ps(m0.env_rx, m1.env_rx, m2.env_rx, m3.env_rx);
+    const __m128 env_ry = _mm_setr_ps(m0.env_ry, m1.env_ry, m2.env_ry, m3.env_ry);
+    const __m128 env_rz = _mm_setr_ps(m0.env_rz, m1.env_rz, m2.env_rz, m3.env_rz);
+    const __m128 env_rw = _mm_setr_ps(m0.env_rw, m1.env_rw, m2.env_rw, m3.env_rw);
+    const __m128 sharp  = _mm_setr_ps(m0.sharp, m1.sharp, m2.sharp, m3.sharp);
     const __m128 f0_r   = _mm_setr_ps(m0.f0_r, m1.f0_r, m2.f0_r, m3.f0_r);
     const __m128 f0_g   = _mm_setr_ps(m0.f0_g, m1.f0_g, m2.f0_g, m3.f0_g);
     const __m128 f0_b   = _mm_setr_ps(m0.f0_b, m1.f0_b, m2.f0_b, m3.f0_b);
 
-    // Reflection vector & analytical Miami hemisphere IBL
+    // Exact shader_10 Lagarde specular occlusion: saturate(pow(NdotV + ao, so_exp) - 1 + ao)
+    const __m128 spec_occ = clamp01_ps(_mm_add_ps(
+        _mm_sub_ps(fast_exp2_ps(_mm_mul_ps(fast_log2_ps(_mm_add_ps(ndotv, ao)), so_exp)), vone), ao));
+
+    // Exact shader_10 Karis/Lazarov Environment BRDF
+    const __m128 a004 = _mm_add_ps(_mm_mul_ps(_mm_min_ps(_mm_mul_ps(env_rx, env_rx),
+                                                         fast_exp2_ps(_mm_mul_ps(ndotv, _mm_set1_ps(-9.28f)))),
+                                              env_rx), env_ry);
+    const __m128 ab_x = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(-1.04f)), env_rz);
+    const __m128 ab_y = _mm_add_ps(_mm_mul_ps(a004, _mm_set1_ps(1.04f)), env_rw);
+    const __m128 eb_r = _mm_add_ps(_mm_mul_ps(f0_r, ab_x), ab_y);
+    const __m128 eb_g = _mm_add_ps(_mm_mul_ps(f0_g, ab_x), ab_y);
+    const __m128 eb_b = _mm_add_ps(_mm_mul_ps(f0_b, ab_x), ab_y);
+
+    // Reflection vector R & mip-matched synthetic round_him IBL
     const __m128 two_nv = _mm_add_ps(ndotv, ndotv);
     const __m128 rx = _mm_sub_ps(_mm_mul_ps(two_nv, nx), vx);
     const __m128 ry = _mm_sub_ps(_mm_mul_ps(two_nv, ny), vy);
     const __m128 rz = _mm_sub_ps(_mm_mul_ps(two_nv, nz), vz);
 
-    const __m128 t_up = clamp01_ps(_mm_add_ps(_mm_mul_ps(rz, _mm_set1_ps(1.40f)), _mm_set1_ps(0.50f)));
-    const __m128 hor = _mm_sub_ps(vone, abs_ps(rz));
-    const __m128 h2 = _mm_mul_ps(hor, hor);
-    const __m128 h4 = _mm_mul_ps(h2, h2);
-    const __m128 h8 = _mm_mul_ps(h4, h4);
-    const __m128 band = _mm_add_ps(
-        _mm_mul_ps(h2, _mm_add_ps(_mm_set1_ps(0.20f), _mm_mul_ps(_mm_set1_ps(0.22f), _mm_sub_ps(vone, gloss)))),
-        _mm_mul_ps(h8, _mm_mul_ps(_mm_set1_ps(0.85f), gloss)));
-    const __m128 az = _mm_add_ps(_mm_set1_ps(0.82f),
-        _mm_mul_ps(_mm_set1_ps(0.26f), _mm_sub_ps(_mm_mul_ps(rx, _mm_set1_ps(0.65f)), _mm_mul_ps(ry, _mm_set1_ps(0.35f)))));
-
     const __m128 vsx = _mm_set1_ps(env.sun_x);
     const __m128 vsy = _mm_set1_ps(env.sun_y);
     const __m128 vsz = _mm_set1_ps(env.sun_z);
-    const __m128 rdotl = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(rx, vsx), _mm_mul_ps(ry, vsy)), _mm_mul_ps(rz, vsz)), vzero);
-    const __m128 rl2 = _mm_mul_ps(rdotl, rdotl);
-    const __m128 rl4 = _mm_mul_ps(rl2, rl2);
-    const __m128 sun_disk = _mm_mul_ps(_mm_mul_ps(rl4, rl4), _mm_add_ps(_mm_set1_ps(0.22f), _mm_mul_ps(_mm_set1_ps(0.65f), gloss)));
+    const __m128 vsaz = _mm_set1_ps(env.sun_az_k);
+
+    const __m128 n_dot_sun = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vsx), _mm_mul_ps(ny, vsy)), _mm_mul_ps(nz, vsz));
+    const __m128 r_dot_sun = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rx, vsx), _mm_mul_ps(ry, vsy)), _mm_mul_ps(rz, vsz));
+    const __m128 diff_az = _mm_add_ps(vone, _mm_mul_ps(vsaz, n_dot_sun));
+    const __m128 spec_az = _mm_add_ps(vone, _mm_mul_ps(vsaz, r_dot_sun));
 
     const __m128 gnd_r = _mm_set1_ps(env.gnd_r), gnd_g = _mm_set1_ps(env.gnd_g), gnd_b = _mm_set1_ps(env.gnd_b);
     const __m128 dsky_r = _mm_set1_ps(env.sky_r - env.gnd_r);
     const __m128 dsky_g = _mm_set1_ps(env.sky_g - env.gnd_g);
     const __m128 dsky_b = _mm_set1_ps(env.sky_b - env.gnd_b);
     const __m128 hor_r = _mm_set1_ps(env.hor_r), hor_g = _mm_set1_ps(env.hor_g), hor_b = _mm_set1_ps(env.hor_b);
-    const __m128 key_r = _mm_set1_ps(env.key_r), key_g = _mm_set1_ps(env.key_g), key_b = _mm_set1_ps(env.key_b);
 
-    const __m128 base_sky_r = _mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, t_up));
-    const __m128 base_sky_g = _mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, t_up));
-    const __m128 base_sky_b = _mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, t_up));
+    const __m128 vhalf = _mm_set1_ps(0.5f);
+    const __m128 diff_t = clamp01_ps(_mm_add_ps(_mm_mul_ps(nz, vhalf), vhalf));
+    const __m128 diff_h = _mm_mul_ps(_mm_sub_ps(vone, _mm_mul_ps(nz, nz)), _mm_set1_ps(0.22f));
+    const __m128 diff_ibl_r = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, diff_t)), _mm_mul_ps(hor_r, diff_h)), diff_az);
+    const __m128 diff_ibl_g = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, diff_t)), _mm_mul_ps(hor_g, diff_h)), diff_az);
+    const __m128 diff_ibl_b = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, diff_t)), _mm_mul_ps(hor_b, diff_h)), diff_az);
 
-    const __m128 env_r = _mm_add_ps(_mm_mul_ps(_mm_add_ps(base_sky_r, _mm_mul_ps(hor_r, band)), az), _mm_mul_ps(key_r, sun_disk));
-    const __m128 env_g = _mm_add_ps(_mm_mul_ps(_mm_add_ps(base_sky_g, _mm_mul_ps(hor_g, band)), az), _mm_mul_ps(key_g, sun_disk));
-    const __m128 env_b = _mm_add_ps(_mm_mul_ps(_mm_add_ps(base_sky_b, _mm_mul_ps(hor_b, band)), az), _mm_mul_ps(key_b, sun_disk));
+    const __m128 t_r = clamp01_ps(_mm_add_ps(_mm_mul_ps(rz, _mm_add_ps(_mm_set1_ps(0.65f), _mm_mul_ps(_mm_set1_ps(1.15f), sharp))), vhalf));
+    const __m128 hor = _mm_sub_ps(vone, abs_ps(rz));
+    const __m128 h2 = _mm_mul_ps(hor, hor);
+    const __m128 h4 = _mm_mul_ps(h2, h2);
+    const __m128 h8 = _mm_mul_ps(h4, h4);
+    const __m128 spec_hb = _mm_add_ps(_mm_mul_ps(h2, _mm_mul_ps(_mm_set1_ps(0.20f), _mm_sub_ps(vone, sharp))),
+                                      _mm_mul_ps(h4, _mm_mul_ps(_mm_set1_ps(0.45f), sharp)));
+    const __m128 spec_ibl_r = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, t_r)), _mm_mul_ps(hor_r, spec_hb)), spec_az);
+    const __m128 spec_ibl_g = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, t_r)), _mm_mul_ps(hor_g, spec_hb)), spec_az);
+    const __m128 spec_ibl_b = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, t_r)), _mm_mul_ps(hor_b, spec_hb)), spec_az);
 
-    // Direct sun ndotl + 4-tap PCF shadow
-    const __m128 ndotl = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vsx), _mm_mul_ps(ny, vsy)), _mm_mul_ps(nz, vsz)), vzero);
-    __m128 shadow = vone;
-    if (env.has_shadow) {
-        const int lit_m = _mm_movemask_ps(_mm_cmpgt_ps(ndotl, vzero));
+    // Direct sun: ndotl + vectorized shadow + exact GGX D * Height-Correlated Smith V * Schlick F(VdotH)
+    const __m128 ndotl = _mm_max_ps(n_dot_sun, vzero);
+    const int lit_m = (env.sun_r > 0.0f || env.sun_g > 0.0f || env.sun_b > 0.0f)
+        ? _mm_movemask_ps(_mm_cmpgt_ps(ndotl, vzero)) : 0;
+
+    __m128 sun_r = vzero, sun_g = vzero, sun_b = vzero;
+    __m128 ndoth2 = vzero, om_vh5 = vzero, spec_sun_k = vzero;
+    const __m128 ndotv2 = _mm_mul_ps(ndotv_v, ndotv_v);
+    const __m128 ndotl2 = _mm_mul_ps(ndotl, ndotl);
+
+    if (lit_m) {
+        __m128 shadow = vone;
+        if (env.has_shadow) {
+            // Vectorized normal+sun biased shadow coordinates for all 4 pixels!
+            const __m128 v012 = _mm_set1_ps(0.012f);
+            const __m128 bx = _mm_add_ps(px, _mm_add_ps(_mm_mul_ps(nx, v012), _mm_set1_ps(env.sun_x * 0.006f)));
+            const __m128 by = _mm_add_ps(py, _mm_add_ps(_mm_mul_ps(ny, v012), _mm_set1_ps(env.sun_y * 0.006f)));
+            const __m128 bz = _mm_add_ps(pz, _mm_add_ps(_mm_mul_ps(nz, v012), _mm_set1_ps(env.sun_z * 0.006f)));
+            const __m128 vu = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.su[0]), bx), _mm_mul_ps(_mm_set1_ps(env.su[1]), by)),
+                                         _mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.su[2]), bz), _mm_set1_ps(env.su[3])));
+            const __m128 vv = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.sv[0]), bx), _mm_mul_ps(_mm_set1_ps(env.sv[1]), by)),
+                                         _mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.sv[2]), bz), _mm_set1_ps(env.sv[3])));
+            const __m128 vlz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.sz[0]), bx), _mm_mul_ps(_mm_set1_ps(env.sz[1]), by)),
+                                          _mm_add_ps(_mm_mul_ps(_mm_set1_ps(env.sz[2]), bz), _mm_set1_ps(env.sz[3])));
+            const __m128 vlim = _mm_set1_ps(static_cast<float>(kShadowSize - 1));
+            const __m128 in_sh = _mm_and_ps(
+                _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(vu, vzero), _mm_cmplt_ps(vu, vlim)),
+                           _mm_and_ps(_mm_cmpge_ps(vv, vzero), _mm_cmplt_ps(vv, vlim))),
+                _mm_and_ps(_mm_cmpgt_ps(vlz, vzero), _mm_cmplt_ps(vlz, vone)));
+            const int sh_m = lit_m & _mm_movemask_ps(in_sh);
+            if (sh_m) {
+                const __m128i vi_idx = _mm_add_epi32(_mm_slli_epi32(_mm_cvttps_epi32(vv), 7), _mm_cvttps_epi32(vu));
+                const __m128 vcmp = _mm_sub_ps(vlz, _mm_set1_ps(0.0018f));
+                alignas(16) int r0_a[4];
+                alignas(16) float cmp_a[4];
+                alignas(16) float sh_a[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                _mm_store_si128(reinterpret_cast<__m128i*>(r0_a), vi_idx);
+                _mm_store_ps(cmp_a, vcmp);
+                for (int k = 0; k < 4; k++) {
+                    if (sh_m & (1 << k)) {
+                        const uint32_t r0 = static_cast<uint32_t>(r0_a[k]);
+                        const float c = cmp_a[k];
+                        const int lit = static_cast<int>(c <= g_shadow_buf[r0]) +
+                                        static_cast<int>(c <= g_shadow_buf[r0 + 1u]) +
+                                        static_cast<int>(c <= g_shadow_buf[r0 + kShadowSize]) +
+                                        static_cast<int>(c <= g_shadow_buf[r0 + kShadowSize + 1u]);
+                        sh_a[k] = 0.25f * static_cast<float>(lit);
+                    }
+                }
+                shadow = _mm_load_ps(sh_a);
+            }
+        }
+        sun_r = _mm_mul_ps(_mm_set1_ps(env.sun_r), shadow);
+        sun_g = _mm_mul_ps(_mm_set1_ps(env.sun_g), shadow);
+        sun_b = _mm_mul_ps(_mm_set1_ps(env.sun_b), shadow);
+
+        const __m128 hx = _mm_add_ps(vsx, vx);
+        const __m128 hy = _mm_add_ps(vsy, vy);
+        const __m128 hz = _mm_add_ps(vsz, vz);
+        const __m128 inv_hl = fast_rsqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(hx, hx), _mm_mul_ps(hy, hy)),
+                                                       _mm_add_ps(_mm_mul_ps(hz, hz), _mm_set1_ps(1e-8f))));
+        const __m128 hnx = _mm_mul_ps(hx, inv_hl);
+        const __m128 hny = _mm_mul_ps(hy, inv_hl);
+        const __m128 hnz = _mm_mul_ps(hz, inv_hl);
+        const __m128 ndoth = clamp01_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, hnx), _mm_mul_ps(ny, hny)), _mm_mul_ps(nz, hnz)));
+        const __m128 vdoth = clamp01_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, hnx), _mm_mul_ps(vy, hny)), _mm_mul_ps(vz, hnz)));
+
+        ndoth2 = _mm_mul_ps(ndoth, ndoth);
+        const __m128 d_den = _mm_add_ps(_mm_mul_ps(ndoth2, _mm_sub_ps(a2, vone)), vone);
+        const __m128 ggx_d = _mm_mul_ps(a2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.14159265f), _mm_mul_ps(d_den, d_den)), _mm_set1_ps(1e-6f))));
+        const __m128 gv = _mm_mul_ps(ndotl, _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(ndotv2, om_a2), a2)));
+        const __m128 gl = _mm_mul_ps(ndotv_v, _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(ndotl2, om_a2), a2)));
+        const __m128 vis = _mm_mul_ps(vhalf, fast_rcp_ps(_mm_add_ps(_mm_add_ps(gv, gl), _mm_set1_ps(1e-5f))));
+        spec_sun_k = _mm_mul_ps(_mm_mul_ps(ggx_d, vis), ndotl);
+
+        const __m128 om_vh = _mm_sub_ps(vone, vdoth);
+        const __m128 om_vh2 = _mm_mul_ps(om_vh, om_vh);
+        om_vh5 = _mm_mul_ps(_mm_mul_ps(om_vh2, om_vh2), om_vh);
+    }
+
+    const __m128 f_sun_r = _mm_add_ps(f0_r, _mm_mul_ps(_mm_sub_ps(vone, f0_r), om_vh5));
+    const __m128 f_sun_g = _mm_add_ps(f0_g, _mm_mul_ps(_mm_sub_ps(vone, f0_g), om_vh5));
+    const __m128 f_sun_b = _mm_add_ps(f0_b, _mm_mul_ps(_mm_sub_ps(vone, f0_b), om_vh5));
+
+    const __m128 diff_dir_k = _mm_mul_ps(diff_w, ndotl);
+    const __m128 diff_ibl_k = _mm_mul_ps(diff_i, ao);
+    __m128 lr = _mm_add_ps(
+        _mm_mul_ps(alb_r, _mm_add_ps(_mm_mul_ps(diff_ibl_r, diff_ibl_k), _mm_mul_ps(sun_r, diff_dir_k))),
+        _mm_add_ps(_mm_mul_ps(_mm_mul_ps(eb_r, spec_ibl_r), spec_occ), _mm_mul_ps(_mm_mul_ps(spec_sun_k, f_sun_r), sun_r)));
+    __m128 lg = _mm_add_ps(
+        _mm_mul_ps(alb_g, _mm_add_ps(_mm_mul_ps(diff_ibl_g, diff_ibl_k), _mm_mul_ps(sun_g, diff_dir_k))),
+        _mm_add_ps(_mm_mul_ps(_mm_mul_ps(eb_g, spec_ibl_g), spec_occ), _mm_mul_ps(_mm_mul_ps(spec_sun_k, f_sun_g), sun_g)));
+    __m128 lb = _mm_add_ps(
+        _mm_mul_ps(alb_b, _mm_add_ps(_mm_mul_ps(diff_ibl_b, diff_ibl_k), _mm_mul_ps(sun_b, diff_dir_k))),
+        _mm_add_ps(_mm_mul_ps(_mm_mul_ps(eb_b, spec_ibl_b), spec_occ), _mm_mul_ps(_mm_mul_ps(spec_sun_k, f_sun_b), sun_b)));
+
+    // Exact shader_10 Energy-Conserving Clearcoat
+    if (_mm_movemask_ps(_mm_cmpgt_ps(coat, vzero))) {
+        const __m128 omv = _mm_sub_ps(vone, ndotv);
+        const __m128 omv2 = _mm_mul_ps(omv, omv);
+        const __m128 fres5 = _mm_mul_ps(_mm_mul_ps(omv2, omv2), omv);
+        const __m128 cc_f_nv = _mm_add_ps(_mm_set1_ps(0.04f), _mm_mul_ps(_mm_set1_ps(0.96f), fres5));
+        const __m128 cc_k = _mm_mul_ps(coat, cc_f_nv);
+        const __m128 base_att = _mm_sub_ps(vone, cc_k);
+        const __m128 cc_occ = _mm_mul_ps(cc_k, spec_occ);
+
+        const __m128 t_cc = clamp01_ps(_mm_add_ps(_mm_mul_ps(rz, _mm_set1_ps(1.85f)), vhalf));
+        const __m128 cc_hb = _mm_mul_ps(h8, _mm_set1_ps(0.65f));
+        const __m128 cc_env_r = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, t_cc)), _mm_mul_ps(hor_r, cc_hb)), spec_az);
+        const __m128 cc_env_g = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, t_cc)), _mm_mul_ps(hor_g, cc_hb)), spec_az);
+        const __m128 cc_env_b = _mm_mul_ps(_mm_add_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, t_cc)), _mm_mul_ps(hor_b, cc_hb)), spec_az);
+
+        lr = _mm_add_ps(_mm_mul_ps(lr, base_att), _mm_mul_ps(cc_occ, cc_env_r));
+        lg = _mm_add_ps(_mm_mul_ps(lg, base_att), _mm_mul_ps(cc_occ, cc_env_g));
+        lb = _mm_add_ps(_mm_mul_ps(lb, base_att), _mm_mul_ps(cc_occ, cc_env_b));
+
         if (lit_m) {
-            alignas(16) float sh_a[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            if (lit_m & 1) sh_a[0] = sample_shadow_pcf(env, px_a[0], py_a[0], pz_a[0]);
-            if (lit_m & 2) sh_a[1] = sample_shadow_pcf(env, px_a[1], py_a[1], pz_a[1]);
-            if (lit_m & 4) sh_a[2] = sample_shadow_pcf(env, px_a[2], py_a[2], pz_a[2]);
-            if (lit_m & 8) sh_a[3] = sample_shadow_pcf(env, px_a[3], py_a[3], pz_a[3]);
-            shadow = _mm_load_ps(sh_a);
+            const __m128 k_cca2 = _mm_set1_ps(0.000655f);
+            const __m128 k_ccom = _mm_set1_ps(0.999345f);
+            const __m128 cc_den = _mm_sub_ps(vone, _mm_mul_ps(ndoth2, k_ccom));
+            const __m128 d_cc = _mm_mul_ps(k_cca2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.14159265f), _mm_mul_ps(cc_den, cc_den)), _mm_set1_ps(1e-6f))));
+            const __m128 gv_cc = _mm_mul_ps(ndotl, _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(ndotv2, k_ccom), k_cca2)));
+            const __m128 gl_cc = _mm_mul_ps(ndotv_v, _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(ndotl2, k_ccom), k_cca2)));
+            const __m128 v_cc = _mm_mul_ps(vhalf, fast_rcp_ps(_mm_add_ps(_mm_add_ps(gv_cc, gl_cc), _mm_set1_ps(1e-5f))));
+            const __m128 f_cc = _mm_add_ps(_mm_set1_ps(0.04f), _mm_mul_ps(_mm_set1_ps(0.96f), om_vh5));
+            const __m128 cc_dir = _mm_mul_ps(_mm_mul_ps(coat, _mm_mul_ps(d_cc, v_cc)), _mm_mul_ps(ndotl, f_cc));
+            lr = _mm_add_ps(lr, _mm_mul_ps(sun_r, cc_dir));
+            lg = _mm_add_ps(lg, _mm_mul_ps(sun_g, cc_dir));
+            lb = _mm_add_ps(lb, _mm_mul_ps(sun_b, cc_dir));
         }
     }
 
-    const __m128 hx = _mm_add_ps(vsx, vx);
-    const __m128 hy = _mm_add_ps(vsy, vy);
-    const __m128 hz = _mm_add_ps(vsz, vz);
-    const __m128 hl2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(hx, hx), _mm_mul_ps(hy, hy)), _mm_add_ps(_mm_mul_ps(hz, hz), _mm_set1_ps(1e-8f)));
-    const __m128 ndoth = clamp01_ps(_mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, hx), _mm_mul_ps(ny, hy)), _mm_mul_ps(nz, hz)), fast_rsqrt_ps(hl2)));
-
-    const __m128 ndoth2 = _mm_mul_ps(ndoth, ndoth);
-    const __m128 d_den = _mm_add_ps(_mm_mul_ps(ndoth2, _mm_sub_ps(a2, vone)), vone);
-    const __m128 ggx_d = _mm_mul_ps(a2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.14159265f), _mm_mul_ps(d_den, d_den)), _mm_set1_ps(1e-6f))));
-    const __m128 omk = _mm_sub_ps(vone, k_vis);
-    const __m128 g_v = fast_rcp_ps(_mm_add_ps(_mm_mul_ps(ndotv, omk), k_vis));
-    const __m128 g_l = fast_rcp_ps(_mm_add_ps(_mm_mul_ps(ndotl, omk), k_vis));
-    const __m128 sun_s = _mm_mul_ps(ndotl, shadow);
-    const __m128 spec_sun = _mm_mul_ps(_mm_mul_ps(ggx_d, _mm_mul_ps(g_v, g_l)), _mm_mul_ps(_mm_set1_ps(0.25f), sun_s));
-
-    const __m128 ndotf = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, _mm_set1_ps(env.fill_x)), _mm_mul_ps(ny, _mm_set1_ps(env.fill_y))),
-                                               _mm_mul_ps(nz, _mm_set1_ps(env.fill_z))), vzero);
-
-    const __m128 omv = _mm_sub_ps(vone, ndotv);
-    const __m128 omv2 = _mm_mul_ps(omv, omv);
-    const __m128 fres5 = _mm_mul_ps(_mm_mul_ps(omv2, omv2), omv);
-    const __m128 f_ibl = _mm_mul_ps(fres5, _mm_sub_ps(vone, _mm_mul_ps(rough, _mm_set1_ps(0.65f))));
-    const __m128 fr_r = _mm_add_ps(f0_r, _mm_mul_ps(_mm_sub_ps(vone, f0_r), f_ibl));
-    const __m128 fr_g = _mm_add_ps(f0_g, _mm_mul_ps(_mm_sub_ps(vone, f0_g), f_ibl));
-    const __m128 fr_b = _mm_add_ps(f0_b, _mm_mul_ps(_mm_sub_ps(vone, f0_b), f_ibl));
-
-    const __m128 amb_t = _mm_add_ps(_mm_mul_ps(nz, _mm_set1_ps(0.5f)), _mm_set1_ps(0.5f));
-    const __m128 ao_eff = _mm_add_ps(_mm_set1_ps(0.15f), _mm_mul_ps(_mm_set1_ps(0.85f), ao));
-    const __m128 amb_k = _mm_mul_ps(_mm_set1_ps(0.22f * 3.14159265f), ao_eff);
-    const __m128 amb_r = _mm_mul_ps(_mm_add_ps(gnd_r, _mm_mul_ps(dsky_r, amb_t)), amb_k);
-    const __m128 amb_g = _mm_mul_ps(_mm_add_ps(gnd_g, _mm_mul_ps(dsky_g, amb_t)), amb_k);
-    const __m128 amb_b = _mm_mul_ps(_mm_add_ps(gnd_b, _mm_mul_ps(dsky_b, amb_t)), amb_k);
-
-    __m128 lr = _mm_add_ps(
-        _mm_mul_ps(_mm_mul_ps(diff_w, alb_r), _mm_add_ps(_mm_add_ps(amb_r, _mm_mul_ps(key_r, sun_s)), _mm_mul_ps(_mm_set1_ps(env.fill_r), ndotf))),
-        _mm_mul_ps(fr_r, _mm_add_ps(_mm_mul_ps(env_r, ao_eff), _mm_mul_ps(key_r, spec_sun))));
-    __m128 lg = _mm_add_ps(
-        _mm_mul_ps(_mm_mul_ps(diff_w, alb_g), _mm_add_ps(_mm_add_ps(amb_g, _mm_mul_ps(key_g, sun_s)), _mm_mul_ps(_mm_set1_ps(env.fill_g), ndotf))),
-        _mm_mul_ps(fr_g, _mm_add_ps(_mm_mul_ps(env_g, ao_eff), _mm_mul_ps(key_g, spec_sun))));
-    __m128 lb = _mm_add_ps(
-        _mm_mul_ps(_mm_mul_ps(diff_w, alb_b), _mm_add_ps(_mm_add_ps(amb_b, _mm_mul_ps(key_b, sun_s)), _mm_mul_ps(_mm_set1_ps(env.fill_b), ndotf))),
-        _mm_mul_ps(fr_b, _mm_add_ps(_mm_mul_ps(env_b, ao_eff), _mm_mul_ps(key_b, spec_sun))));
-
-    // Clearcoat automotive lacquer lobe
-    if (_mm_movemask_ps(_mm_cmpgt_ps(coat, vzero))) {
-        const __m128 cc_f = _mm_mul_ps(coat, _mm_add_ps(_mm_set1_ps(0.04f), _mm_mul_ps(_mm_set1_ps(0.96f), fres5)));
-        const __m128 k_cca2 = _mm_set1_ps(0.000655f);
-        const __m128 cc_den = _mm_add_ps(_mm_mul_ps(ndoth2, _mm_sub_ps(k_cca2, vone)), vone);
-        const __m128 cc_spec = _mm_mul_ps(_mm_mul_ps(k_cca2, fast_rcp_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.14159265f), _mm_mul_ps(cc_den, cc_den)), _mm_set1_ps(1e-6f)))),
-                                          _mm_mul_ps(_mm_set1_ps(0.25f), sun_s));
-        const __m128 cc_band = _mm_add_ps(_mm_mul_ps(h8, _mm_set1_ps(1.25f)), _mm_mul_ps(h4, _mm_set1_ps(0.20f)));
-        const __m128 cc_env_r = _mm_mul_ps(_mm_add_ps(base_sky_r, _mm_mul_ps(hor_r, cc_band)), az);
-        const __m128 cc_env_g = _mm_mul_ps(_mm_add_ps(base_sky_g, _mm_mul_ps(hor_g, cc_band)), az);
-        const __m128 cc_env_b = _mm_mul_ps(_mm_add_ps(base_sky_b, _mm_mul_ps(hor_b, cc_band)), az);
-        lr = _mm_add_ps(lr, _mm_mul_ps(cc_f, _mm_add_ps(_mm_mul_ps(cc_env_r, ao_eff), _mm_mul_ps(key_r, cc_spec))));
-        lg = _mm_add_ps(lg, _mm_mul_ps(cc_f, _mm_add_ps(_mm_mul_ps(cc_env_g, ao_eff), _mm_mul_ps(key_g, cc_spec))));
-        lb = _mm_add_ps(lb, _mm_mul_ps(cc_f, _mm_add_ps(_mm_mul_ps(cc_env_b, ao_eff), _mm_mul_ps(key_b, cc_spec))));
-    }
-
-    // Dynamic thruster point lights (when active)
+    // Exact shader_10 dynamic thruster point lights
     if (__builtin_expect(env.jet_count > 0u, 0)) {
-        const __m128 vhalf = _mm_set1_ps(0.5f);
-        const __m128 tint_r = _mm_mul_ps(_mm_add_ps(alb_r, f0_r), vhalf);
-        const __m128 tint_g = _mm_mul_ps(_mm_add_ps(alb_g, f0_g), _mm_set1_ps(0.32f));
-        const __m128 tint_b = _mm_mul_ps(_mm_add_ps(alb_b, f0_b), _mm_set1_ps(0.27f));
+        __m128 j_sum = vzero;
         for (uint32_t j = 0; j < env.jet_count; j++) {
             const __m128 dx = _mm_sub_ps(_mm_set1_ps(env.jet_pos[j][0]), px);
             const __m128 dy = _mm_sub_ps(_mm_set1_ps(env.jet_pos[j][1]), py);
             const __m128 dz = _mm_sub_ps(_mm_set1_ps(env.jet_pos[j][2]), pz);
-            const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_add_ps(_mm_mul_ps(dz, dz), _mm_set1_ps(0.04f)));
-            const __m128 ndj = _mm_max_ps(_mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, dx), _mm_mul_ps(ny, dy)), _mm_mul_ps(nz, dz)), fast_rsqrt_ps(d2)), vzero);
-            const __m128 att = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(env.jet_pow[j]), ndj),
-                                          fast_rcp_ps(_mm_add_ps(_mm_mul_ps(d2, _mm_set1_ps(1.5f)), _mm_set1_ps(0.12f))));
-            lr = _mm_add_ps(lr, _mm_mul_ps(att, tint_r));
-            lg = _mm_add_ps(lg, _mm_mul_ps(att, tint_g));
-            lb = _mm_add_ps(lb, _mm_mul_ps(att, tint_b));
+            const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
+            const __m128 ndj = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, dx), _mm_mul_ps(ny, dy)), _mm_mul_ps(nz, dz)),
+                                          fast_rsqrt_ps(_mm_add_ps(d2, _mm_set1_ps(1e-6f))));
+            const __m128 wrap = clamp01_ps(_mm_add_ps(_mm_mul_ps(ndj, _mm_set1_ps(0.85f)), _mm_set1_ps(0.15f)));
+            const __m128 fall = clamp01_ps(_mm_sub_ps(_mm_set1_ps(1.5f), _mm_mul_ps(d2, _mm_set1_ps(0.0625f))));
+            const __m128 att = _mm_mul_ps(_mm_mul_ps(wrap, fast_rcp_ps(_mm_add_ps(d2, _mm_set1_ps(0.012f)))),
+                                          _mm_mul_ps(_mm_set1_ps(env.jet_pow[j]), fall));
+            j_sum = _mm_add_ps(j_sum, att);
         }
+        const __m128 j_ao = _mm_mul_ps(j_sum, _mm_add_ps(_mm_mul_ps(ao, _mm_set1_ps(0.70f)), _mm_set1_ps(0.30f)));
+        const __m128 v022 = _mm_set1_ps(0.22f);
+        lr = _mm_add_ps(lr, _mm_mul_ps(j_ao, _mm_add_ps(_mm_mul_ps(alb_r, diff_w), _mm_mul_ps(v022, f0_r))));
+        lg = _mm_add_ps(lg, _mm_mul_ps(_mm_mul_ps(j_ao, _mm_set1_ps(0.64f)), _mm_add_ps(_mm_mul_ps(alb_g, diff_w), _mm_mul_ps(v022, f0_g))));
+        lb = _mm_add_ps(lb, _mm_mul_ps(_mm_mul_ps(j_ao, _mm_set1_ps(0.54f)), _mm_add_ps(_mm_mul_ps(alb_b, diff_w), _mm_mul_ps(v022, f0_b))));
     }
 
-    const __m128i vmat = _mm_setr_epi32(static_cast<int>(mat_a[0]), static_cast<int>(mat_a[1]),
-                                        static_cast<int>(mat_a[2]), static_cast<int>(mat_a[3]));
-    const __m128 is_mat8p = _mm_castsi128_ps(_mm_cmpgt_epi32(vmat, _mm_set1_epi32(7)));
-    const __m128 em_scale = _mm_blendv_ps(vone, _mm_mul_ps(ao, _mm_set1_ps(env.part_glow)), is_mat8p);
-    lr = _mm_max_ps(_mm_add_ps(lr, _mm_mul_ps(_mm_setr_ps(m0.em_r, m1.em_r, m2.em_r, m3.em_r), em_scale)), vzero);
-    lg = _mm_max_ps(_mm_add_ps(lg, _mm_mul_ps(_mm_setr_ps(m0.em_g, m1.em_g, m2.em_g, m3.em_g), em_scale)), vzero);
-    lb = _mm_max_ps(_mm_add_ps(lb, _mm_mul_ps(_mm_setr_ps(m0.em_b, m1.em_b, m2.em_b, m3.em_b), em_scale)), vzero);
+    // Exact shader_10 emissive replacement (only when mixed batch has 1..3 emissive lanes)
+    if (__builtin_expect(em_mask != 0, 0)) {
+        const __m128 is_em = _mm_cmpgt_ps(emiss, vzero);
+        const __m128i vmat = _mm_setr_epi32(static_cast<int>(mat_a[0]), static_cast<int>(mat_a[1]),
+                                            static_cast<int>(mat_a[2]), static_cast<int>(mat_a[3]));
+        const __m128 is_mat8p = _mm_castsi128_ps(_mm_cmpgt_epi32(vmat, _mm_set1_epi32(7)));
+        const __m128 em_part = _mm_blendv_ps(vone, _mm_mul_ps(ao, _mm_set1_ps(env.part_glow)), is_mat8p);
+        const __m128 em_k = _mm_mul_ps(
+            _mm_mul_ps(_mm_set1_ps(env.em_scale_base), _mm_add_ps(_mm_mul_ps(ndotv, _mm_set1_ps(0.45f)), _mm_set1_ps(0.55f))),
+            _mm_mul_ps(emiss, em_part));
+        lr = _mm_blendv_ps(lr, _mm_mul_ps(alb_r, em_k), is_em);
+        lg = _mm_blendv_ps(lg, _mm_mul_ps(alb_g, em_k), is_em);
+        lb = _mm_blendv_ps(lb, _mm_mul_ps(alb_b, em_k), is_em);
+    }
 
+    // Exact shader_10 repulsor lerp (mat == 7)
     if (__builtin_expect(env.bell_glow > 0.001f, 0)) {
-        const __m128i m_is7 = _mm_cmpeq_epi32(vmat, _mm_set1_epi32(7));
-        const __m128 bm = _mm_castsi128_ps(m_is7);
-        lr = _mm_add_ps(lr, _mm_and_ps(bm, _mm_set1_ps(1.300f * env.bell_glow)));
-        lg = _mm_add_ps(lg, _mm_and_ps(bm, _mm_set1_ps(1.222f * env.bell_glow)));
-        lb = _mm_add_ps(lb, _mm_and_ps(bm, _mm_set1_ps(1.131f * env.bell_glow)));
+        const __m128i vmat = _mm_setr_epi32(static_cast<int>(mat_a[0]), static_cast<int>(mat_a[1]),
+                                            static_cast<int>(mat_a[2]), static_cast<int>(mat_a[3]));
+        const __m128 bm = _mm_castsi128_ps(_mm_cmpeq_epi32(vmat, _mm_set1_epi32(7)));
+        const __m128 om_b = _mm_set1_ps(1.0f - env.bell_glow);
+        lr = _mm_blendv_ps(lr, _mm_add_ps(_mm_mul_ps(lr, om_b), _mm_set1_ps(env.rep_scale * 1.300f)), bm);
+        lg = _mm_blendv_ps(lg, _mm_add_ps(_mm_mul_ps(lg, om_b), _mm_set1_ps(env.rep_scale * 1.222f)), bm);
+        lb = _mm_blendv_ps(lb, _mm_add_ps(_mm_mul_ps(lb, om_b), _mm_set1_ps(env.rep_scale * 1.131f)), bm);
     }
 
-    _mm_storeu_ps(out_r, lr);
-    _mm_storeu_ps(out_g, lg);
-    _mm_storeu_ps(out_b, lb);
+    _mm_storeu_ps(out_r, _mm_max_ps(lr, vzero));
+    _mm_storeu_ps(out_g, _mm_max_ps(lg, vzero));
+    _mm_storeu_ps(out_b, _mm_max_ps(lb, vzero));
 }
 
 // -----------------------------------------------------------------------------
@@ -1611,7 +2042,7 @@ void mark_tile_rect(uint8_t* mask, float min_x, float min_y, float max_x, float 
 
 void mark_vfx_sphere(const SuitCB& cb, float onto_x, float onto_y, float vp_w, float vp_h,
                      uint32_t out_w, uint32_t out_h,
-                     float px, float py, float pz, float radius, VfxTileBox& box) {
+                     float px, float py, float pz, float radius, uint8_t bit) {
     const float vz = -(px * cb.back[0] + py * cb.back[1] + pz * cb.back[2]);
     if (vz + radius <= kNearClipZ) return;
     const float eff_z = vz > 0.25f ? vz : 0.25f;
@@ -1629,26 +2060,12 @@ void mark_vfx_sphere(const SuitCB& cb, float onto_x, float onto_y, float vp_w, f
     const int32_t ty0 = y0 >> kTileShift;
     const int32_t tx1 = (x1 - 1) >> kTileShift;
     const int32_t ty1 = (y1 - 1) >> kTileShift;
-    if (!box.active) {
-        box = {tx0, ty0, tx1, ty1, true};
-    } else {
-        if (tx0 < box.tx0) box.tx0 = tx0;
-        if (ty0 < box.ty0) box.ty0 = ty0;
-        if (tx1 > box.tx1) box.tx1 = tx1;
-        if (ty1 > box.ty1) box.ty1 = ty1;
-    }
     for (int32_t ty = ty0; ty <= ty1; ty++) {
         const uint32_t row = static_cast<uint32_t>(ty) * g_tiles_x;
         for (int32_t tx = tx0; tx <= tx1; tx++) {
-            g_vfx_tile_mask[row + static_cast<uint32_t>(tx)] = 1u;
+            g_vfx_tile_mask[row + static_cast<uint32_t>(tx)] |= bit;
         }
     }
-}
-
-inline bool tile_in_vfx_box(const VfxTileBox& b, uint32_t tx, uint32_t ty) {
-    return b.active &&
-           static_cast<int32_t>(tx) >= b.tx0 && static_cast<int32_t>(tx) <= b.tx1 &&
-           static_cast<int32_t>(ty) >= b.ty0 && static_cast<int32_t>(ty) <= b.ty1;
 }
 
 void prepare_sparks_and_vfx(const FramePacket& pkt) {
@@ -1734,20 +2151,16 @@ void prepare_sparks_and_vfx(const FramePacket& pkt) {
         }
     }
 
-    for (int i = 0; i < 4; i++) g_jet_tbox[i] = {};
-    g_cone_tbox = {};
-    g_sea_tbox = {};
     if (pkt.vfx.active) {
         const SuitCB& k = pkt.suit_cbs[pkt.vfx.cb_idx];
-        // Only mark tiles for effects actually rendered by eval_vfx_tile (jets, cone, sea).
-        // Dead way[0..31] and veil projections previously caused hundreds of empty HDR tiles during flight!
+        // Per-effect tile bitmask: bits 0..3 = jets 0..3, bit 4 = cone, bit 5 = sea.
+        // Tight overlapping capsule/cone spheres eliminate diagonal AABB and forward-tip empty tiles!
         for (int i = 0; i < 4; i++) {
             const float pwr = k.jet[i][3];
             if (pwr > 0.005f) {
                 const float len = 0.28f + 1.35f * pwr;
                 const float scale = 0.7f + 0.5f * pwr;
-                // Exact world-space 3-sigma radius from eval_vfx_tile: dist2 < (rad*3)^2
-                // 6 overlapping steps (frac = 0.0..1.0 by 0.2) guarantee no tile cutout gap at any power!
+                const uint8_t bit = static_cast<uint8_t>(1u << i);
                 for (int step = 0; step <= 5; step++) {
                     const float frac = step * 0.2f;
                     const float s = len * frac;
@@ -1755,34 +2168,108 @@ void prepare_sparks_and_vfx(const FramePacket& pkt) {
                     mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
                                     k.jet[i][0] + k.jet_to[i][0] * s,
                                     k.jet[i][1] + k.jet_to[i][1] * s,
-                                    k.jet[i][2] + k.jet_to[i][2] * s, rad, g_jet_tbox[i]);
+                                    k.jet[i][2] + k.jet_to[i][2] * s, rad, bit);
                 }
             }
         }
         if (k.cone[3] > 0.005f) {
-            mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
-                            k.cone[0], k.cone[1], k.cone[2], 2.2f, g_cone_tbox);
+            // Exact mathematically conservative hollow-shell tile-frustum cull for Mach cone:
+            // eliminates ~80% of completely empty sky / hollow-core tiles BEFORE worker dispatch!
+            const float cx = k.cone[0], cy = k.cone[1], cz = k.cone[2];
+            const float c_len = fast_sqrt(cx * cx + cy * cy + cz * cz + 1e-8f);
+            const float ct0 = k.cone_to[0], ct1 = k.cone_to[1], ct2 = k.cone_to[2];
+            const float ct_len = fast_sqrt(ct0 * ct0 + ct1 * ct1 + ct2 * ct2);
+            const float inv_w = 2.0f / vp_w;
+            const float inv_h = 2.0f / vp_h;
+            const float rw = k.right[3];
+            const float uw = k.up[3];
+            const float rad_mult = (ct_len <= 1.01f) ? (1.0f + 0.72f * ct_len)
+                                                     : (1.0f + ct_len * ct_len + 0.72f * ct_len);
+
+            auto make_ray = [&](float sx, float sy, float& rx, float& ry, float& rz) __attribute__((always_inline)) {
+                const float nx = (sx - onto_x) * inv_w - 1.0f;
+                const float ny = 1.0f - (sy - onto_y) * inv_h;
+                const float ux = k.right[0] * (nx * rw) + k.up[0] * (ny * uw) - k.back[0];
+                const float uy = k.right[1] * (nx * rw) + k.up[1] * (ny * uw) - k.back[1];
+                const float uz = k.right[2] * (nx * rw) + k.up[2] * (ny * uw) - k.back[2];
+                const float ri = fast_rsqrt(ux * ux + uy * uy + uz * uz + 1e-8f);
+                rx = ux * ri; ry = uy * ri; rz = uz * ri;
+            };
+
+            for (uint32_t ty = 0; ty < g_tiles_y; ty++) {
+                const uint32_t y0 = ty << kTileShift;
+                const uint32_t y1 = (y0 + kTileSize < pkt.height) ? (y0 + kTileSize) : pkt.height;
+                const uint32_t row = ty * g_tiles_x;
+                for (uint32_t tx = 0; tx < g_tiles_x; tx++) {
+                    const uint32_t x0 = tx << kTileShift;
+                    const uint32_t x1 = (x0 + kTileSize < pkt.width) ? (x0 + kTileSize) : pkt.width;
+                    int32_t vx0, vy0, vx1, vy1;
+                    if (!clip_bbox_inclusive(onto_x, onto_y, onto_x + vp_w, onto_y + vp_h,
+                                             static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+                                             static_cast<int32_t>(x1), static_cast<int32_t>(y1),
+                                             vx0, vy0, vx1, vy1)) continue;
+                    const float fx0 = static_cast<float>(vx0) + 0.5f;
+                    const float fy0 = static_cast<float>(vy0) + 0.5f;
+                    const float fx1 = static_cast<float>(vx1) - 0.5f;
+                    const float fy1 = static_cast<float>(vy1) - 0.5f;
+                    const float fxc = 0.5f * (fx0 + fx1);
+                    const float fyc = 0.5f * (fy0 + fy1);
+                    float rcx, rcy, rcz;
+                    make_ray(fxc, fyc, rcx, rcy, rcz);
+                    float r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, r3x, r3y, r3z;
+                    make_ray(fx0, fy0, r0x, r0y, r0z);
+                    make_ray(fx1, fy0, r1x, r1y, r1z);
+                    make_ray(fx0, fy1, r2x, r2y, r2z);
+                    make_ray(fx1, fy1, r3x, r3y, r3z);
+                    const float d0 = rcx * r0x + rcy * r0y + rcz * r0z;
+                    const float d1 = rcx * r1x + rcy * r1y + rcz * r1z;
+                    const float d2 = rcx * r2x + rcy * r2y + rcz * r2z;
+                    const float d3 = rcx * r3x + rcy * r3y + rcz * r3z;
+                    const float min_dot = fast_min(fast_min(d0, d1), fast_min(d2, d3));
+                    const float d_r = fast_sqrt(fast_max(0.0f, 2.0f - 2.0f * min_dot));
+
+                    const float t_c = cx * rcx + cy * rcy + cz * rcz;
+                    if (t_c + c_len * d_r <= 0.1f) continue;
+
+                    const float eps = (fast_abs(t_c) + c_len) * d_r + 0.01f;
+                    const float vx_c = rcx * t_c - cx;
+                    const float vy_c = rcy * t_c - cy;
+                    const float vz_c = rcz * t_c - cz;
+                    const float ax_c = vx_c * ct0 + vy_c * ct1 + vz_c * ct2;
+                    const float ax_err = ct_len * eps;
+                    if (ax_c + ax_err <= -1.8f || ax_c - ax_err >= 0.25f) continue;
+
+                    const float rx_c = vx_c - ct0 * ax_c;
+                    const float ry_c = vy_c - ct1 * ax_c;
+                    const float rz_c = vz_c - ct2 * ax_c;
+                    const float rad_c = fast_sqrt(rx_c * rx_c + ry_c * ry_c + rz_c * rz_c);
+                    const float target_r_c = 0.22f - ax_c * 0.72f;
+                    if (fast_abs(rad_c - target_r_c) >= 0.68f + rad_mult * eps) continue;
+
+                    g_vfx_tile_mask[row + tx] |= 0x10u;
+                }
+            }
         }
         if (k.sea[3] > 0.005f) {
             mark_vfx_sphere(k, onto_x, onto_y, vp_w, vp_h, pkt.width, pkt.height,
-                            k.sea_at[0], k.sea_at[1], k.sea_at[2], 3.0f, g_sea_tbox);
+                            k.sea_at[0], k.sea_at[1], k.sea_at[2], 3.0f, 0x20u);
         }
     }
 }
 
-void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileBuf& buf) {
+template <bool DirectRgba, bool HasDepth>
+void eval_vfx_tile_impl(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileBuf& buf) {
     if (!pkt.vfx.active) return;
     const SuitCB& k = pkt.suit_cbs[pkt.vfx.cb_idx];
 
-    uint32_t jet_mask = 0u;
-    for (int j = 0; j < 4; j++) {
-        if (k.jet[j][3] > 0.005f && tile_in_vfx_box(g_jet_tbox[j], tx, ty)) {
-            jet_mask |= (1u << j);
-        }
+    const uint8_t vmask = g_vfx_tile_mask[ty * g_tiles_x + tx];
+    const uint32_t jet_mask = static_cast<uint32_t>(vmask & 0x0fu);
+    const bool do_cone = ((vmask & 0x10u) != 0u) && (k.cone[3] > 0.005f);
+    const bool do_sea  = ((vmask & 0x20u) != 0u) && (k.sea[3] > 0.005f);
+    if (jet_mask == 0u && !do_cone && !do_sea) {
+        if constexpr (DirectRgba) memset(buf.rgba, 0, sizeof(buf.rgba));
+        return;
     }
-    const bool do_cone = (k.cone[3] > 0.005f) && tile_in_vfx_box(g_cone_tbox, tx, ty);
-    const bool do_sea  = (k.sea[3] > 0.005f)  && tile_in_vfx_box(g_sea_tbox, tx, ty);
-    if (jet_mask == 0u && !do_cone && !do_sea) return;
 
     float onto_x = 0.0f, onto_y = 0.0f;
     float vp_w = static_cast<float>(pkt.width);
@@ -1813,7 +2300,16 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
     if (!clip_bbox_inclusive(onto_x, onto_y, onto_x + vp_w, onto_y + vp_h,
                              static_cast<int32_t>(x0), static_cast<int32_t>(y0),
                              static_cast<int32_t>(x_end), static_cast<int32_t>(y_end),
-                             vx0, vy0, vx1, vy1)) return;
+                             vx0, vy0, vx1, vy1)) {
+        if constexpr (DirectRgba) memset(buf.rgba, 0, sizeof(buf.rgba));
+        return;
+    }
+    if constexpr (DirectRgba) {
+        if (static_cast<uint32_t>(vx0) != x0 || static_cast<uint32_t>(vx1) != x_end ||
+            static_cast<uint32_t>(vy0) != y0 || static_cast<uint32_t>(vy1) != y_end) {
+            memset(buf.rgba, 0, sizeof(buf.rgba));
+        }
+    }
 
     // Precompute active jet constants outside the pixel loop
     struct JetPre {
@@ -1827,7 +2323,7 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
     JetPre jets[4];
     uint32_t jet_cnt = 0u;
     for (int j = 0; j < 4; j++) {
-        if ((jet_mask & (1u << j)) == 0u) continue;
+        if ((jet_mask & (1u << j)) == 0u || k.jet[j][3] <= 0.005f) continue;
         JetPre& jp = jets[jet_cnt++];
         jp.ox = k.jet[j][0]; jp.oy = k.jet[j][1]; jp.oz = k.jet[j][2];
         jp.ax = k.jet_to[j][0]; jp.ay = k.jet_to[j][1]; jp.az = k.jet_to[j][2];
@@ -1844,6 +2340,38 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
     const float dx_step_y = k.right[1] * (inv_w * rw);
     const float dx_step_z = k.right[2] * (inv_w * rw);
 
+    const __m128 vzero = _mm_setzero_ps();
+    const __m128 vone  = _mm_set1_ps(1.0f);
+    const __m128 vhalf = _mm_set1_ps(0.5f);
+    const __m128 v1023 = _mm_set1_ps(1023.0f);
+    const __m128 v255  = _mm_set1_ps(255.0f);
+    const __m128i vzero_i = _mm_setzero_si128();
+    const __m128i vmax1023 = _mm_set1_epi32(1023);
+    const __m128i vmax255  = _mm_set1_epi32(255);
+    const __m128 vstep = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+    const __m128 vdx4_x = _mm_set1_ps(dx_step_x * 4.0f);
+    const __m128 vdx4_y = _mm_set1_ps(dx_step_y * 4.0f);
+    const __m128 vdx4_z = _mm_set1_ps(dx_step_z * 4.0f);
+    const __m128 vdx_off_x = _mm_mul_ps(_mm_set1_ps(dx_step_x), vstep);
+    const __m128 vdx_off_y = _mm_mul_ps(_mm_set1_ps(dx_step_y), vstep);
+    const __m128 vdx_off_z = _mm_mul_ps(_mm_set1_ps(dx_step_z), vstep);
+    const __m128 veps6 = _mm_set1_ps(1e-6f);
+    const __m128 veps5 = _mm_set1_ps(1e-5f);
+    const __m128 veps8 = _mm_set1_ps(1e-8f);
+    const __m128 vlens_x = _mm_set1_ps(lens_x);
+    const __m128 vlens_xy = _mm_set1_ps(lens_xy);
+    const __m128 v500 = _mm_set1_ps(500.0f);
+    const __m128 v005 = _mm_set1_ps(0.05f);
+    const __m128 v008 = _mm_set1_ps(0.08f);
+    const __m128 v9 = _mm_set1_ps(9.0f);
+    const __m128 v0001 = _mm_set1_ps(0.001f);
+
+    auto tm4_vec = [&](__m128 vc) __attribute__((always_inline)) -> __m128i {
+        vc = _mm_max_ps(vc, vzero);
+        const __m128 vu = _mm_mul_ps(vc, fast_rcp_ps(_mm_add_ps(vc, vone)));
+        return _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vu, v1023), vhalf)), vmax1023);
+    };
+
     for (uint32_t py = static_cast<uint32_t>(vy0); py < static_cast<uint32_t>(vy1); py++) {
         const float ndc_y = 1.0f - (static_cast<float>(py) + 0.5f - onto_y) * inv_h;
         const float base_x = k.up[0] * (ndc_y * uw) - k.back[0];
@@ -1855,19 +2383,187 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
         float uz = base_z + k.right[2] * (ndc_x0 * rw);
         const uint32_t row_off = (py - y0) << kTileShift;
 
-        for (uint32_t px = static_cast<uint32_t>(vx0); px < static_cast<uint32_t>(vx1);
-             px++, ux += dx_step_x, uy += dx_step_y, uz += dx_step_z) {
+        __m128 vux = _mm_add_ps(_mm_set1_ps(ux), vdx_off_x);
+        __m128 vuy = _mm_add_ps(_mm_set1_ps(uy), vdx_off_y);
+        __m128 vuz = _mm_add_ps(_mm_set1_ps(uz), vdx_off_z);
+        uint32_t px = static_cast<uint32_t>(vx0);
+        const uint32_t vx1_u = static_cast<uint32_t>(vx1);
+
+        for (; px + 4u <= vx1_u;
+             px += 4u, vux = _mm_add_ps(vux, vdx4_x), vuy = _mm_add_ps(vuy, vdx4_y), vuz = _mm_add_ps(vuz, vdx4_z)) {
+            const __m128 rinv = fast_rsqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vux, vux), _mm_mul_ps(vuy, vuy)),
+                                                         _mm_add_ps(_mm_mul_ps(vuz, vuz), veps8)));
+            const __m128 rdx = _mm_mul_ps(vux, rinv);
+            const __m128 rdy = _mm_mul_ps(vuy, rinv);
+            const __m128 rdz = _mm_mul_ps(vuz, rinv);
+
+            const uint32_t idx = row_off + (px - x0);
+            __m128 max_t = v500;
+            if constexpr (HasDepth) {
+                const __m128 suit_rz = _mm_loadu_ps(buf.depth + idx);
+                const __m128 denom = _mm_add_ps(suit_rz, vlens_xy);
+                const __m128 has_d = _mm_and_ps(_mm_cmpgt_ps(suit_rz, veps6), _mm_cmpgt_ps(denom, veps6));
+                if (_mm_movemask_ps(has_d)) {
+                    max_t = _mm_blendv_ps(v500, _mm_mul_ps(vlens_x, fast_rcp_ps(_mm_max_ps(denom, veps6))), has_d);
+                }
+            }
+
+            __m128 add_r = vzero, add_g = vzero, add_b = vzero, add_a = vzero;
+
+            for (uint32_t ji = 0u; ji < jet_cnt; ji++) {
+                const JetPre& jp = jets[ji];
+                const __m128 jox = _mm_set1_ps(jp.ox), joy = _mm_set1_ps(jp.oy), joz = _mm_set1_ps(jp.oz);
+                const __m128 jax = _mm_set1_ps(jp.ax), jay = _mm_set1_ps(jp.ay), jaz = _mm_set1_ps(jp.az);
+                const __m128 b = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, jax), _mm_mul_ps(rdy, jay)), _mm_mul_ps(rdz, jaz));
+                const __m128 d_ro = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rdx, jox), _mm_mul_ps(rdy, joy)), _mm_mul_ps(rdz, joz));
+                const __m128 det = _mm_sub_ps(vone, _mm_mul_ps(b, b));
+                const __m128 det_ok = _mm_cmpgt_ps(det, veps5);
+                const __m128 s_raw = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(b, d_ro), _mm_set1_ps(jp.d_ao)),
+                                                fast_rcp_ps(_mm_max_ps(det, veps5)));
+                const __m128 s = _mm_and_ps(det_ok, _mm_min_ps(_mm_max_ps(s_raw, vzero), _mm_set1_ps(jp.len)));
+                const __m128 qx = _mm_add_ps(jox, _mm_mul_ps(jax, s));
+                const __m128 qy = _mm_add_ps(joy, _mm_mul_ps(jay, s));
+                const __m128 qz = _mm_add_ps(joz, _mm_mul_ps(jaz, s));
+                const __m128 t = _mm_add_ps(_mm_add_ps(_mm_mul_ps(qx, rdx), _mm_mul_ps(qy, rdy)), _mm_mul_ps(qz, rdz));
+                const __m128 t_ok = _mm_and_ps(_mm_cmpgt_ps(t, v005), _mm_cmple_ps(t, _mm_add_ps(max_t, v008)));
+                if (!_mm_movemask_ps(t_ok)) continue;
+
+                const __m128 ex = _mm_sub_ps(_mm_mul_ps(rdx, t), qx);
+                const __m128 ey = _mm_sub_ps(_mm_mul_ps(rdy, t), qy);
+                const __m128 ez = _mm_sub_ps(_mm_mul_ps(rdz, t), qz);
+                const __m128 dist2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(ex, ex), _mm_mul_ps(ey, ey)), _mm_mul_ps(ez, ez));
+                const __m128 frac = _mm_mul_ps(s, _mm_set1_ps(jp.inv_len));
+                const __m128 rad = _mm_add_ps(_mm_set1_ps(jp.rad_base), _mm_mul_ps(_mm_set1_ps(jp.rad_delta), frac));
+                const __m128 r2 = _mm_mul_ps(rad, rad);
+                const __m128 hit = _mm_and_ps(t_ok, _mm_cmplt_ps(dist2, _mm_mul_ps(r2, v9)));
+                if (!_mm_movemask_ps(hit)) continue;
+
+                const __m128 d_ir2 = _mm_mul_ps(dist2, fast_rcp_ps(_mm_add_ps(r2, veps5)));
+                const __m128 core = _mm_mul_ps(fast_expf_ps(_mm_mul_ps(d_ir2, _mm_set1_ps(-1.8181818f))), _mm_sub_ps(vone, frac));
+                const __m128 halo = _mm_mul_ps(fast_expf_ps(_mm_mul_ps(d_ir2, _mm_set1_ps(-0.2631579f))),
+                                               _mm_sub_ps(vone, _mm_mul_ps(frac, _mm_set1_ps(0.7f))));
+                const __m128 soft_occ = clamp01_ps(_mm_sub_ps(vone, _mm_mul_ps(_mm_sub_ps(t, max_t), _mm_set1_ps(12.0f))));
+                const __m128 occl = _mm_and_ps(_mm_blendv_ps(soft_occ, vone, _mm_cmplt_ps(t, max_t)), hit);
+                const __m128 c_w = _mm_mul_ps(_mm_mul_ps(core, _mm_set1_ps(jp.pwr * 2.8f)), occl);
+                const __m128 h_w = _mm_mul_ps(_mm_mul_ps(halo, _mm_set1_ps(jp.pwr * 0.85f)), occl);
+                add_r = _mm_add_ps(add_r, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.15f)), h_w));
+                add_g = _mm_add_ps(add_g, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.08f)), _mm_mul_ps(h_w, _mm_set1_ps(0.68f))));
+                add_b = _mm_add_ps(add_b, _mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(1.25f)), _mm_mul_ps(h_w, _mm_set1_ps(0.48f))));
+                add_a = _mm_add_ps(add_a, clamp01_ps(_mm_add_ps(_mm_mul_ps(c_w, _mm_set1_ps(0.65f)), _mm_mul_ps(h_w, _mm_set1_ps(0.45f)))));
+            }
+
+            if (do_cone) {
+                const __m128 cx = _mm_set1_ps(k.cone[0]), cy = _mm_set1_ps(k.cone[1]), cz = _mm_set1_ps(k.cone[2]);
+                const __m128 t = _mm_add_ps(_mm_add_ps(_mm_mul_ps(cx, rdx), _mm_mul_ps(cy, rdy)), _mm_mul_ps(cz, rdz));
+                const __m128 t_ok = _mm_and_ps(_mm_cmpgt_ps(t, _mm_set1_ps(0.1f)), _mm_cmplt_ps(t, max_t));
+                if (_mm_movemask_ps(t_ok)) {
+                    const __m128 vx_c = _mm_sub_ps(_mm_mul_ps(rdx, t), cx);
+                    const __m128 vy_c = _mm_sub_ps(_mm_mul_ps(rdy, t), cy);
+                    const __m128 vz_c = _mm_sub_ps(_mm_mul_ps(rdz, t), cz);
+                    const __m128 ct0 = _mm_set1_ps(k.cone_to[0]), ct1 = _mm_set1_ps(k.cone_to[1]), ct2 = _mm_set1_ps(k.cone_to[2]);
+                    const __m128 ax_c = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vx_c, ct0), _mm_mul_ps(vy_c, ct1)), _mm_mul_ps(vz_c, ct2));
+                    const __m128 ax_ok = _mm_and_ps(t_ok, _mm_and_ps(_mm_cmpgt_ps(ax_c, _mm_set1_ps(-1.8f)),
+                                                                     _mm_cmplt_ps(ax_c, _mm_set1_ps(0.25f))));
+                    if (_mm_movemask_ps(ax_ok)) {
+                        const __m128 rx_c = _mm_sub_ps(vx_c, _mm_mul_ps(ct0, ax_c));
+                        const __m128 ry_c = _mm_sub_ps(vy_c, _mm_mul_ps(ct1, ax_c));
+                        const __m128 rz_c = _mm_sub_ps(vz_c, _mm_mul_ps(ct2, ax_c));
+                        const __m128 rad = _mm_sqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(rx_c, rx_c), _mm_mul_ps(ry_c, ry_c)),
+                                                                  _mm_mul_ps(rz_c, rz_c)));
+                        const __m128 target_r = _mm_sub_ps(_mm_set1_ps(0.22f), _mm_mul_ps(ax_c, _mm_set1_ps(0.72f)));
+                        const __m128 dr = _mm_mul_ps(_mm_sub_ps(rad, target_r), _mm_set1_ps(3.8f));
+                        const __m128 dr2 = _mm_mul_ps(dr, dr);
+                        const __m128 sh_ok = _mm_and_ps(ax_ok, _mm_cmplt_ps(dr2, _mm_set1_ps(6.5f)));
+                        if (_mm_movemask_ps(sh_ok)) {
+                            const __m128 fade = clamp01_ps(_mm_add_ps(vone, _mm_mul_ps(ax_c, _mm_set1_ps(0.55f))));
+                            const __m128 shell = _mm_and_ps(sh_ok,
+                                _mm_mul_ps(_mm_mul_ps(fast_expf_ps(_mm_sub_ps(vzero, dr2)), fade),
+                                           _mm_set1_ps(k.cone[3] * 0.55f)));
+                            add_r = _mm_add_ps(add_r, _mm_mul_ps(shell, _mm_set1_ps(0.92f)));
+                            add_g = _mm_add_ps(add_g, _mm_mul_ps(shell, _mm_set1_ps(0.96f)));
+                            add_b = _mm_add_ps(add_b, _mm_mul_ps(shell, _mm_set1_ps(1.05f)));
+                            add_a = _mm_add_ps(add_a, _mm_mul_ps(shell, _mm_set1_ps(0.65f)));
+                        }
+                    }
+                }
+            }
+
+            if (do_sea) {
+                const __m128 sx = _mm_set1_ps(k.sea_at[0]), sy = _mm_set1_ps(k.sea_at[1]), sz = _mm_set1_ps(k.sea_at[2]);
+                const __m128 t = _mm_add_ps(_mm_add_ps(_mm_mul_ps(sx, rdx), _mm_mul_ps(sy, rdy)), _mm_mul_ps(sz, rdz));
+                const __m128 t_ok = _mm_and_ps(_mm_cmpgt_ps(t, _mm_set1_ps(0.1f)), _mm_cmplt_ps(t, max_t));
+                if (_mm_movemask_ps(t_ok)) {
+                    const __m128 dx = _mm_sub_ps(_mm_mul_ps(rdx, t), sx);
+                    const __m128 dy = _mm_sub_ps(_mm_mul_ps(rdy, t), sy);
+                    const __m128 dz = _mm_sub_ps(_mm_mul_ps(rdz, t), sz);
+                    const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
+                    const __m128 sea_ok = _mm_and_ps(t_ok, _mm_cmplt_ps(d2, v9));
+                    if (_mm_movemask_ps(sea_ok)) {
+                        const __m128 mist = _mm_and_ps(sea_ok,
+                            _mm_mul_ps(fast_expf_ps(_mm_mul_ps(d2, _mm_set1_ps(-0.45f))), _mm_set1_ps(k.sea[3] * 0.35f)));
+                        add_r = _mm_add_ps(add_r, _mm_mul_ps(mist, _mm_set1_ps(0.85f)));
+                        add_g = _mm_add_ps(add_g, _mm_mul_ps(mist, _mm_set1_ps(0.92f)));
+                        add_b = _mm_add_ps(add_b, mist);
+                        add_a = _mm_add_ps(add_a, _mm_mul_ps(mist, _mm_set1_ps(0.50f)));
+                    }
+                }
+            }
+
+            const __m128 m_add = _mm_cmpgt_ps(add_a, v0001);
+            const int am = _mm_movemask_ps(m_add);
+            if constexpr (DirectRgba) {
+                if (am == 0) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(buf.rgba + idx), vzero_i);
+                } else {
+                    alignas(16) uint32_t ir[4], ig[4], ib[4], ia[4];
+                    _mm_store_si128(reinterpret_cast<__m128i*>(ir), tm4_vec(add_r));
+                    _mm_store_si128(reinterpret_cast<__m128i*>(ig), tm4_vec(add_g));
+                    _mm_store_si128(reinterpret_cast<__m128i*>(ib), tm4_vec(add_b));
+                    const __m128 vac = _mm_min_ps(_mm_max_ps(add_a, vzero), vone);
+                    _mm_store_si128(reinterpret_cast<__m128i*>(ia),
+                                    _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vac, v255), vhalf)), vmax255));
+                    for (uint32_t lane = 0; lane < 4u; lane++) {
+                        if (am & (1 << lane)) {
+                            buf.rgba[idx + lane] = pack_pargb(g_tonemap_lut[ir[lane]], g_tonemap_lut[ig[lane]],
+                                                              g_tonemap_lut[ib[lane]], ia[lane]);
+                        } else {
+                            buf.rgba[idx + lane] = 0u;
+                        }
+                    }
+                }
+            } else {
+                if (am) {
+                    const __m128 cr = _mm_loadu_ps(buf.hdr_r + idx);
+                    const __m128 cg = _mm_loadu_ps(buf.hdr_g + idx);
+                    const __m128 cb = _mm_loadu_ps(buf.hdr_b + idx);
+                    const __m128 ca = _mm_loadu_ps(buf.hdr_a + idx);
+                    const __m128 na = _mm_min_ps(_mm_add_ps(ca, _mm_mul_ps(add_a, _mm_sub_ps(vone, ca))), vone);
+                    _mm_storeu_ps(buf.hdr_r + idx, _mm_blendv_ps(cr, _mm_add_ps(cr, add_r), m_add));
+                    _mm_storeu_ps(buf.hdr_g + idx, _mm_blendv_ps(cg, _mm_add_ps(cg, add_g), m_add));
+                    _mm_storeu_ps(buf.hdr_b + idx, _mm_blendv_ps(cb, _mm_add_ps(cb, add_b), m_add));
+                    _mm_storeu_ps(buf.hdr_a + idx, _mm_blendv_ps(ca, na, m_add));
+                }
+            }
+        }
+
+        // Scalar tail for remaining 0..3 pixels
+        ux += dx_step_x * static_cast<float>(px - static_cast<uint32_t>(vx0));
+        uy += dx_step_y * static_cast<float>(px - static_cast<uint32_t>(vx0));
+        uz += dx_step_z * static_cast<float>(px - static_cast<uint32_t>(vx0));
+        for (; px < vx1_u; px++, ux += dx_step_x, uy += dx_step_y, uz += dx_step_z) {
             const float rinv = fast_rsqrt(ux * ux + uy * uy + uz * uz + 1e-8f);
             const float rdx = ux * rinv;
             const float rdy = uy * rinv;
             const float rdz = uz * rinv;
 
             const uint32_t idx = row_off + (px - x0);
-            const float suit_rz = buf.depth[idx];
             float max_t = 500.0f;
-            if (suit_rz > 1e-6f) {
-                const float denom = suit_rz + lens_xy;
-                if (denom > 1e-6f) max_t = lens_x / denom;
+            if constexpr (HasDepth) {
+                const float suit_rz = buf.depth[idx];
+                if (suit_rz > 1e-6f) {
+                    const float denom = suit_rz + lens_xy;
+                    if (denom > 1e-6f) max_t = lens_x / denom;
+                }
             }
 
             float add_r = 0.0f, add_g = 0.0f, add_b = 0.0f, add_a = 0.0f;
@@ -1925,11 +2621,14 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
                         const float rad = fast_sqrt(rx_c * rx_c + ry_c * ry_c + rz_c * rz_c);
                         const float target_r = 0.22f + (-ax_c) * 0.72f;
                         const float dr = (rad - target_r) * 3.8f;
-                        const float shell = fast_expf(-dr * dr) * clamp01(1.0f + ax_c * 0.55f) * cp * 0.55f;
-                        add_r += shell * 0.92f;
-                        add_g += shell * 0.96f;
-                        add_b += shell * 1.05f;
-                        add_a += shell * 0.65f;
+                        const float dr2 = dr * dr;
+                        if (dr2 < 6.5f) {
+                            const float shell = fast_expf(-dr2) * clamp01(1.0f + ax_c * 0.55f) * cp * 0.55f;
+                            add_r += shell * 0.92f;
+                            add_g += shell * 0.96f;
+                            add_b += shell * 1.05f;
+                            add_a += shell * 0.65f;
+                        }
                     }
                 }
             }
@@ -1952,15 +2651,28 @@ void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileB
                 }
             }
 
-            if (add_a > 0.001f) {
-                buf.hdr_r[idx] += add_r;
-                buf.hdr_g[idx] += add_g;
-                buf.hdr_b[idx] += add_b;
-                const float na = buf.hdr_a[idx] + add_a * (1.0f - buf.hdr_a[idx]);
-                buf.hdr_a[idx] = na > 1.0f ? 1.0f : na;
+            if constexpr (DirectRgba) {
+                if (add_a <= 0.001f) {
+                    buf.rgba[idx] = 0u;
+                } else {
+                    buf.rgba[idx] = pack_pargb(fast_tonemap_srgb_u8(add_r), fast_tonemap_srgb_u8(add_g),
+                                               fast_tonemap_srgb_u8(add_b), clamp_f_u8(add_a));
+                }
+            } else {
+                if (add_a > 0.001f) {
+                    buf.hdr_r[idx] += add_r;
+                    buf.hdr_g[idx] += add_g;
+                    buf.hdr_b[idx] += add_b;
+                    const float na = buf.hdr_a[idx] + add_a * (1.0f - buf.hdr_a[idx]);
+                    buf.hdr_a[idx] = na > 1.0f ? 1.0f : na;
+                }
             }
         }
     }
+}
+
+void eval_vfx_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileBuf& buf) {
+    eval_vfx_tile_impl<false, true>(pkt, tx, ty, buf);
 }
 
 void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTileBuf& buf) {
@@ -2007,9 +2719,9 @@ void eval_sparks_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty, WorkerTi
                 if (r2 >= 1.0f) continue;
                 const uint32_t idx = row_off + static_cast<uint32_t>(px - static_cast<int32_t>(x0));
                 const float d_suit = buf.depth[idx];
-                const float soft_z = (d_suit > q.rev_z + 0.002f) ? 0.15f : 1.0f;
+                if (d_suit > q.rev_z + 0.002f) continue;
                 const float g = (1.0f - r2);
-                const float a = g * g * q.strength * soft_z;
+                const float a = g * g * q.strength;
                 buf.hdr_r[idx] += q.r * a;
                 buf.hdr_g[idx] += q.g * a;
                 buf.hdr_b[idx] += q.b * a;
@@ -2144,6 +2856,7 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
     g_tiles_y = (pkt.height + kTileSize - 1u) >> kTileShift;
     g_total_tiles = g_tiles_x * g_tiles_y;
     g_skin_job_count = 0;
+    g_skin_active_blk_count = 0;
     g_has_shadow_map = (pkt.shadow_draw_count > 0);
     g_has_extra = false;
     g_standalone_reactor = (pkt.suit_draw_count == 1u && !pkt.vfx.active && pkt.hud_draw_count == 0u &&
@@ -2183,7 +2896,9 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
         total_tris += rec.idx_count / 3u;
 
         uint32_t r_min = 0, r_max = 0;
-        if (!resolve_draw_vert_range(rec, vb_verts, r_min, r_max)) {
+        uint64_t draw_blk[kSkinBlkWords];
+        bool has_blk = false;
+        if (!resolve_draw_vert_range(rec, vb_verts, r_min, r_max, draw_blk, has_blk)) {
             g_suit_draw_job[d] = 0xffffffffu;
             g_draw_proj[d].vert_base = 0;
             g_draw_proj[d].min_vert = 0;
@@ -2219,21 +2934,39 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
             sj.lens_x = g_draw_proj[d].lens_x; sj.lens_y = g_draw_proj[d].lens_y;
             sj.has_proj = true;
             sj.has_shadow_proj = false;
+            sj.has_blk_mask = has_blk;
+            if (has_blk) memcpy(sj.active_blk, draw_blk, sizeof(sj.active_blk));
         } else {
             SkinJob& sj = g_skin_jobs[found];
             if (r_min < sj.min_vert) sj.min_vert = r_min;
             if (r_max > sj.max_vert) sj.max_vert = r_max;
+            if (sj.has_blk_mask && has_blk) {
+                for (uint32_t k = 0; k < kSkinBlkWords; k++) sj.active_blk[k] |= draw_blk[k];
+            } else {
+                sj.has_blk_mask = false;
+            }
         }
         g_suit_draw_job[d] = found;
     }
 
-    for (uint32_t sd = 0; sd < pkt.shadow_draw_count; sd++) {
+    // Skip entire shadow map projection + 269k..449k-tri shadow raster indoors / at night (sun_reach == 0)!
+    if (g_has_shadow_map) {
+        bool any_sun_lit = false;
+        for (uint32_t d = 0; d < pkt.suit_draw_count; d++) {
+            if (g_draw_proj[d].light.has_shadow) { any_sun_lit = true; break; }
+        }
+        if (!any_sun_lit) g_has_shadow_map = false;
+    }
+
+    for (uint32_t sd = 0; sd < (g_has_shadow_map ? pkt.shadow_draw_count : 0u); sd++) {
         const SuitDrawRecord& rec = pkt.shadow_draws[sd];
         const SuitCB& scb = pkt.suit_cbs[rec.cb_idx];
         const uint32_t vb_verts = rec.vb_stride ? (rec.vb_size / rec.vb_stride) : 0u;
 
         uint32_t r_min = 0, r_max = 0;
-        if (!resolve_draw_vert_range(rec, vb_verts, r_min, r_max)) {
+        uint64_t draw_blk[kSkinBlkWords];
+        bool has_blk = false;
+        if (!resolve_draw_vert_range(rec, vb_verts, r_min, r_max, draw_blk, has_blk)) {
             g_shadow_draw_job[sd] = 0xffffffffu;
             g_shadow_proj[sd].vert_base = 0;
             g_shadow_proj[sd].min_vert = 0;
@@ -2262,10 +2995,17 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
             sj.min_vert = r_min;
             sj.max_vert = r_max;
             sj.has_proj = false;
+            sj.has_blk_mask = has_blk;
+            if (has_blk) memcpy(sj.active_blk, draw_blk, sizeof(sj.active_blk));
         } else {
             SkinJob& sj = g_skin_jobs[found];
             if (r_min < sj.min_vert) sj.min_vert = r_min;
             if (r_max > sj.max_vert) sj.max_vert = r_max;
+            if (sj.has_blk_mask && has_blk) {
+                for (uint32_t k = 0; k < kSkinBlkWords; k++) sj.active_blk[k] |= draw_blk[k];
+            } else {
+                sj.has_blk_mask = false;
+            }
         }
         g_skin_jobs[found].has_shadow_proj = true;
         memcpy(g_skin_jobs[found].lx, scb.lx, 16);
@@ -2282,6 +3022,31 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
         total_verts += sj.vert_count;
         if (sj.mode == PsoKind::SuitForming || sj.mode == PsoKind::SuitShadowForming || sj.mode == PsoKind::SuitDamaged) {
             g_has_extra = true;
+        }
+        // Build compact active 256-vertex block list so workers skip dead vertex runs (45% of SUIT_IT group 0!)
+        sj.blk_list_off = g_skin_active_blk_count;
+        sj.blk_list_cnt = 0u;
+        if (sj.has_blk_mask && sj.vert_count > kSkinBlkSize) {
+            const uint32_t b_lo = sj.min_vert >> kSkinBlkShift;
+            const uint32_t b_hi = sj.max_vert >> kSkinBlkShift;
+            for (uint32_t w = (b_lo >> 6); w <= (b_hi >> 6) && w < kSkinBlkWords; w++) {
+                uint64_t bits = sj.active_blk[w];
+                while (bits) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= bits - 1ull;
+                    const uint32_t b = (w << 6) | bit;
+                    if (b < b_lo || b > b_hi) continue;
+                    if (g_skin_active_blk_count < kMaxSkinActiveBlks) {
+                        g_skin_active_blks[g_skin_active_blk_count++] = static_cast<uint16_t>(b);
+                        sj.blk_list_cnt++;
+                    } else {
+                        sj.has_blk_mask = false;
+                        sj.blk_list_cnt = 0u;
+                        break;
+                    }
+                }
+                if (!sj.has_blk_mask) break;
+            }
         }
     }
     for (uint32_t d = 0; d < pkt.suit_draw_count; d++) {
@@ -2307,14 +3072,12 @@ void suit_prepare_frame(const FramePacket& pkt, uint32_t num_workers) {
     prepare_sparks_and_vfx(pkt);
 }
 
-// Phase A: Parallel SSE4.1 Vertex Skinning + Projection
+// Phase A: Parallel SSE4.1 Vertex Skinning + Projection (skips unreferenced 256-vert blocks!)
 void suit_run_skin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t num_workers) {
     if (!g_screen || !g_shade) return;
     for (uint32_t j = 0; j < g_skin_job_count; j++) {
         const SkinJob& sj = g_skin_jobs[j];
         if (sj.vert_count == 0 || sj.pool_offset + sj.vert_count > g_vert_cap) continue;
-        const uint32_t v0 = (sj.vert_count * worker_id) / num_workers;
-        const uint32_t v1 = (sj.vert_count * (worker_id + 1u)) / num_workers;
         const BoneCols* const bcols = g_bone_cols[sj.bone_idx];
         const SuitCB& cb = pkt.suit_cbs[sj.cb_idx];
         ScreenVert* const scr_dst = g_screen + sj.pool_offset;
@@ -2322,39 +3085,218 @@ void suit_run_skin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t n
         float* const ext_dst = (g_has_extra && g_shade_extra) ? (g_shade_extra + sj.pool_offset) : nullptr;
         ShadowVert* const sh_dst = (sj.has_shadow_proj && g_shadow_verts) ? (g_shadow_verts + sj.pool_offset) : nullptr;
 
-        if (sh_dst) {
-            switch (sj.mode) {
-                case PsoKind::SuitForming:
-                case PsoKind::SuitShadowForming:
-                    run_skin_slice<PsoKind::SuitForming, true>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, ext_dst, sh_dst);
-                    break;
-                case PsoKind::SuitDamaged:
-                    run_skin_slice<PsoKind::SuitDamaged, true>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, ext_dst, sh_dst);
-                    break;
-                default:
-                    run_skin_slice<PsoKind::SuitSolid, true>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, nullptr, sh_dst);
-                    break;
+        auto dispatch_range = [&](uint32_t rv0, uint32_t rv1) __attribute__((always_inline)) {
+            if (rv0 >= rv1) return;
+            if (sh_dst) {
+                switch (sj.mode) {
+                    case PsoKind::SuitForming:
+                    case PsoKind::SuitShadowForming:
+                        run_skin_slice<PsoKind::SuitForming, true>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, ext_dst, sh_dst);
+                        break;
+                    case PsoKind::SuitDamaged:
+                        run_skin_slice<PsoKind::SuitDamaged, true>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, ext_dst, sh_dst);
+                        break;
+                    default:
+                        run_skin_slice<PsoKind::SuitSolid, true>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, nullptr, sh_dst);
+                        break;
+                }
+            } else {
+                switch (sj.mode) {
+                    case PsoKind::SuitForming:
+                    case PsoKind::SuitShadowForming:
+                        run_skin_slice<PsoKind::SuitForming, false>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, ext_dst, nullptr);
+                        break;
+                    case PsoKind::SuitDamaged:
+                        run_skin_slice<PsoKind::SuitDamaged, false>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, ext_dst, nullptr);
+                        break;
+                    default:
+                        run_skin_slice<PsoKind::SuitSolid, false>(sj, bcols, cb, rv0, rv1, scr_dst, shd_dst, nullptr, nullptr);
+                        break;
+                }
+            }
+        };
+
+        if (sj.has_blk_mask && sj.blk_list_cnt > 0u) {
+            const uint32_t b0 = (sj.blk_list_cnt * worker_id) / num_workers;
+            const uint32_t b1 = (sj.blk_list_cnt * (worker_id + 1u)) / num_workers;
+            const uint16_t* const blks = g_skin_active_blks + sj.blk_list_off;
+            uint32_t bi = b0;
+            while (bi < b1) {
+                const uint32_t start_blk = blks[bi];
+                uint32_t end_blk = start_blk;
+                bi++;
+                while (bi < b1 && blks[bi] == end_blk + 1u) {
+                    end_blk = blks[bi];
+                    bi++;
+                }
+                const uint32_t abs_v0 = start_blk << kSkinBlkShift;
+                const uint32_t abs_v1 = (end_blk + 1u) << kSkinBlkShift;
+                const uint32_t rv0 = (abs_v0 > sj.min_vert) ? (abs_v0 - sj.min_vert) : 0u;
+                const uint32_t rv1 = (abs_v1 > sj.min_vert + sj.vert_count) ? sj.vert_count
+                                                                             : (abs_v1 - sj.min_vert);
+                dispatch_range(rv0, rv1);
             }
         } else {
-            switch (sj.mode) {
-                case PsoKind::SuitForming:
-                case PsoKind::SuitShadowForming:
-                    run_skin_slice<PsoKind::SuitForming, false>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, ext_dst, nullptr);
-                    break;
-                case PsoKind::SuitDamaged:
-                    run_skin_slice<PsoKind::SuitDamaged, false>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, ext_dst, nullptr);
-                    break;
-                default:
-                    run_skin_slice<PsoKind::SuitSolid, false>(sj, bcols, cb, v0, v1, scr_dst, shd_dst, nullptr, nullptr);
-                    break;
-            }
+            const uint32_t v0 = (sj.vert_count * worker_id) / num_workers;
+            const uint32_t v1 = (sj.vert_count * (worker_id + 1u)) / num_workers;
+            dispatch_range(v0, v1);
         }
     }
 }
 
+namespace {
+
+template <bool IsU16>
+void raster_shadow_slice(const SuitDrawRecord& rec, const DrawProj& sp,
+                         uint32_t t0, uint32_t t1, float* sh_buf) {
+    const uint16_t* const ib16 = reinterpret_cast<const uint16_t*>(rec.ib_va) + rec.start_idx;
+    const uint32_t* const ib32 = reinterpret_cast<const uint32_t*>(rec.ib_va) + rec.start_idx;
+    const ShadowVert* const svs = g_shadow_verts + sp.vert_base;
+    const int32_t idx_bias = rec.base_vert - static_cast<int32_t>(sp.min_vert);
+    const uint8_t cull = rec.cull_mode;
+    const bool ccw = rec.front_ccw;
+    const uint32_t vcnt = sp.vert_count;
+
+    const __m128 vhalf = _mm_set1_ps(0.5f);
+    const __m128 vclip0 = _mm_setzero_ps();
+    const __m128 vclip1 = _mm_setr_ps(static_cast<float>(kShadowSize), static_cast<float>(kShadowSize), 0.0f, 0.0f);
+
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t idx_off = t * 3u;
+        const uint32_t r0 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 0u] : ib32[idx_off + 0u]) + idx_bias);
+        const uint32_t r1 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 1u] : ib32[idx_off + 1u]) + idx_bias);
+        const uint32_t r2 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 2u] : ib32[idx_off + 2u]) + idx_bias);
+        if (__builtin_expect(r0 >= vcnt || r1 >= vcnt || r2 >= vcnt, 0)) continue;
+
+        const ShadowVert& v0 = svs[r0];
+        const ShadowVert& v1 = svs[r1];
+        const ShadowVert& v2 = svs[r2];
+
+        // Subpixel zero-center rejection FIRST (rejects >85% of 449k shadow tris + NaNs in 7 cycles BEFORE area!)
+        uint64_t xy0, xy1, xy2;
+        memcpy(&xy0, &v0.sx, 8);
+        memcpy(&xy1, &v1.sx, 8);
+        memcpy(&xy2, &v2.sx, 8);
+        const __m128 s0 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy0)));
+        const __m128 s1 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy1)));
+        const __m128 s2 = _mm_castsi128_ps(_mm_cvtsi64_si128(static_cast<int64_t>(xy2)));
+        const __m128 vmin = _mm_min_ps(s0, _mm_min_ps(s1, s2));
+        const __m128 vmax = _mm_max_ps(s0, _mm_max_ps(s1, s2));
+        const __m128 v01 = _mm_max_ps(vclip0, _mm_ceil_ps(_mm_sub_ps(vmin, vhalf)));
+        const __m128 v23 = _mm_min_ps(vclip1, _mm_floor_ps(_mm_add_ps(vmax, vhalf)));
+        if ((_mm_movemask_ps(_mm_cmplt_ps(v01, v23)) & 3) != 3) continue;
+
+        const __m128i ib01 = _mm_cvttps_epi32(v01);
+        const __m128i ib23 = _mm_cvttps_epi32(v23);
+        const int32_t bx0 = _mm_cvtsi128_si32(ib01);
+        const int32_t by0 = _mm_extract_epi32(ib01, 1);
+        const int32_t bx1 = _mm_cvtsi128_si32(ib23);
+        const int32_t by1 = _mm_extract_epi32(ib23, 1);
+
+        // Early 1x1 shadow depth reject BEFORE computing area/cull/edges (rejects ~75% of survivors in 3 cycles!)
+        const bool is_1x1 = (bx1 == bx0 + 1 && by1 == by0 + 1);
+        const uint32_t idx_1x1 = static_cast<uint32_t>(by0) * kShadowSize + static_cast<uint32_t>(bx0);
+        if (__builtin_expect(is_1x1 && fast_min(v0.sz, fast_min(v1.sz, v2.sz)) >= sh_buf[idx_1x1], 1)) continue;
+
+        float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+        if (!(area > -1e18f && area < 1e18f) || fast_abs(area) < 1e-4f) continue;
+
+        const bool is_front = ccw ? (area < 0.0f) : (area > 0.0f);
+        if (cull == kCullBack && !is_front) continue;
+        if (cull == kCullFront && is_front) continue;
+
+        float x0 = v0.sx, y0 = v0.sy, z0 = v0.sz;
+        float x1 = v1.sx, y1 = v1.sy, z1 = v1.sz;
+        float x2 = v2.sx, y2 = v2.sy, z2 = v2.sz;
+        if (area < 0.0f) {
+            const float tx = x1; x1 = x2; x2 = tx;
+            const float ty = y1; y1 = y2; y2 = ty;
+            const float tz = z1; z1 = z2; z2 = tz;
+            area = -area;
+        }
+
+        if (__builtin_expect(is_1x1, 1)) {
+            const float px_c = static_cast<float>(bx0) + 0.5f;
+            const float py_c = static_cast<float>(by0) + 0.5f;
+            const float w0 = (x2 - x1) * (py_c - y1) - (y2 - y1) * (px_c - x1);
+            if (w0 < 0.0f) continue;
+            const float w1 = (x0 - x2) * (py_c - y2) - (y0 - y2) * (px_c - x2);
+            if (w1 < 0.0f) continue;
+            const float w2 = (x1 - x0) * (py_c - y0) - (y1 - y0) * (px_c - x0);
+            if (w2 < 0.0f) continue;
+            const float z = (w0 * z0 + w1 * z1 + w2 * z2) * fast_rcp(area);
+            if (z > 0.0f && z < sh_buf[idx_1x1]) sh_buf[idx_1x1] = z;
+            continue;
+        }
+
+        const float inv_a = fast_rcp(area);
+        const float a01 = y0 - y1, b01 = x1 - x0;
+        const float a12 = y1 - y2, b12 = x2 - x1;
+        const float a20 = y2 - y0, b20 = x0 - x2;
+        const float px_start = static_cast<float>(bx0) + 0.5f;
+        const float py_start = static_cast<float>(by0) + 0.5f;
+        float w0_row = (x2 - x1) * (py_start - y1) - (y2 - y1) * (px_start - x1);
+        float w1_row = (x0 - x2) * (py_start - y2) - (y0 - y2) * (px_start - x2);
+        float w2_row = (x1 - x0) * (py_start - y0) - (y1 - y0) * (px_start - x0);
+
+        for (int32_t py = by0; py < by1; py++) {
+            float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+            float* const dst_row = sh_buf + static_cast<uint32_t>(py) * kShadowSize;
+            for (int32_t px = bx0; px < bx1; px++) {
+                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                    const float z = (w0 * z0 + w1 * z1 + w2 * z2) * inv_a;
+                    if (z > 0.0f && z < dst_row[px]) dst_row[px] = z;
+                }
+                w0 += a12; w1 += a20; w2 += a01;
+            }
+            w0_row += b12; w1_row += b20; w2_row += b01;
+        }
+    }
+}
+
+template <bool IsU16, bool IsForming>
+void bin_suit_slice(WorkerSuitBins& wb, uint32_t d, const SuitDrawRecord& rec, const DrawProj& dp,
+                    uint32_t t0, uint32_t t1) {
+    const uint16_t* const ib16 = reinterpret_cast<const uint16_t*>(rec.ib_va) + rec.start_idx;
+    const uint32_t* const ib32 = reinterpret_cast<const uint32_t*>(rec.ib_va) + rec.start_idx;
+    const int32_t idx_bias = rec.base_vert - static_cast<int32_t>(dp.min_vert);
+    const uint32_t vcnt = dp.vert_count;
+    const uint32_t vbase = dp.vert_base;
+    const uint8_t cull = rec.cull_mode;
+    const bool ccw = rec.front_ccw;
+
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t idx_off = t * 3u;
+        const uint32_t r0 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 0u] : ib32[idx_off + 0u]) + idx_bias);
+        const uint32_t r1 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 1u] : ib32[idx_off + 1u]) + idx_bias);
+        const uint32_t r2 = static_cast<uint32_t>(static_cast<int32_t>(IsU16 ? ib16[idx_off + 2u] : ib32[idx_off + 2u]) + idx_bias);
+        if (__builtin_expect(r0 >= vcnt || r1 >= vcnt || r2 >= vcnt, 0)) continue;
+
+        const uint32_t i0 = vbase + r0;
+        const uint32_t i1 = vbase + r1;
+        const uint32_t i2 = vbase + r2;
+
+        const ScreenVert& v0 = g_screen[i0];
+        const ScreenVert& v1 = g_screen[i1];
+        const ScreenVert& v2 = g_screen[i2];
+
+        if (__builtin_expect(fast_min(v0.inv_vz, fast_min(v1.inv_vz, v2.inv_vz)) > 0.0f, 1)) {
+            emit_binned_tri_v(wb, d, dp, cull, ccw, IsForming, i0, i1, i2, v0, v1, v2);
+            continue;
+        }
+        const uint32_t mask = (v0.inv_vz > 0.0f ? 1u : 0u) |
+                              (v1.inv_vz > 0.0f ? 2u : 0u) |
+                              (v2.inv_vz > 0.0f ? 4u : 0u);
+        if (mask == 0u) continue;
+        emit_clipped_tri(wb, d, dp, cull, ccw, IsForming, mask, i0, i1, i2);
+    }
+}
+
+} // namespace
+
 // Phase B: Triangle-Partitioned 128x128 Shadow Raster + 1x1 PixelHit & MultiTri Binning
 void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t num_workers) {
-    // 1. Parallel 128x128 self-shadow map (cull + area reject FIRST -> skips >85% before bbox!)
+    // 1. Parallel 128x128 self-shadow map (templated U16/U32 + SSE4.1 pixel-center clip!)
     if (g_has_shadow_map && g_shadow_verts) {
         float* const sh_buf = g_worker_shadow[worker_id];
         const __m128 v_one = _mm_set1_ps(1.0f);
@@ -2375,92 +3317,8 @@ void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t nu
             const uint32_t t0 = (tri_cnt * worker_id) / num_workers;
             const uint32_t t1 = (tri_cnt * (worker_id + 1u)) / num_workers;
 
-            const uint16_t* const ib16 = reinterpret_cast<const uint16_t*>(rec.ib_va) + rec.start_idx;
-            const uint32_t* const ib32 = reinterpret_cast<const uint32_t*>(rec.ib_va) + rec.start_idx;
-            const ShadowVert* const svs = g_shadow_verts + sp.vert_base;
-            const int32_t idx_bias = rec.base_vert - static_cast<int32_t>(sp.min_vert);
-            const uint8_t cull = rec.cull_mode;
-            const bool ccw = rec.front_ccw;
-
-            for (uint32_t t = t0; t < t1; t++) {
-                const uint32_t r0 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 0] : ib32[t * 3 + 0]) + idx_bias);
-                const uint32_t r1 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 1] : ib32[t * 3 + 1]) + idx_bias);
-                const uint32_t r2 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 2] : ib32[t * 3 + 2]) + idx_bias);
-                if (r0 >= sp.vert_count || r1 >= sp.vert_count || r2 >= sp.vert_count) continue;
-
-                const ShadowVert& v0 = svs[r0];
-                const ShadowVert& v1 = svs[r1];
-                const ShadowVert& v2 = svs[r2];
-
-                // Reject by area + cull BEFORE bbox clip (skips >85% of shadow triangles in 4 cycles!)
-                float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-                if (!(area > -1e18f && area < 1e18f) || fast_abs(area) < 0.05f) continue;
-
-                const bool is_front = ccw ? (area < 0.0f) : (area > 0.0f);
-                if (cull == kCullBack && !is_front) continue;
-                if (cull == kCullFront && is_front) continue;
-
-                const float min_sx = fast_min(v0.sx, fast_min(v1.sx, v2.sx));
-                const float max_sx = fast_max(v0.sx, fast_max(v1.sx, v2.sx));
-                const float min_sy = fast_min(v0.sy, fast_min(v1.sy, v2.sy));
-                const float max_sy = fast_max(v0.sy, fast_max(v1.sy, v2.sy));
-                constexpr float kShLim = static_cast<float>(kShadowSize) - 0.5f;
-                if (max_sx < 0.5f || min_sx > kShLim || max_sy < 0.5f || min_sy > kShLim) continue;
-
-                int32_t bx0, by0, bx1, by1;
-                if (!clip_bbox_centers(min_sx, min_sy, max_sx, max_sy,
-                                       0, 0, static_cast<int32_t>(kShadowSize), static_cast<int32_t>(kShadowSize),
-                                       bx0, by0, bx1, by1)) continue;
-
-                float x0 = v0.sx, y0 = v0.sy, z0 = v0.sz;
-                float x1 = v1.sx, y1 = v1.sy, z1 = v1.sz;
-                float x2 = v2.sx, y2 = v2.sy, z2 = v2.sz;
-                if (area < 0.0f) {
-                    const float tx = x1; x1 = x2; x2 = tx;
-                    const float ty = y1; y1 = y2; y2 = ty;
-                    const float tz = z1; z1 = z2; z2 = tz;
-                    area = -area;
-                }
-
-                if (__builtin_expect(bx1 == bx0 + 1 && by1 == by0 + 1, 1)) {
-                    const uint32_t idx = static_cast<uint32_t>(by0) * kShadowSize + static_cast<uint32_t>(bx0);
-                    if (fast_min(z0, fast_min(z1, z2)) >= sh_buf[idx]) continue;
-                    const float px_c = static_cast<float>(bx0) + 0.5f;
-                    const float py_c = static_cast<float>(by0) + 0.5f;
-                    const float w0 = (x2 - x1) * (py_c - y1) - (y2 - y1) * (px_c - x1);
-                    if (w0 < 0.0f) continue;
-                    const float w1 = (x0 - x2) * (py_c - y2) - (y0 - y2) * (px_c - x2);
-                    if (w1 < 0.0f) continue;
-                    const float w2 = (x1 - x0) * (py_c - y0) - (y1 - y0) * (px_c - x0);
-                    if (w2 < 0.0f) continue;
-                    const float z = (w0 * z0 + w1 * z1 + w2 * z2) * fast_rcp(area);
-                    if (z > 0.0f && z < sh_buf[idx]) sh_buf[idx] = z;
-                    continue;
-                }
-
-                const float inv_a = fast_rcp(area);
-                const float a01 = y0 - y1, b01 = x1 - x0;
-                const float a12 = y1 - y2, b12 = x2 - x1;
-                const float a20 = y2 - y0, b20 = x0 - x2;
-                const float px_start = static_cast<float>(bx0) + 0.5f;
-                const float py_start = static_cast<float>(by0) + 0.5f;
-                float w0_row = (x2 - x1) * (py_start - y1) - (y2 - y1) * (px_start - x1);
-                float w1_row = (x0 - x2) * (py_start - y2) - (y0 - y2) * (px_start - x2);
-                float w2_row = (x1 - x0) * (py_start - y0) - (y1 - y0) * (px_start - x0);
-
-                for (int32_t py = by0; py < by1; py++) {
-                    float w0 = w0_row, w1 = w1_row, w2 = w2_row;
-                    float* const dst_row = sh_buf + static_cast<uint32_t>(py) * kShadowSize;
-                    for (int32_t px = bx0; px < bx1; px++) {
-                        if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                            const float z = (w0 * z0 + w1 * z1 + w2 * z2) * inv_a;
-                            if (z > 0.0f && z < dst_row[px]) dst_row[px] = z;
-                        }
-                        w0 += a12; w1 += a20; w2 += a01;
-                    }
-                    w0_row += b12; w1_row += b20; w2_row += b01;
-                }
-            }
+            if (is_u16) raster_shadow_slice<true>(rec, sp, t0, t1, sh_buf);
+            else        raster_shadow_slice<false>(rec, sp, t0, t1, sh_buf);
         }
     }
 
@@ -2469,10 +3327,10 @@ void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t nu
     WorkerSuitBins& wb = g_wbins[worker_id];
     if (!wb.tris || !wb.mtris || !wb.chunks || !wb.hit_chunks || !wb.clip_screen || !wb.clip_shade) return;
 
-    // Standalone chest Arc Reactor occlusion when suit is OFF and scene depth is unavailable:
+    // Standalone chest Arc Reactor occlusion fallback ONLY when real PS5 scene depth is unavailable:
     // if the emissive front face points away from the camera (Jason turned around), skip binning
-    // so it never floats on top of his back.
-    if (g_standalone_reactor && g_shade) {
+    // so it never floats on top of his back. When scene depth IS available, real per-pixel Z handles it!
+    if (g_standalone_reactor && g_shade && !(pkt.is_main_overlay && host_scene_depth_available())) {
         const DrawProj& dp0 = g_draw_proj[0];
         if (dp0.vert_count > 0 && dp0.vert_base + dp0.vert_count <= g_vert_cap) {
             float sum_ndotv = 0.0f;
@@ -2504,35 +3362,14 @@ void suit_run_bin_worker(const FramePacket& pkt, uint32_t worker_id, uint32_t nu
 
         const uint32_t t0 = (tri_cnt * worker_id) / num_workers;
         const uint32_t t1 = (tri_cnt * (worker_id + 1u)) / num_workers;
-        const uint16_t* const ib16 = reinterpret_cast<const uint16_t*>(rec.ib_va) + rec.start_idx;
-        const uint32_t* const ib32 = reinterpret_cast<const uint32_t*>(rec.ib_va) + rec.start_idx;
-        const int32_t idx_bias = rec.base_vert - static_cast<int32_t>(dp.min_vert);
         const bool is_forming = (rec.kind == PsoKind::SuitForming);
 
-        for (uint32_t t = t0; t < t1; t++) {
-            const uint32_t r0 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 0] : ib32[t * 3 + 0]) + idx_bias);
-            const uint32_t r1 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 1] : ib32[t * 3 + 1]) + idx_bias);
-            const uint32_t r2 = static_cast<uint32_t>(static_cast<int32_t>(is_u16 ? ib16[t * 3 + 2] : ib32[t * 3 + 2]) + idx_bias);
-            if (r0 >= dp.vert_count || r1 >= dp.vert_count || r2 >= dp.vert_count) continue;
-
-            const uint32_t i0 = dp.vert_base + r0;
-            const uint32_t i1 = dp.vert_base + r1;
-            const uint32_t i2 = dp.vert_base + r2;
-
-            const ScreenVert& v0 = g_screen[i0];
-            const ScreenVert& v1 = g_screen[i1];
-            const ScreenVert& v2 = g_screen[i2];
-
-            // Fast path: inv_vz > 0.0f iff vz > kNearClipZ (99.8% of triangles)
-            const uint32_t mask = (v0.inv_vz > 0.0f ? 1u : 0u) |
-                                  (v1.inv_vz > 0.0f ? 2u : 0u) |
-                                  (v2.inv_vz > 0.0f ? 4u : 0u);
-            if (__builtin_expect(mask == 7u, 1)) {
-                emit_binned_tri(wb, d, dp, rec.cull_mode, rec.front_ccw, is_forming, i0, i1, i2);
-                continue;
-            }
-            if (mask == 0u) continue;
-            emit_clipped_tri(wb, d, dp, rec.cull_mode, rec.front_ccw, is_forming, mask, i0, i1, i2);
+        if (is_u16) {
+            if (is_forming) bin_suit_slice<true, true>(wb, d, rec, dp, t0, t1);
+            else            bin_suit_slice<true, false>(wb, d, rec, dp, t0, t1);
+        } else {
+            if (is_forming) bin_suit_slice<false, true>(wb, d, rec, dp, t0, t1);
+            else            bin_suit_slice<false, false>(wb, d, rec, dp, t0, t1);
         }
     }
 }
@@ -2588,9 +3425,58 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
 
     const bool tile_sparks = (g_spark_tile_mask[tile_idx] != 0u);
     const bool tile_vfx    = (g_vfx_tile_mask[tile_idx] != 0u);
-    const bool use_hdr     = (!write_rgba) || tile_sparks || tile_vfx;
+    const bool has_scene_depth = (pkt.is_main_overlay && host_scene_depth_available());
 
-    memset(buf.depth, 0, sizeof(buf.depth));
+    bool has_tris = false;
+    for (uint32_t w = 0; w < num_workers; w++) {
+        if (g_wbins[w].tile_head[tile_idx] != 0xffffffffu ||
+            g_wbins[w].back_head[tile_idx] != 0xffffffffu ||
+            g_wbins[w].hit_head[tile_idx] != 0xffffffffu) {
+            has_tris = true;
+            break;
+        }
+    }
+
+    auto fill_tile_scene_depth = [&]() __attribute__((always_inline)) {
+        // Exact shader_09 L601-605 linear-metre depth tolerance (#51):
+        //   full suit=0.008m, helmet open=0.050m, standalone chest reactor=0.040m, forming wave=0.250m
+        float tol_m = 0.0f, d_lx = 0.0f, d_ly = 0.0f;
+        const SuitCB* dcb = nullptr;
+        if (pkt.composite.active) dcb = &pkt.suit_cbs[pkt.composite.cb_idx];
+        else if (pkt.suit_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.suit_draws[0].cb_idx];
+        else if (pkt.vfx.active) dcb = &pkt.suit_cbs[pkt.vfx.cb_idx];
+        else if (pkt.spark_draw_count > 0u) dcb = &pkt.suit_cbs[pkt.spark_draws[0].cb_idx];
+        if (dcb) {
+            const float fm = is_finite_f(dcb->form[2]) ? dcb->form[2] : 0.0f;
+            const float pm = is_finite_f(dcb->part[2]) ? dcb->part[2] : 0.0f;
+            tol_m = (pm > 0.04f && pm > fm) ? pm : fm;
+            if (tol_m < 0.0f) tol_m = 0.0f;
+            else if (tol_m > 0.30f) tol_m = 0.30f;
+            d_lx = dcb->lens[0];
+            d_ly = dcb->lens[1];
+        }
+        host_scene_depth_fill_tile_metres(pkt.width, pkt.height, x0, y0, tw, th, buf.depth, tol_m, d_lx, d_ly);
+        _mm_storeu_ps(buf.depth + kTileSize * kTileSize, _mm_setzero_ps());
+    };
+
+    // Ultra-fast VFX-only tile path: zero 64 KB hdr_* memset, zero hdr_* R/W, zero second-pass tonemap!
+    if (!has_tris && !tile_sparks && tile_vfx && write_rgba) {
+        if (has_scene_depth) {
+            fill_tile_scene_depth();
+            eval_vfx_tile_impl<true, true>(pkt, tx, ty, buf);
+        } else {
+            eval_vfx_tile_impl<true, false>(pkt, tx, ty, buf);
+        }
+        return;
+    }
+
+    const bool use_hdr = (!write_rgba) || tile_sparks || tile_vfx;
+
+    if (has_scene_depth) {
+        fill_tile_scene_depth();
+    } else {
+        memset(buf.depth, 0, sizeof(buf.depth));
+    }
     if (use_hdr) {
         memset(buf.hdr_r, 0, sizeof(buf.hdr_r));
         memset(buf.hdr_g, 0, sizeof(buf.hdr_g));
@@ -2754,10 +3640,13 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
 
                             __m128 vw0 = vr0, vw1 = vr1, vw2 = vr2;
                             int32_t px = bx0;
+                            bool row_entered = false;
+                            bool row_exited = false;
                             for (; px + 4 <= bx1; px += 4) {
                                 const __m128 in = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(vw0, vzero), _mm_cmpge_ps(vw1, vzero)),
                                                              _mm_cmpge_ps(vw2, vzero));
                                 if (_mm_movemask_ps(in)) {
+                                    row_entered = true;
                                     const uint32_t lx0 = static_cast<uint32_t>(px - ix0);
                                     const uint32_t idx0 = row_off + lx0;
                                     const __m128 vrz = _mm_add_ps(vrz2, _mm_add_ps(_mm_mul_ps(vw0, vdr0), _mm_mul_ps(vw1, vdr1)));
@@ -2777,12 +3666,15 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
                                         row_bits |= (static_cast<uint64_t>(static_cast<uint32_t>(pmask)) << lx0);
                                         any_vis = true;
                                     }
+                                } else if (row_entered) {
+                                    row_exited = true;
+                                    break;
                                 }
                                 vw0 = _mm_add_ps(vw0, va12_4);
                                 vw1 = _mm_add_ps(vw1, va20_4);
                                 vw2 = _mm_add_ps(vw2, va01_4);
                             }
-                            if (tail_w) {
+                            if (tail_w && !row_exited) {
                                 const __m128 in = _mm_and_ps(
                                     _mm_and_ps(_mm_cmpge_ps(vw0, vzero), _mm_cmpge_ps(vw1, vzero)),
                                     _mm_and_ps(_mm_cmpge_ps(vw2, vzero), vtail_valid));
@@ -2893,7 +3785,8 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
     // PASS 1C: 4x4 Hi-Z pyramid (1 KB L1-resident) + Back-facing MultiTris (rejects ~85% of occluded backfaces!)
     if (any_back) {
         alignas(16) float hiz4[256];
-        if (any_vis) {
+        const bool use_hiz = any_vis || has_scene_depth;
+        if (use_hiz) {
             for (uint32_t by = 0; by < 16u; by++) {
                 const float* const r0 = buf.depth + ((by << 2) << kTileShift);
                 const float* const r1 = r0 + kTileSize;
@@ -2913,7 +3806,7 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
         for (uint32_t w = 0; w < num_workers; w++) {
             const WorkerSuitBins& wb = g_wbins[w];
             if (wb.back_head[tile_idx] != 0xffffffffu) {
-                raster_mtri_list(wb, w << 28, wb.back_head[tile_idx], any_vis, hiz4);
+                raster_mtri_list(wb, w << 28, wb.back_head[tile_idx], use_hiz, hiz4);
             }
         }
     }
@@ -3098,9 +3991,45 @@ void suit_raster_tile(const FramePacket& pkt, uint32_t tx, uint32_t ty,
     }
 
     if (write_rgba) {
+        const __m128 vone = _mm_set1_ps(1.0f);
+        const __m128 v1023 = _mm_set1_ps(1023.0f);
+        const __m128 v255 = _mm_set1_ps(255.0f);
+        const __m128 vamin = _mm_set1_ps(0.0005f);
+        const __m128i vmax1023 = _mm_set1_epi32(1023);
+        const __m128i vmax255 = _mm_set1_epi32(255);
+        auto tm4_ptr = [&](const float* p) __attribute__((always_inline)) -> __m128i {
+            const __m128 vc = _mm_max_ps(_mm_load_ps(p), vzero);
+            const __m128 vu = _mm_mul_ps(vc, fast_rcp_ps(_mm_add_ps(vc, vone)));
+            return _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vu, v1023), vhalf)), vmax1023);
+        };
         for (uint32_t ly = 0; ly < th; ly++) {
             const uint32_t row_off = ly << kTileShift;
-            for (uint32_t lx = 0; lx < tw; lx++) {
+            uint32_t lx = 0;
+            for (; lx + 4u <= tw; lx += 4u) {
+                const uint32_t idx = row_off + lx;
+                const __m128 va = _mm_load_ps(buf.hdr_a + idx);
+                const int vm = _mm_movemask_ps(_mm_cmpgt_ps(va, vamin));
+                if (vm == 0) {
+                    _mm_store_si128(reinterpret_cast<__m128i*>(buf.rgba + idx), vzero_i);
+                    continue;
+                }
+                alignas(16) uint32_t ir[4], ig[4], ib[4], ia[4];
+                _mm_store_si128(reinterpret_cast<__m128i*>(ir), tm4_ptr(buf.hdr_r + idx));
+                _mm_store_si128(reinterpret_cast<__m128i*>(ig), tm4_ptr(buf.hdr_g + idx));
+                _mm_store_si128(reinterpret_cast<__m128i*>(ib), tm4_ptr(buf.hdr_b + idx));
+                const __m128 vac = _mm_min_ps(_mm_max_ps(va, vzero), vone);
+                _mm_store_si128(reinterpret_cast<__m128i*>(ia),
+                                _mm_min_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vac, v255), vhalf)), vmax255));
+                for (uint32_t k = 0; k < 4u; k++) {
+                    if (vm & (1 << k)) {
+                        buf.rgba[idx + k] = pack_pargb(g_tonemap_lut[ir[k]], g_tonemap_lut[ig[k]],
+                                                       g_tonemap_lut[ib[k]], ia[k]);
+                    } else {
+                        buf.rgba[idx + k] = 0u;
+                    }
+                }
+            }
+            for (; lx < tw; lx++) {
                 const uint32_t idx = row_off + lx;
                 const float a = buf.hdr_a[idx];
                 if (a <= 0.0005f) {

@@ -143,18 +143,75 @@ WorldKeepAnimDiag g_keep_anim_last{};
 #if defined(VP_PS5) && defined(VP_WORLD_PED_ANIM_HOOK_SLOT) && defined(VP_WORLD_PED_ANIM_HOOK_ORIG) && defined(VP_WORLD_PED_ANIM_COMP6)
 WorldAnimLodHookState g_anim_lod_hook{};
 uint32_t g_anim_lod_hook_installed = 0;
+uint32_t g_vis_clear_hook_installed = 0;
+
+void load_ped_vis_lod_vas(uint64_t* va_pool, uint64_t* va_vis, uint64_t* va_anim_part, uint64_t* va_lod_slot) {
+    uint64_t pool = 0, vis = 0, anim_part = 0, lod_slot = 0;
+#if defined(VP_WORLD_ENTITY_POOL_TABLE)
+    pool = VP_WORLD_ENTITY_POOL_TABLE;
+#endif
+#if defined(VP_WORLD_VIS_BITSET_TABLE)
+    vis = VP_WORLD_VIS_BITSET_TABLE;
+#endif
+#if defined(VP_WORLD_ENTITY_ANIM_PART)
+    anim_part = VP_WORLD_ENTITY_ANIM_PART;
+#endif
+#if defined(VP_WORLD_ANIM_LOD_SLOT)
+    lod_slot = VP_WORLD_ANIM_LOD_SLOT;
+#endif
+    __asm__("" : "+r"(pool), "+r"(vis), "+r"(anim_part), "+r"(lod_slot));
+    *va_pool = pool;
+    *va_vis = vis;
+    *va_anim_part = anim_part;
+    *va_lod_slot = lod_slot;
+}
+
+void load_vis_clear_vas(uint64_t* va_vis_graph, uint64_t* va_vis_clear_orig) {
+    uint64_t graph = 0, orig = 0;
+#if defined(VP_WORLD_VIS_GRAPH)
+    graph = VP_WORLD_VIS_GRAPH;
+#endif
+#if defined(VP_WORLD_VIS_CLEAR_TASK_ORIG)
+    orig = VP_WORLD_VIS_CLEAR_TASK_ORIG;
+#endif
+    __asm__("" : "+r"(graph), "+r"(orig));
+    *va_vis_graph = graph;
+    *va_vis_clear_orig = orig;
+}
 
 bool on_ped_anim_lod(uint64_t lod_node) {
     uint64_t va_comp6 = VP_WORLD_PED_ANIM_COMP6;
     uint64_t va_orig = VP_WORLD_PED_ANIM_HOOK_ORIG;
     __asm__("" : "+r"(va_comp6), "+r"(va_orig));
+    uint64_t va_pool = 0, va_vis = 0, va_anim_part = 0, va_lod_slot = 0;
+    load_ped_vis_lod_vas(&va_pool, &va_vis, &va_anim_part, &va_lod_slot);
     const auto get_comp6 = [va_comp6](uint32_t eid) -> uint64_t {
         return va_comp6 ? fn<uint64_t(uint32_t)>(va_comp6)(eid) : 0;
+    };
+    const auto get_anim_part = [va_anim_part](uint32_t eid) -> uint64_t {
+        return va_anim_part ? fn<uint64_t(uint32_t)>(va_anim_part)(eid) : 0;
     };
     const auto orig = [va_orig](uint64_t node) -> bool {
         return va_orig ? fn<bool(uint64_t)>(va_orig)(node) : false;
     };
-    return world_ped_anim_lod_dispatch(&g_anim_lod_hook, lod_node, get_comp6, orig);
+    return world_ped_anim_lod_dispatch(&g_anim_lod_hook, lod_node, get_comp6, get_anim_part,
+                                       va_pool, va_vis, va_lod_slot, orig);
+}
+
+bool on_vis_clear_task(uint64_t ctx) {
+    uint64_t va_vis_graph = 0, va_vis_clear_orig = 0;
+    load_vis_clear_vas(&va_vis_graph, &va_vis_clear_orig);
+    (void)va_vis_graph;
+    uint64_t va_pool = 0, va_vis = 0, va_anim_part = 0, va_lod_slot = 0;
+    load_ped_vis_lod_vas(&va_pool, &va_vis, &va_anim_part, &va_lod_slot);
+    const auto get_anim_part = [va_anim_part](uint32_t eid) -> uint64_t {
+        return va_anim_part ? fn<uint64_t(uint32_t)>(va_anim_part)(eid) : 0;
+    };
+    const auto orig = [va_vis_clear_orig](uint64_t c) -> bool {
+        return va_vis_clear_orig ? fn<bool(uint64_t)>(va_vis_clear_orig)(c) : false;
+    };
+    return world_vis_clear_post_dispatch(&g_anim_lod_hook, ctx, get_anim_part,
+                                         va_pool, va_vis, va_lod_slot, orig);
 }
 #endif
 }
@@ -407,9 +464,17 @@ bool world_ped_keep_anim_target(uint64_t real_entity) {
 
     const uint64_t prev_target = __atomic_load_n(&g_anim_lod_hook.target_entity, __ATOMIC_ACQUIRE);
     if (prev_target != real_entity) {
+        __atomic_store_n(&g_anim_lod_hook.lod_comp, uint64_t{0}, __ATOMIC_RELAXED);
         __atomic_store_n(&g_anim_lod_hook.hits, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_anim_lod_hook.reasserted, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.vis_reasserted, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.vis_clear_hits, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_anim_lod_hook.last_prev, uint8_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.vis_last_prev, uint8_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.lod_e2_prev, uint8_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.lod_e8_prev, uint8_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.lod_f119_prev, uint8_t{0}, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_anim_lod_hook.lod_cd116_prev, uint8_t{0}, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_anim_lod_hook.target_entity, real_entity, __ATOMIC_RELEASE);
 
@@ -417,6 +482,39 @@ bool world_ped_keep_anim_target(uint64_t real_entity) {
         const uint64_t rep = reinterpret_cast<uint64_t>(&on_ped_anim_lod);
         if (world_swap_fn_slot(va_slot, va_orig, rep) || at<uint64_t>(va_slot) == rep) {
             __atomic_store_n(&g_anim_lod_hook_installed, 1u, __ATOMIC_RELEASE);
+        }
+    }
+
+    if (__atomic_load_n(&g_vis_clear_hook_installed, __ATOMIC_ACQUIRE) == 0u) {
+        uint64_t va_vis_graph = 0, va_vis_clear_orig = 0;
+        load_vis_clear_vas(&va_vis_graph, &va_vis_clear_orig);
+        const uint64_t rep_vis = reinterpret_cast<uint64_t>(&on_vis_clear_task);
+        const uint64_t vis_slot = world_resolve_vis_clear_fn_slot(va_vis_graph, va_vis_clear_orig, rep_vis);
+        if (vis_slot && (world_swap_fn_slot(vis_slot, va_vis_clear_orig, rep_vis) || at<uint64_t>(vis_slot) == rep_vis)) {
+            __atomic_store_n(&g_vis_clear_hook_installed, 1u, __ATOMIC_RELEASE);
+        }
+    }
+
+    // Immediately assert visibility bitset + anim_lod_comp so there is zero gap before the next cb[0] pass.
+    uint64_t va_pool = 0, va_vis = 0, va_anim_part = 0, va_lod_slot = 0;
+    load_ped_vis_lod_vas(&va_pool, &va_vis, &va_anim_part, &va_lod_slot);
+    uint8_t vis_prev = 0;
+    if (world_entity_mark_vis_drawn(real_entity, va_pool, va_vis, &vis_prev)) {
+        g_keep_anim_last.vis_last_prev = vis_prev;
+    }
+    const uint32_t eid = at<uint32_t>(real_entity + kEntityNumber);
+    if (eid != kNobody && va_anim_part && va_lod_slot) {
+        const auto get_anim_part = [va_anim_part](uint32_t id) -> uint64_t {
+            return fn<uint64_t(uint32_t)>(va_anim_part)(id);
+        };
+        const uint64_t lod_comp = world_ped_resolve_anim_lod_comp(eid, get_anim_part, va_lod_slot);
+        uint8_t pe2 = 0, pe8 = 0, pf119 = 0, pcd116 = 0;
+        if (lod_comp && world_ped_force_anim_lod_comp(lod_comp, &pe2, &pe8, &pf119, &pcd116)) {
+            g_keep_anim_last.lod_comp = lod_comp;
+            g_keep_anim_last.lod_e2_prev = pe2;
+            g_keep_anim_last.lod_e8_prev = pe8;
+            g_keep_anim_last.lod_f119_prev = pf119;
+            g_keep_anim_last.lod_cd116_prev = pcd116;
         }
     }
     return __atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) != 0u;
@@ -438,6 +536,15 @@ void world_ped_keep_anim_uninstall() {
         for (uint32_t spins = 0; spins < 100000u && __atomic_load_n(&g_anim_lod_hook.inflight, __ATOMIC_ACQUIRE) != 0u; spins++)
             __builtin_ia32_pause();
     }
+    if (__atomic_exchange_n(&g_vis_clear_hook_installed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        uint64_t va_vis_graph = 0, va_vis_clear_orig = 0;
+        load_vis_clear_vas(&va_vis_graph, &va_vis_clear_orig);
+        const uint64_t rep_vis = reinterpret_cast<uint64_t>(&on_vis_clear_task);
+        const uint64_t vis_slot = world_resolve_vis_clear_fn_slot(va_vis_graph, rep_vis, va_vis_clear_orig);
+        if (vis_slot && va_vis_clear_orig) world_swap_fn_slot(vis_slot, rep_vis, va_vis_clear_orig);
+        for (uint32_t spins = 0; spins < 100000u && __atomic_load_n(&g_anim_lod_hook.vis_clear_inflight, __ATOMIC_ACQUIRE) != 0u; spins++)
+            __builtin_ia32_pause();
+    }
 #endif
 }
 
@@ -453,8 +560,22 @@ WorldKeepAnimDiag world_ped_keep_anim_diag() {
     d.hook_orig = va_orig;
     d.hook_hits = __atomic_load_n(&g_anim_lod_hook.hits, __ATOMIC_RELAXED);
     d.hook_reasserted = __atomic_load_n(&g_anim_lod_hook.reasserted, __ATOMIC_RELAXED);
+    d.vis_reasserted = __atomic_load_n(&g_anim_lod_hook.vis_reasserted, __ATOMIC_RELAXED);
+    d.vis_clear_hits = __atomic_load_n(&g_anim_lod_hook.vis_clear_hits, __ATOMIC_RELAXED);
     d.hook_last_prev = __atomic_load_n(&g_anim_lod_hook.last_prev, __ATOMIC_RELAXED);
+    if (d.hook_hits > 0u || d.vis_clear_hits > 0u) {
+        d.vis_last_prev = __atomic_load_n(&g_anim_lod_hook.vis_last_prev, __ATOMIC_RELAXED);
+        const uint64_t h_lod = __atomic_load_n(&g_anim_lod_hook.lod_comp, __ATOMIC_RELAXED);
+        if (h_lod) {
+            d.lod_comp = h_lod;
+            d.lod_e2_prev = __atomic_load_n(&g_anim_lod_hook.lod_e2_prev, __ATOMIC_RELAXED);
+            d.lod_e8_prev = __atomic_load_n(&g_anim_lod_hook.lod_e8_prev, __ATOMIC_RELAXED);
+            d.lod_f119_prev = __atomic_load_n(&g_anim_lod_hook.lod_f119_prev, __ATOMIC_RELAXED);
+            d.lod_cd116_prev = __atomic_load_n(&g_anim_lod_hook.lod_cd116_prev, __ATOMIC_RELAXED);
+        }
+    }
     d.hook_installed = __atomic_load_n(&g_anim_lod_hook_installed, __ATOMIC_ACQUIRE) != 0u;
+    d.vis_clear_installed = __atomic_load_n(&g_vis_clear_hook_installed, __ATOMIC_ACQUIRE) != 0u;
 #endif
     return d;
 }

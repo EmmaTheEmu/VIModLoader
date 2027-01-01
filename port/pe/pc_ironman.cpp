@@ -610,14 +610,19 @@ void refresh_hidden_ped(const WorldRef& ped) {
         sync_attached_props_hidden(real, g_vis_hidden_mask);
     }
     if (eid != kNobody) vp::world_ped_keep_anim(eid, true);
-    if (!g_vis_hook_diag_logged) {
+    if (!g_vis_hook_diag_logged && (ped.a || ped.b)) {
         g_vis_hidden_ticks++;
         const WorldKeepAnimDiag d = vp::world_ped_keep_anim_diag();
         if (d.hook_hits >= 30u || g_vis_hidden_ticks >= 120u) {
             g_vis_hook_diag_logged = true;
-            logf("[pe] ironman: keep-anim hook %s (hits=%u reasserted=%u last_prev=%02X ticks=%u target=%#llx)",
-                 d.hook_hits ? "active" : "silent",
-                 d.hook_hits, d.hook_reasserted, d.hook_last_prev, g_vis_hidden_ticks,
+            logf("[pe] ironman: keep-anim hook %s (cb0_hits=%u reasserted=%u last_prev=%02X vis_clr=%d (hits=%u) vis_reasserted=%u vis_prev=%X lod=%#llx e2=%02X e8=%02X f119=%02X cd116=%02X frames=%u target=%#llx)",
+                 (d.hook_hits || d.vis_clear_hits) ? "active" : "silent",
+                 d.hook_hits, d.hook_reasserted, d.hook_last_prev,
+                 d.vis_clear_installed ? 1 : 0, d.vis_clear_hits,
+                 d.vis_reasserted, d.vis_last_prev,
+                 static_cast<unsigned long long>(d.lod_comp),
+                 d.lod_e2_prev, d.lod_e8_prev, d.lod_f119_prev, d.lod_cd116_prev,
+                 g_vis_hidden_ticks,
                  static_cast<unsigned long long>(d.target_entity));
         }
     }
@@ -667,10 +672,14 @@ void iron_vis_sync(uint64_t pc_ped_view) {
         if (!g_vis_diag_logged) {
             g_vis_diag_logged = true;
             const WorldKeepAnimDiag d = vp::world_ped_keep_anim_diag();
-            logf("[pe] ironman: keep-anim comp6=%#llx (+213:%02X->%02X) pflags=%#llx (+4c:%02X->%02X) hook=%d (slot=%#llx cur=%#llx orig=%#llx)",
+            logf("[pe] ironman: keep-anim comp6=%#llx (+213:%02X->%02X) pflags=%#llx (+4c:%02X->%02X) vis=%X lod=%#llx (e2:%02X e8:%02X f119:%02X cd116:%02X) cb0=%d vis_clr=%d (slot=%#llx cur=%#llx orig=%#llx)",
                  static_cast<unsigned long long>(d.comp6), d.comp6_before, d.comp6_after,
                  static_cast<unsigned long long>(d.ped_flags), d.ped_flags_before, d.ped_flags_after,
+                 d.vis_last_prev,
+                 static_cast<unsigned long long>(d.lod_comp),
+                 d.lod_e2_prev, d.lod_e8_prev, d.lod_f119_prev, d.lod_cd116_prev,
                  d.hook_installed ? 1 : 0,
+                 d.vis_clear_installed ? 1 : 0,
                  static_cast<unsigned long long>(d.hook_slot),
                  static_cast<unsigned long long>(d.hook_slot_val),
                  static_cast<unsigned long long>(d.hook_orig));

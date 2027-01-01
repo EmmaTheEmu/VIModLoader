@@ -1560,6 +1560,555 @@ void test_anim_lod_hook_reasserts_comp6_before_orig() {
     T_GE(g_keep_anim_uninstall_calls, 1);
 }
 
+// ---------------------------------------------------------------------------
+// Test 13: P1 Post-cull visibility bitset (0xdacea70 / 0xeab5c20) atomic mark
+//          preserves neighboring nibbles & shadow bits and rejects bad bounds
+// ---------------------------------------------------------------------------
+void test_vis_bitset_mark_drawn_and_bounds() {
+    struct alignas(16) FakeEntityPool {
+        uint64_t base;
+        uint32_t stride;
+        uint32_t pad;
+    };
+    struct alignas(16) FakeVisEntry {
+        uint64_t words;
+        uint32_t dwords;
+        uint32_t bits;
+    };
+    static_assert(sizeof(FakeVisEntry) == kVisTableEntrySize, "FakeVisEntry size");
+
+    constexpr uint32_t kStride = 0x100u;
+    constexpr uint32_t kPedPoolCap = 600u; // matches live PS5 CPed: 75 dwords = 2400 bits = 600 nibbles
+    std::vector<uint8_t> ped_pool_mem(static_cast<size_t>(kPedPoolCap) * kStride, 0);
+    std::vector<uint8_t> type1_pool_mem(16u * kStride, 0);
+    std::vector<uint8_t> type14_pool_mem(16u * kStride, 0);
+
+    FakeEntityPool pools[16]{};
+    pools[1]  = {reinterpret_cast<uint64_t>(type1_pool_mem.data()), kStride, 0};
+    pools[3]  = {reinterpret_cast<uint64_t>(ped_pool_mem.data()), kStride, 0};
+    pools[14] = {reinterpret_cast<uint64_t>(type14_pool_mem.data()), kStride, 0};
+
+    uint64_t pool_table[16]{};
+    pool_table[1]  = reinterpret_cast<uint64_t>(&pools[1]);
+    pool_table[3]  = reinterpret_cast<uint64_t>(&pools[3]);
+    pool_table[14] = reinterpret_cast<uint64_t>(&pools[14]);
+
+    uint32_t ped_words[75]{};
+    uint32_t type1_words[2]{};
+    uint32_t type14_words[2]{};
+
+    FakeVisEntry vis_table[16]{};
+    vis_table[1]  = {reinterpret_cast<uint64_t>(type1_words), 2u, 64u};
+    vis_table[3]  = {reinterpret_cast<uint64_t>(ped_words), 75u, 2400u};
+    vis_table[14] = {reinterpret_cast<uint64_t>(type14_words), 2u, 64u};
+    // Live PS5 type 15 @ 0xdaceb60 is a DIFFERENT global (ptr=0x1) -> MUST be rejected!
+    vis_table[15] = {1ull, 999u, 999u};
+
+    const uint64_t pool_va = reinterpret_cast<uint64_t>(pool_table);
+    const uint64_t vis_va  = reinterpret_cast<uint64_t>(vis_table);
+
+    auto ent_at = [](std::vector<uint8_t>& mem, uint32_t idx, uint8_t etype) -> uint64_t {
+        uint8_t* p = mem.data() + static_cast<size_t>(idx) * kStride;
+        p[kEntityTypeOff] = etype;
+        return reinterpret_cast<uint64_t>(p);
+    };
+
+    // Seed neighbor nibbles in word 0 & word 1 & word 74 to prove zero collateral damage
+    ped_words[0]  = 0xFEDCBA20u; // idx 0 = 0x0, idx 1 = 0x2 (shadow-only), idx 7 = 0xF
+    ped_words[1]  = 0x12345674u; // idx 8 = 0x4, idx 15 = 0x1
+    ped_words[74] = 0x06543210u; // idx 599 = 0x0 (top nibble of last dword)
+
+    uint8_t prev = 0xFF;
+    // idx 0: 0x0 -> 0x9, neighbors untouched
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 0, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x0});
+    T_EQ(ped_words[0], 0xFEDCBA29u);
+
+    // idx 1: 0x2 (shadow pass bit 1) -> 0xB (0x2 | 0x9)
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 1, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x2});
+    T_EQ(ped_words[0], 0xFEDCBAB9u);
+
+    // idx 7: 0xF -> 0xF
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 7, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0xF});
+    T_EQ(ped_words[0], 0xFEDCBAB9u);
+
+    // idx 8: 0x4 -> 0xD, idx 15: 0x1 -> 0x9
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 8, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x4});
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 15, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x1});
+    T_EQ(ped_words[1], 0x9234567Du);
+
+    // idx 599 (last valid CPed slot: bit_off = 2396, bit_off+3 = 2399 < 2400)
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 599, 3), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x0});
+    T_EQ(ped_words[74], 0x96543210u);
+
+    // Min/max valid entity types (1 and 14)
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(type1_pool_mem, 3, 1), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x0});
+    T_EQ(type1_words[0], 0x00009000u);
+    T_CHECK(world_entity_mark_vis_drawn(ent_at(type14_pool_mem, 9, 14), pool_va, vis_va, &prev));
+    T_EQ(prev, uint8_t{0x0});
+    T_EQ(type14_words[1], 0x00000090u);
+
+    // Strict rejection cases: bad types (0, 15, 255), unaligned ptr, before base, OOB bits/dwords, small stride, null tables
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 2, 0), pool_va, vis_va, &prev));
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 2, 15), pool_va, vis_va, &prev));
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 2, 255), pool_va, vis_va, &prev));
+    // Unaligned entity inside pool (offset +0x10)
+    uint8_t* unaligned = ped_pool_mem.data() + 2 * kStride + 0x10;
+    unaligned[kEntityTypeOff] = 3;
+    T_CHECK(!world_entity_mark_vis_drawn(reinterpret_cast<uint64_t>(unaligned), pool_va, vis_va, &prev));
+    // Entity address below pool_base
+    FakeRealEntity outside{};
+    outside.entity_type = 3;
+    pools[3].base = reinterpret_cast<uint64_t>(&outside) + kStride;
+    T_CHECK(!world_entity_mark_vis_drawn(reinterpret_cast<uint64_t>(&outside), pool_va, vis_va, &prev));
+    pools[3].base = reinterpret_cast<uint64_t>(ped_pool_mem.data());
+    // OOB via bits limit (set bits = 4 -> idx 1 has bit_off+3 == 7 >= 4)
+    vis_table[3].bits = 4u;
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 1, 3), pool_va, vis_va, &prev));
+    vis_table[3].bits = 2400u;
+    // OOB via dwords limit
+    vis_table[3].dwords = 1u;
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 8, 3), pool_va, vis_va, &prev));
+    vis_table[3].dwords = 75u;
+    // Stride too small
+    pools[3].stride = 0x40u;
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 0, 3), pool_va, vis_va, &prev));
+    pools[3].stride = kStride;
+    // Null inputs
+    T_CHECK(!world_entity_mark_vis_drawn(0, pool_va, vis_va, &prev));
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 0, 3), 0, vis_va, &prev));
+    T_CHECK(!world_entity_mark_vis_drawn(ent_at(ped_pool_mem, 0, 3), pool_va, 0, &prev));
+}
+
+// ---------------------------------------------------------------------------
+// Test 14: P1 anim_lod_comp resolution (live slot 17, 0x1E/dead skipping) &
+//          exact field forcing without clobbering adjacent bytes
+// ---------------------------------------------------------------------------
+void test_anim_lod_comp_resolve_and_force() {
+    alignas(16) uint8_t container[0x60]{};
+    alignas(16) uint8_t lod_table[0x1A0]{};
+    alignas(16) uint8_t dead_comp[0x140]{};
+    alignas(16) uint8_t live_comp[0x140]{};
+
+    std::memset(lod_table + kAnimLodSlotMapOff, kAnimLodCompNone, (kAnimLodSlotMax + 1) * kAnimLodSlotStride);
+    uint64_t lod_table_va = reinterpret_cast<uint64_t>(lod_table);
+    std::memcpy(container + kAnimLodTableOff, &lod_table_va, 8);
+
+    // Dead comp at idx 2 has +0x12 bit 0x04 set; live comp at idx 5 is active
+    dead_comp[kAnimLodCompFlags12Off] = kAnimLodCompDeadBit;
+    const uint64_t dead_va = reinterpret_cast<uint64_t>(dead_comp);
+    const uint64_t live_va = reinterpret_cast<uint64_t>(live_comp);
+    std::memcpy(lod_table + kAnimLodCompListOff + 2u * 8u, &dead_va, 8);
+    std::memcpy(lod_table + kAnimLodCompListOff + 5u * 8u, &live_va, 8);
+
+    // Live PS5 slot = 17: k=0 is 0x1E (empty), k=1 is idx 1 (null ptr), k=2 is idx 2 (dead), k=3 is idx 5 (live!)
+    const uint64_t slot17_off = kAnimLodSlotMapOff + 17u * kAnimLodSlotStride;
+    lod_table[slot17_off + 0] = kAnimLodCompNone;
+    lod_table[slot17_off + 1] = 1;
+    lod_table[slot17_off + 2] = 2;
+    lod_table[slot17_off + 3] = 5;
+
+    // Also populate boundary slot 21 (k=5 -> idx 5) and slot 0 (all 0x1E)
+    const uint64_t slot21_off = kAnimLodSlotMapOff + 21u * kAnimLodSlotStride;
+    lod_table[slot21_off + 5] = 5;
+
+    auto get_anim_part = [&](uint32_t eid) -> uint64_t {
+        return eid == kPlayerEnt ? reinterpret_cast<uint64_t>(container) : 0;
+    };
+
+    uint8_t slot_byte = 17;
+    const uint64_t slot_va = reinterpret_cast<uint64_t>(&slot_byte);
+
+    T_EQ(world_ped_resolve_anim_lod_comp(kPlayerEnt, get_anim_part, slot_va), live_va);
+
+    slot_byte = 21;
+    T_EQ(world_ped_resolve_anim_lod_comp(kPlayerEnt, get_anim_part, slot_va), live_va);
+
+    slot_byte = 0; // all 0x1E -> 0
+    T_EQ(world_ped_resolve_anim_lod_comp(kPlayerEnt, get_anim_part, slot_va), 0ull);
+
+    slot_byte = 22; // out-of-range (> kAnimLodSlotMax = 21) -> rejected
+    T_EQ(world_ped_resolve_anim_lod_comp(kPlayerEnt, get_anim_part, slot_va), 0ull);
+
+    slot_byte = 255;
+    T_EQ(world_ped_resolve_anim_lod_comp(kPlayerEnt, get_anim_part, slot_va), 0ull);
+
+    slot_byte = 17;
+    T_EQ(world_ped_resolve_anim_lod_comp(kNobody, get_anim_part, slot_va), 0ull);
+    T_EQ(world_ped_resolve_anim_lod_comp(kNpcPedEnt, get_anim_part, slot_va), 0ull);
+
+    // Fill live_comp with canary pattern 0xA5, then set specific fields to verify exact writes & preservation
+    std::memset(live_comp, 0xA5, sizeof(live_comp));
+    live_comp[kAnimLodTargetOff] = 0x07;
+    const uint32_t nonzero_blend = 0x3F800000u;
+    std::memcpy(live_comp + kAnimLodBlendOff, &nonzero_blend, 4);
+    live_comp[kAnimLodStateOff] = 0x03;
+    live_comp[kAnimLodPendingVisOff] = 0x10;
+    live_comp[kAnimLodActiveVisOff] = 0x20;
+    live_comp[kAnimLodSkipCountOff] = 0x04; // read-only telemetry, MUST NOT be overwritten
+    live_comp[kAnimLodFlagsOff] = 0x05;
+
+    uint8_t pe2 = 0, pe8 = 0, pf119 = 0, pcd116 = 0;
+    T_CHECK(world_ped_force_anim_lod_comp(live_va, &pe2, &pe8, &pf119, &pcd116));
+    T_EQ(pe2, uint8_t{0x10});
+    T_EQ(pe8, uint8_t{0x20});
+    T_EQ(pf119, uint8_t{0x05});
+    T_EQ(pcd116, uint8_t{0x04});
+
+    // Verified mutated fields
+    T_EQ(live_comp[kAnimLodTargetOff], uint8_t{0});
+    uint32_t blend_after = 1;
+    std::memcpy(&blend_after, live_comp + kAnimLodBlendOff, 4);
+    T_EQ(blend_after, 0u);
+    T_EQ(live_comp[kAnimLodStateOff], uint8_t{0});
+    T_EQ(live_comp[kAnimLodPendingVisOff], uint8_t{0x1B});
+    T_EQ(live_comp[kAnimLodActiveVisOff], uint8_t{0x2B});
+    T_EQ(live_comp[kAnimLodFlagsOff], uint8_t{0x45});
+    // Read-only skip countdown and all adjacent canary bytes MUST remain untouched!
+    T_EQ(live_comp[kAnimLodSkipCountOff], uint8_t{0x04});
+    const uint64_t canary_offs[] = {
+        0x99, 0x9B, 0x9F, 0xA4, 0xA5, 0xA7, 0xE1, 0xE3, 0xE7, 0xE9, 0x115, 0x117, 0x118, 0x11A
+    };
+    for (uint64_t off : canary_offs) T_EQ(live_comp[off], uint8_t{0xA5});
+
+    T_CHECK(!world_ped_force_anim_lod_comp(0));
+}
+
+// ---------------------------------------------------------------------------
+// Test 15: P1 Full cb[0] (0xe959088 -> 0x54c230) dispatch pipeline:
+//          simulates 0x6a129c0 zeroing 0xdacea70 + 0x5cfd269 wiping comp6+0x213
+//          every frame, verifying 0x54c230 copies 0xdacea70 into lod_node+0xc8,
+//          0x721a90 sees comp6+0x213, and 0x714420 sees anim_lod_comp+0xe8.
+// ---------------------------------------------------------------------------
+void test_cb0_anim_lod_hook_full_vis_comp6_lod_pipeline() {
+    reset_mock_world();
+
+    struct alignas(16) FakeEntityPool {
+        uint64_t base;
+        uint32_t stride;
+        uint32_t pad;
+    };
+    struct alignas(16) FakeVisEntry {
+        uint64_t words;
+        uint32_t dwords;
+        uint32_t bits;
+    };
+    struct alignas(16) FakeLodNode {
+        uint8_t pad0[kPedLodNodeHolderOff];
+        uint64_t holder;
+        uint8_t pad48[0x80];
+        uint8_t vis_byte_c8; // written by 0x54c230 @ 0x54c709 from 0xdacea70 & 0x7
+        uint8_t tail[0x17];
+    };
+    static_assert(offsetof(FakeLodNode, vis_byte_c8) == 0xC8, "FakeLodNode +0xC8");
+
+    // Put player at pool_idx 2 and NPC at pool_idx 5 in a contiguous fake CPed pool
+    FakeRealEntity ped_pool[8]{};
+    ped_pool[2].entity_type = 3;
+    ped_pool[2].entity_id   = kPlayerEnt;
+    ped_pool[5].entity_type = 3;
+    ped_pool[5].entity_id   = kNpcPedEnt;
+
+    FakeEntityPool pools[16]{};
+    pools[3] = {reinterpret_cast<uint64_t>(ped_pool), static_cast<uint32_t>(sizeof(FakeRealEntity)), 0};
+    uint64_t pool_table[16]{};
+    pool_table[3] = reinterpret_cast<uint64_t>(&pools[3]);
+
+    uint32_t vis_words[4]{};
+    FakeVisEntry vis_table[16]{};
+    vis_table[3] = {reinterpret_cast<uint64_t>(vis_words), 4u, 128u};
+
+    alignas(16) uint8_t npc_comp6[0x240]{};
+    alignas(16) uint8_t player_container[0x40]{};
+    alignas(16) uint8_t npc_container[0x40]{};
+    alignas(16) uint8_t player_lod_table[0x1A0]{};
+    alignas(16) uint8_t npc_lod_table[0x1A0]{};
+    alignas(16) uint8_t player_lod_comp[0x140]{};
+    alignas(16) uint8_t npc_lod_comp[0x140]{};
+
+    std::memset(player_lod_table + kAnimLodSlotMapOff, kAnimLodCompNone, (kAnimLodSlotMax + 1) * kAnimLodSlotStride);
+    std::memset(npc_lod_table + kAnimLodSlotMapOff, kAnimLodCompNone, (kAnimLodSlotMax + 1) * kAnimLodSlotStride);
+    uint64_t p_tbl_va = reinterpret_cast<uint64_t>(player_lod_table);
+    uint64_t n_tbl_va = reinterpret_cast<uint64_t>(npc_lod_table);
+    std::memcpy(player_container + kAnimLodTableOff, &p_tbl_va, 8);
+    std::memcpy(npc_container + kAnimLodTableOff, &n_tbl_va, 8);
+    uint64_t p_comp_va = reinterpret_cast<uint64_t>(player_lod_comp);
+    uint64_t n_comp_va = reinterpret_cast<uint64_t>(npc_lod_comp);
+    std::memcpy(player_lod_table + kAnimLodCompListOff + 0, &p_comp_va, 8);
+    std::memcpy(npc_lod_table + kAnimLodCompListOff + 0, &n_comp_va, 8);
+    uint8_t slot_byte = 17;
+    player_lod_table[kAnimLodSlotMapOff + 17u * kAnimLodSlotStride] = 0;
+    npc_lod_table[kAnimLodSlotMapOff + 17u * kAnimLodSlotStride] = 0;
+
+    uint64_t player_holder = reinterpret_cast<uint64_t>(&ped_pool[2]);
+    uint64_t npc_holder    = reinterpret_cast<uint64_t>(&ped_pool[5]);
+    FakeLodNode player_node{};
+    FakeLodNode npc_node{};
+    player_node.holder = reinterpret_cast<uint64_t>(&player_holder);
+    npc_node.holder    = reinterpret_cast<uint64_t>(&npc_holder);
+
+    auto get_comp6 = [&](uint32_t eid) -> uint64_t {
+        if (eid == kPlayerEnt) return reinterpret_cast<uint64_t>(g_mock_comp6);
+        if (eid == kNpcPedEnt) return reinterpret_cast<uint64_t>(npc_comp6);
+        return 0;
+    };
+    auto get_anim_part = [&](uint32_t eid) -> uint64_t {
+        if (eid == kPlayerEnt) return reinterpret_cast<uint64_t>(player_container);
+        if (eid == kNpcPedEnt) return reinterpret_cast<uint64_t>(npc_container);
+        return 0;
+    };
+
+    // Mock 0x54c230: copies entity's 0xdacea70 nibble & 0x7 into lod_node+0xC8 (exact 0x54c6d5..0x54c709 behavior!)
+    auto mock_orig_54c230 = [&](uint64_t node_va) -> bool {
+        auto* const n = reinterpret_cast<FakeLodNode*>(node_va);
+        const uint64_t ent = *reinterpret_cast<const uint64_t*>(n->holder);
+        const uint32_t idx = static_cast<uint32_t>((ent - reinterpret_cast<uint64_t>(ped_pool)) / sizeof(FakeRealEntity));
+        const uint32_t nib = (vis_words[idx >> 3] >> ((idx & 7u) * 4u)) & 0xFu;
+        n->vis_byte_c8 = static_cast<uint8_t>(nib & 0x7u);
+        return true;
+    };
+
+    WorldAnimLodHookState state{};
+    state.target_entity = reinterpret_cast<uint64_t>(&ped_pool[2]);
+
+    const uint64_t pool_va = reinterpret_cast<uint64_t>(pool_table);
+    const uint64_t vis_va  = reinterpret_cast<uint64_t>(vis_table);
+    const uint64_t slot_va = reinterpret_cast<uint64_t>(&slot_byte);
+
+    // Frame 1 (shade / indoors): 0x6a129c0 zeroed vis_words, 0x5cfd269 wiped comp6+0x213, anim_lod_comp cleared
+    std::memset(vis_words, 0, sizeof(vis_words));
+    g_mock_comp6[kPedComp6AnimFlagOff] = 0;
+    player_lod_comp[kAnimLodTargetOff] = 2;
+    player_lod_comp[kAnimLodPendingVisOff] = 0;
+    player_lod_comp[kAnimLodActiveVisOff] = 0;
+    player_lod_comp[kAnimLodSkipCountOff] = 3;
+    player_lod_comp[kAnimLodFlagsOff] = 0;
+
+    T_CHECK(world_ped_anim_lod_dispatch(&state, reinterpret_cast<uint64_t>(&player_node),
+                                        get_comp6, get_anim_part, pool_va, vis_va, slot_va, mock_orig_54c230));
+    // 0x54c230 MUST see bit 0 set in 0xdacea70 -> lod_node+0xC8 == 0x1!
+    T_EQ(player_node.vis_byte_c8, uint8_t{0x1});
+    T_EQ((vis_words[0] >> 8) & 0xFu, 0x9u);
+    T_EQ(g_mock_comp6[kPedComp6AnimFlagOff], kPedComp6AnimKeepBit);
+    T_EQ(player_lod_comp[kAnimLodTargetOff], uint8_t{0});
+    T_EQ(player_lod_comp[kAnimLodPendingVisOff], kAnimLodVisBits);
+    T_EQ(player_lod_comp[kAnimLodActiveVisOff], kAnimLodVisBits);
+    T_EQ(player_lod_comp[kAnimLodFlagsOff], kAnimLodForceFullBit);
+    T_EQ(state.hits, 1u);
+    T_EQ(state.reasserted, 1u);
+    T_EQ(state.vis_reasserted, 1u);
+    T_EQ(state.vis_last_prev, uint8_t{0x0});
+    T_EQ(state.lod_comp, p_comp_va);
+    T_EQ(state.lod_cd116_prev, uint8_t{3});
+
+    // Frame 2 (sunlight): 0x546140 set shadow pass bit 1 (0x2) on player; cb[0] ORs 0x9 -> 0xB, lod_node+0xC8 == 0x3!
+    std::memset(vis_words, 0, sizeof(vis_words));
+    vis_words[0] = (0x2u << 8);
+    T_CHECK(world_ped_anim_lod_dispatch(&state, reinterpret_cast<uint64_t>(&player_node),
+                                        get_comp6, get_anim_part, pool_va, vis_va, slot_va, mock_orig_54c230));
+    T_EQ(player_node.vis_byte_c8, uint8_t{0x3});
+    T_EQ((vis_words[0] >> 8) & 0xFu, 0xBu);
+    T_EQ(state.hits, 2u);
+    T_EQ(state.vis_reasserted, 2u);
+    T_EQ(state.vis_last_prev, uint8_t{0x2});
+
+    // Frame 3 (already marked drawn): vis_reasserted does NOT increment
+    T_CHECK(world_ped_anim_lod_dispatch(&state, reinterpret_cast<uint64_t>(&player_node),
+                                        get_comp6, get_anim_part, pool_va, vis_va, slot_va, mock_orig_54c230));
+    T_EQ(state.hits, 3u);
+    T_EQ(state.vis_reasserted, 2u);
+    T_EQ(state.vis_last_prev, uint8_t{0xB});
+
+    // NPC in the same pool: MUST remain completely untouched!
+    T_CHECK(world_ped_anim_lod_dispatch(&state, reinterpret_cast<uint64_t>(&npc_node),
+                                        get_comp6, get_anim_part, pool_va, vis_va, slot_va, mock_orig_54c230));
+    T_EQ(npc_node.vis_byte_c8, uint8_t{0});
+    T_EQ((vis_words[0] >> 20) & 0xFu, 0x0u);
+    T_EQ(npc_comp6[kPedComp6AnimFlagOff], uint8_t{0});
+    T_EQ(npc_lod_comp[kAnimLodActiveVisOff], uint8_t{0});
+    T_EQ(state.hits, 3u);
+
+    // Unequip (target = 0): player MUST NOT be mutated anymore
+    state.target_entity = 0;
+    std::memset(vis_words, 0, sizeof(vis_words));
+    g_mock_comp6[kPedComp6AnimFlagOff] = 0;
+    player_lod_comp[kAnimLodActiveVisOff] = 0;
+    T_CHECK(world_ped_anim_lod_dispatch(&state, reinterpret_cast<uint64_t>(&player_node),
+                                        get_comp6, get_anim_part, pool_va, vis_va, slot_va, mock_orig_54c230));
+    T_EQ(player_node.vis_byte_c8, uint8_t{0});
+    T_EQ(g_mock_comp6[kPedComp6AnimFlagOff], uint8_t{0});
+    T_EQ(player_lod_comp[kAnimLodActiveVisOff], uint8_t{0});
+    T_EQ(state.inflight, 0u);
+
+    // Canary pointer at comp6+0x218 MUST remain untouched!
+    uint64_t ptr_after = 0;
+    std::memcpy(&ptr_after, g_mock_comp6 + 0x218, 8);
+    T_EQ(ptr_after, kCanaryComp6Ptr);
+}
+
+// ---------------------------------------------------------------------------
+// Test 16: P1 VIS[83] (0xcd1fde0 -> 0x6546f50) post-clear TaskNode hook
+//          closes the zero-gap frame arc between 0x6a129c0 and MAIN[59] cb[0]
+// ---------------------------------------------------------------------------
+void test_vis_clear_task_hook_zero_gap_frame_circle() {
+    reset_mock_world();
+
+    struct alignas(16) FakeEntityPool {
+        uint64_t base;
+        uint32_t stride;
+        uint32_t pad;
+    };
+    struct alignas(16) FakeVisEntry {
+        uint64_t words;
+        uint32_t dwords;
+        uint32_t bits;
+    };
+    struct alignas(16) FakeTaskNode {
+        uint8_t  pad0[kTaskNodeFnOff];
+        uint64_t fn_ptr;
+        uint8_t  pad58[kTaskNodeHashOff - (kTaskNodeFnOff + 8)];
+        uint32_t task_hash;
+        uint8_t  tail[0x20];
+    };
+    static_assert(offsetof(FakeTaskNode, fn_ptr) == kTaskNodeFnOff &&
+                  offsetof(FakeTaskNode, task_hash) == kTaskNodeHashOff, "FakeTaskNode layout");
+
+    struct alignas(16) FakeVisGraph {
+        uint8_t  pad0[kTaskGraphCountOff];
+        uint32_t count;
+        uint64_t nodes;
+        uint8_t  pad48[kVisGraphClearTaskIdxOff - (kTaskGraphNodesOff + 8)];
+        uint32_t clear_idx;
+        uint8_t  tail[0x14];
+    };
+    static_assert(offsetof(FakeVisGraph, count) == kTaskGraphCountOff &&
+                  offsetof(FakeVisGraph, nodes) == kTaskGraphNodesOff &&
+                  offsetof(FakeVisGraph, clear_idx) == kVisGraphClearTaskIdxOff, "FakeVisGraph layout");
+
+    constexpr uint64_t kFakeOrig6546f50 = 0x0000000006546f50ull;
+    constexpr uint64_t kFakeHookFn      = 0x0000000001234580ull;
+
+    FakeTaskNode clear_node{};
+    clear_node.fn_ptr    = kFakeOrig6546f50;
+    clear_node.task_hash = kVisClearTaskHash;
+
+    uint64_t node_ptrs[107]{};
+    node_ptrs[83] = reinterpret_cast<uint64_t>(&clear_node);
+
+    FakeVisGraph vis_graph{};
+    vis_graph.count     = 107u;
+    vis_graph.nodes     = reinterpret_cast<uint64_t>(node_ptrs);
+    vis_graph.clear_idx = 83u;
+
+    uint64_t vis_graph_global = reinterpret_cast<uint64_t>(&vis_graph);
+    const uint64_t global_va  = reinterpret_cast<uint64_t>(&vis_graph_global);
+
+    // 1. Verify strict resolution, CAS install, alt_fn recognition, and rejection of bad hashes/bounds
+    const uint64_t slot = world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn);
+    T_EQ(slot, reinterpret_cast<uint64_t>(&clear_node.fn_ptr));
+    T_CHECK(world_swap_fn_slot(slot, kFakeOrig6546f50, kFakeHookFn));
+    T_EQ(clear_node.fn_ptr, kFakeHookFn);
+    T_EQ(world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn), slot);
+    T_CHECK(world_swap_fn_slot(slot, kFakeHookFn, kFakeOrig6546f50));
+    T_EQ(clear_node.fn_ptr, kFakeOrig6546f50);
+
+    // Wrong hash rejected
+    clear_node.task_hash = 0xDEADBEEFu;
+    T_EQ(world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn), 0ull);
+    clear_node.task_hash = kVisClearTaskHash;
+
+    // Wrong fn ptr rejected
+    clear_node.fn_ptr = 0x0000000006540000ull;
+    T_EQ(world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn), 0ull);
+    clear_node.fn_ptr = kFakeOrig6546f50;
+
+    // OOB index & null graph global rejected
+    vis_graph.clear_idx = 107u;
+    T_EQ(world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn), 0ull);
+    vis_graph.clear_idx = 83u;
+    vis_graph_global = 0;
+    T_EQ(world_resolve_vis_clear_fn_slot(global_va, kFakeOrig6546f50, kFakeHookFn), 0ull);
+    vis_graph_global = reinterpret_cast<uint64_t>(&vis_graph);
+
+    // 2. Simulate full 360-degree frame circle:
+    //    VIS[83] (0x6546f50 -> 0x6a129c0 zeros 0xdacea70) -> post-hook immediately ORs 0x9
+    //    -> async 0x546140 ORs shadow bit 0x2 -> VIS[84.5] / MAIN[56..57] see bit 0 == 1!
+    FakeRealEntity ped_pool[8]{};
+    ped_pool[3].entity_type = 3;
+    ped_pool[3].entity_id   = kPlayerEnt;
+
+    FakeEntityPool pools[16]{};
+    pools[3] = {reinterpret_cast<uint64_t>(ped_pool), static_cast<uint32_t>(sizeof(FakeRealEntity)), 0};
+    uint64_t pool_table[16]{};
+    pool_table[3] = reinterpret_cast<uint64_t>(&pools[3]);
+
+    uint32_t vis_words[4]{};
+    vis_words[0] = 0xFFFFFFFFu;
+    FakeVisEntry vis_table[16]{};
+    vis_table[3] = {reinterpret_cast<uint64_t>(vis_words), 4u, 128u};
+
+    alignas(16) uint8_t container[0x40]{};
+    alignas(16) uint8_t lod_table[0x1A0]{};
+    alignas(16) uint8_t lod_comp[0x140]{};
+    std::memset(lod_table + kAnimLodSlotMapOff, kAnimLodCompNone, (kAnimLodSlotMax + 1) * kAnimLodSlotStride);
+    uint64_t tbl_va = reinterpret_cast<uint64_t>(lod_table);
+    uint64_t cmp_va = reinterpret_cast<uint64_t>(lod_comp);
+    std::memcpy(container + kAnimLodTableOff, &tbl_va, 8);
+    std::memcpy(lod_table + kAnimLodCompListOff, &cmp_va, 8);
+    uint8_t slot_byte = 17;
+    lod_table[kAnimLodSlotMapOff + 17u * kAnimLodSlotStride] = 0;
+
+    auto get_anim_part = [&](uint32_t eid) -> uint64_t {
+        return eid == kPlayerEnt ? reinterpret_cast<uint64_t>(container) : 0;
+    };
+
+    uint64_t seen_ctx = 0;
+    auto mock_orig_6546f50 = [&](uint64_t ctx) -> bool {
+        seen_ctx = ctx;
+        // Exact behavior of 0x6a129c0 inside 0x6546f50: zeroes entire 0xdacea70 table!
+        std::memset(vis_words, 0, sizeof(vis_words));
+        lod_comp[kAnimLodActiveVisOff] = 0;
+        return true;
+    };
+
+    WorldAnimLodHookState state{};
+    state.target_entity = reinterpret_cast<uint64_t>(&ped_pool[3]);
+    const uint64_t pool_va = reinterpret_cast<uint64_t>(pool_table);
+    const uint64_t vis_va  = reinterpret_cast<uint64_t>(vis_table);
+    const uint64_t slot_va = reinterpret_cast<uint64_t>(&slot_byte);
+
+    T_CHECK(world_vis_clear_post_dispatch(&state, 0x12345678ull, get_anim_part, pool_va, vis_va, slot_va, mock_orig_6546f50));
+    T_EQ(seen_ctx, 0x12345678ull);
+    // Immediately upon VIS[83] return (before VIS[84.5] / MAIN[00..58]): player nibble MUST be 0x9!
+    T_EQ((vis_words[0] >> 12) & 0xFu, 0x9u);
+    // Other slots in 0xdacea70 stay cleanly zeroed by 0x6a129c0!
+    T_EQ(vis_words[0] & 0xFFFF0FFFu, 0u);
+    T_EQ(lod_comp[kAnimLodActiveVisOff], kAnimLodVisBits);
+    T_EQ(lod_comp[kAnimLodFlagsOff], kAnimLodForceFullBit);
+    T_EQ(state.vis_clear_hits, 1u);
+    T_EQ(state.vis_reasserted, 1u);
+    T_EQ(state.vis_last_prev, uint8_t{0});
+    T_EQ(state.vis_clear_inflight, 0u);
+
+    // Async 0x546140 shadow culling ORs bit 1 (0x2) on top -> becomes 0xB, preserving bit 0 & bit 3!
+    vis_words[0] |= (0x2u << 12);
+    T_EQ((vis_words[0] >> 12) & 0xFu, 0xBu);
+
+    // Unequip (target = 0): VIS[83] zeroes 0xdacea70 and post-hook leaves player nibble at 0!
+    state.target_entity = 0;
+    T_CHECK(world_vis_clear_post_dispatch(&state, 0xCAFEull, get_anim_part, pool_va, vis_va, slot_va, mock_orig_6546f50));
+    T_EQ((vis_words[0] >> 12) & 0xFu, 0x0u);
+    T_EQ(lod_comp[kAnimLodActiveVisOff], uint8_t{0});
+    T_EQ(state.vis_clear_hits, 1u);
+    T_EQ(state.vis_clear_inflight, 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1583,6 +2132,10 @@ int main() {
     T_RUN(test_idle_stationary_anim_sync_and_frame_tick);
     T_RUN(test_attached_props_hide_and_restore);
     T_RUN(test_anim_lod_hook_reasserts_comp6_before_orig);
+    T_RUN(test_vis_bitset_mark_drawn_and_bounds);
+    T_RUN(test_anim_lod_comp_resolve_and_force);
+    T_RUN(test_cb0_anim_lod_hook_full_vis_comp6_lod_pipeline);
+    T_RUN(test_vis_clear_task_hook_zero_gap_frame_circle);
 
     munmap(g_fake_image, kFakeImageSize);
     return vtest::summary("test_pc_ironman");

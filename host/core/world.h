@@ -62,51 +62,122 @@ struct PoliceFiles {
 bool world_police_files(uint32_t entity, PoliceFiles* out);
 bool world_police_change(uint32_t entity, uint64_t id, uint32_t at, uint32_t was, uint32_t now);
 
-// Verified PS5 01.003.001 ECS component offsets:
+// Verified PS5 01.003.001 ECS component & visibility/LOD offsets:
 // - Ped comp6 (0x723780): +0x210..+0x213 is uint32_t anim/LOD flags (bit 0x04 at +0x213 = 0x04000000,
 //   checked by 0x721a90 @ 0x721eb4 & 0x5ddfca6; cleared every frame by 0x5cfd269 via mask 0xb44bb30 =
 //   0xeb07ffffffffffff; set by native 0x545b9df63bf0c37a @ 0x6f88d3d).
 //   +0x218 is a 64-bit pointer returned by 0x725510 (NEVER touch +0x218..+0x21F!).
-// - Ped anim/LOD callback slot: .bss 0xe959098 (cb[2] in 0xe959028+0x60) -> 0x721a90 (sole ref in eboot;
-//   dispatched by 0x54e8e0 as bool(uint64_t lod_node), with entity at *(*(lod_node + 0x40))).
+// - Ped anim/LOD callback slot: .bss 0xe959088 (cb[0] in 0xe959028+0x60) -> 0x54c230 (registered once
+//   at boot in 0x4923120; dispatched first by 0x54e8e0 as bool(uint64_t lod_node), with entity at
+//   *(*(lod_node + 0x40))). Runs BEFORE 0x54c230 copies 0xdacea70 & 0x7 into lod_node+0xc8 and BEFORE
+//   cb[2] (0x721a90) and downstream anim/MoVE/IK/LOD passes (0x7146a0, 0x714420, 0x5ddeb70, 0x714180,
+//   0x684e70, 0x5cff6d0, 0x6d29d10).
+// - Post-cull entity visibility bitset: 0xeab5c20 (pool table by entity+0x30 type 1..14; pool+0x00 base,
+//   +0x08 stride) + 0xdacea70 (16-byte entries: +0x00 words ptr, +0x08 dwords, +0x0C bits; 4-bit nibble
+//   per entity). Cleared synchronously inside VIS[83] (0x6546f50 -> sole callers of 0x6a129c0 at
+//   0x6547165 & 0x654952b) before async culling (0x546140, which only atomically ORs bits); never read
+//   by GPU drawlists. Setting bits 0|3 (0x9, matching Rockstar 0x6abaa61..0x6abaac5) keeps hidden ped
+//   animations unthrottled without making the hidden ped draw.
+// - VIS[83] task node slot (zero-gap post-clear hook): .bss 0xcd1fde0 -> VIS graph (+0x3C count, +0x40
+//   TaskNode**, +0x838 task index for 0x6546f50). TaskNode+0xDC == 0x0692AC8F, TaskNode+0x50 == 0x6546f50
+//   (invoked by 0x4e70d0 @ 0x4e7299 as bool(uint64_t ctx)). Post-hooking 0x6546f50 re-marks 0xdacea70 |= 0x9
+//   and forces anim_lod_comp immediately after 0x6a129c0 zeros 0xdacea70, closing the arc across VIS[84..106]
+//   (incl. 0x654ab20->0x714420) and Frame N+1 MAIN[00..58] (incl. MAIN[56..57] 0x6197060/0x6194490) before
+//   MAIN[59] cb[0] runs.
+// - Ped anim LOD component: 0x714640(entity_id) -> +0x30 lod_table; current slot byte at 0xe998f68 (0..21);
+//   6-byte slot map at +0x18 + slot*6 (0x1E = empty); 30-entry ptr array at +0xA0. Matches Rockstar
+//   0x6abaae1..0x6abab76, 0x551015..0x551039, and 0x714420 (+0x9A=0, +0xA0=0, +0xA6=0, +0xE2|=0x0B,
+//   +0xE8|=0x0B, +0x119|=0x40; +0x116 read-only skip countdown telemetry).
 // - Ped flags (0x45b6a0): +0x4C bit 0x80 is persistent always-update config flag (0x6f88d25 / 0x48e3c95).
 // - Attachment ext (0x413850): +0x18 m_AttachChild, +0x20 m_AttachSibling (0x492d8a9 / 0x5d77bd6).
 // - Sub-entities (0x55e800): +0x2C/+0x30 array A, +0x3C/+0x40 array B (0x907ccf / 0x6e81904).
-constexpr uint64_t kPedComp6AnimFlagOff = 0x213;
-constexpr uint8_t  kPedComp6AnimKeepBit = 0x04;
-constexpr uint64_t kPedFlagsKeepAnimOff = 0x4C;
-constexpr uint8_t  kPedFlagsKeepAnimBit = 0x80;
-constexpr uint64_t kPedLodNodeHolderOff = 0x40;
-constexpr uint64_t kAttachExtChildOff   = 0x18;
-constexpr uint64_t kAttachExtSiblingOff = 0x20;
-constexpr uint64_t kSubEntCountAOff     = 0x2C;
-constexpr uint64_t kSubEntListAOff      = 0x30;
-constexpr uint64_t kSubEntCountBOff     = 0x3C;
-constexpr uint64_t kSubEntListBOff      = 0x40;
+constexpr uint64_t kPedComp6AnimFlagOff   = 0x213;
+constexpr uint8_t  kPedComp6AnimKeepBit   = 0x04;
+constexpr uint64_t kPedFlagsKeepAnimOff   = 0x4C;
+constexpr uint8_t  kPedFlagsKeepAnimBit   = 0x80;
+constexpr uint64_t kPedLodNodeHolderOff   = 0x40;
+constexpr uint64_t kEntityTypeOff         = 0x30;
+constexpr uint8_t  kVisEntityTypeMin      = 1;
+constexpr uint8_t  kVisEntityTypeMax      = 14;
+constexpr uint64_t kEntityPoolBaseOff     = 0x00;
+constexpr uint64_t kEntityPoolStrideOff   = 0x08;
+constexpr uint32_t kEntityPoolMinStride   = 0xA0;
+constexpr uint64_t kVisTableEntrySize     = 0x10;
+constexpr uint64_t kVisTableWordsOff      = 0x00;
+constexpr uint64_t kVisTableDwordsOff     = 0x08;
+constexpr uint64_t kVisTableBitsOff       = 0x0C;
+constexpr uint32_t kVisDrawnBits          = 0x9u;
+constexpr uint64_t kAnimLodTableOff       = 0x30;
+constexpr uint64_t kAnimLodSlotMapOff     = 0x18;
+constexpr uint32_t kAnimLodSlotStride     = 6;
+constexpr uint8_t  kAnimLodSlotMax        = 21;
+constexpr uint8_t  kAnimLodCompNone       = 0x1E;
+constexpr uint64_t kAnimLodCompListOff    = 0xA0;
+constexpr uint64_t kAnimLodCompFlags12Off = 0x12;
+constexpr uint8_t  kAnimLodCompDeadBit    = 0x04;
+constexpr uint64_t kAnimLodTargetOff      = 0x9A;
+constexpr uint64_t kAnimLodBlendOff       = 0xA0;
+constexpr uint64_t kAnimLodStateOff       = 0xA6;
+constexpr uint64_t kAnimLodPendingVisOff  = 0xE2;
+constexpr uint64_t kAnimLodActiveVisOff   = 0xE8;
+constexpr uint8_t  kAnimLodVisBits        = 0x0B;
+constexpr uint64_t kAnimLodSkipCountOff     = 0x116;
+constexpr uint64_t kAnimLodFlagsOff         = 0x119;
+constexpr uint8_t  kAnimLodForceFullBit     = 0x40;
+constexpr uint64_t kTaskGraphCountOff       = 0x3C;
+constexpr uint64_t kTaskGraphNodesOff       = 0x40;
+constexpr uint64_t kVisGraphClearTaskIdxOff = 0x838;
+constexpr uint64_t kTaskNodeFnOff           = 0x50;
+constexpr uint64_t kTaskNodeHashOff         = 0xDC;
+constexpr uint32_t kVisClearTaskHash        = 0x0692AC8Fu;
+constexpr uint64_t kAttachExtChildOff       = 0x18;
+constexpr uint64_t kAttachExtSiblingOff     = 0x20;
+constexpr uint64_t kSubEntCountAOff         = 0x2C;
+constexpr uint64_t kSubEntListAOff          = 0x30;
+constexpr uint64_t kSubEntCountBOff         = 0x3C;
+constexpr uint64_t kSubEntListBOff          = 0x40;
 
 struct WorldAnimLodHookState {
     uint64_t target_entity;
+    uint64_t lod_comp;
     uint32_t hits;
     uint32_t reasserted;
+    uint32_t vis_reasserted;
+    uint32_t vis_clear_hits;
     uint32_t inflight;
+    uint32_t vis_clear_inflight;
     uint8_t  last_prev;
+    uint8_t  vis_last_prev;
+    uint8_t  lod_e2_prev;
+    uint8_t  lod_e8_prev;
+    uint8_t  lod_f119_prev;
+    uint8_t  lod_cd116_prev;
 };
 
 struct WorldKeepAnimDiag {
     uint64_t target_entity;
     uint64_t comp6;
     uint64_t ped_flags;
+    uint64_t lod_comp;
     uint64_t hook_slot;
     uint64_t hook_slot_val;
     uint64_t hook_orig;
     uint32_t hook_hits;
     uint32_t hook_reasserted;
+    uint32_t vis_reasserted;
+    uint32_t vis_clear_hits;
     uint8_t  comp6_before;
     uint8_t  comp6_after;
     uint8_t  ped_flags_before;
     uint8_t  ped_flags_after;
     uint8_t  hook_last_prev;
+    uint8_t  vis_last_prev;
+    uint8_t  lod_e2_prev;
+    uint8_t  lod_e8_prev;
+    uint8_t  lod_f119_prev;
+    uint8_t  lod_cd116_prev;
     bool     hook_installed;
+    bool     vis_clear_installed;
 };
 
 inline bool world_valid_ptr(uint64_t p) { return p >= 0x10000 && !(p >> 47); }
@@ -118,9 +189,103 @@ inline bool world_swap_fn_slot(uint64_t slot_va, uint64_t expected, uint64_t rep
                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
-template <class GetComp6Fn, class OrigFn>
+inline bool world_entity_mark_vis_drawn(uint64_t entity, uint64_t pool_table_va, uint64_t vis_table_va,
+                                        uint8_t* prev_nibble_out = nullptr) {
+    if (!world_valid_ptr(entity) || !world_valid_ptr(pool_table_va) || !world_valid_ptr(vis_table_va)) return false;
+    uint8_t etype = 0;
+    __builtin_memcpy(&etype, reinterpret_cast<const void*>(entity + kEntityTypeOff), sizeof etype);
+    if (etype < kVisEntityTypeMin || etype > kVisEntityTypeMax) return false;
+
+    uint64_t pool = 0;
+    __builtin_memcpy(&pool, reinterpret_cast<const void*>(pool_table_va + static_cast<uint64_t>(etype) * 8u), sizeof pool);
+    if (!world_valid_ptr(pool)) return false;
+
+    uint64_t pool_base = 0;
+    uint32_t stride = 0;
+    __builtin_memcpy(&pool_base, reinterpret_cast<const void*>(pool + kEntityPoolBaseOff), sizeof pool_base);
+    __builtin_memcpy(&stride, reinterpret_cast<const void*>(pool + kEntityPoolStrideOff), sizeof stride);
+    if (!world_valid_ptr(pool_base) || stride < kEntityPoolMinStride || entity < pool_base) return false;
+
+    const uint64_t delta = entity - pool_base;
+    if ((delta % stride) != 0) return false;
+    const uint64_t pool_idx = delta / stride;
+    if (pool_idx > 0x0FFFFFFFull) return false;
+
+    const uint64_t vis_entry = vis_table_va + static_cast<uint64_t>(etype) * kVisTableEntrySize;
+    uint64_t words = 0;
+    uint32_t dwords = 0;
+    uint32_t bits = 0;
+    __builtin_memcpy(&words, reinterpret_cast<const void*>(vis_entry + kVisTableWordsOff), sizeof words);
+    __builtin_memcpy(&dwords, reinterpret_cast<const void*>(vis_entry + kVisTableDwordsOff), sizeof dwords);
+    __builtin_memcpy(&bits, reinterpret_cast<const void*>(vis_entry + kVisTableBitsOff), sizeof bits);
+    if (!world_valid_ptr(words) || dwords == 0) return false;
+
+    const uint64_t bit_off = pool_idx * 4ull;
+    const uint64_t word_idx = bit_off >> 5;
+    if (word_idx >= dwords) return false;
+    if (bits != 0 && bit_off + 3ull >= bits) return false;
+
+    const uint32_t shift = static_cast<uint32_t>(bit_off & 0x1Cu);
+    auto* const word_ptr = reinterpret_cast<uint32_t*>(words) + word_idx;
+    const uint32_t prev_word = __atomic_fetch_or(word_ptr, kVisDrawnBits << shift, __ATOMIC_ACQ_REL);
+    if (prev_nibble_out) *prev_nibble_out = static_cast<uint8_t>((prev_word >> shift) & 0xFu);
+    return true;
+}
+
+template <class GetAnimPartFn>
+uint64_t world_ped_resolve_anim_lod_comp(uint32_t entity_id, GetAnimPartFn get_anim_part, uint64_t slot_va) {
+    if (entity_id == kNobody || !world_valid_ptr(slot_va)) return 0;
+    const uint64_t container = get_anim_part(entity_id);
+    if (!world_valid_ptr(container)) return 0;
+    uint64_t lod_table = 0;
+    __builtin_memcpy(&lod_table, reinterpret_cast<const void*>(container + kAnimLodTableOff), sizeof lod_table);
+    if (!world_valid_ptr(lod_table)) return 0;
+    uint8_t slot = 0;
+    __builtin_memcpy(&slot, reinterpret_cast<const void*>(slot_va), sizeof slot);
+    if (slot > kAnimLodSlotMax) return 0;
+
+    const uint64_t slot_off = static_cast<uint64_t>(slot) * kAnimLodSlotStride;
+    for (uint32_t k = 0; k < kAnimLodSlotStride; k++) {
+        uint8_t idx = kAnimLodCompNone;
+        __builtin_memcpy(&idx, reinterpret_cast<const void*>(lod_table + kAnimLodSlotMapOff + slot_off + k), sizeof idx);
+        if (idx >= kAnimLodCompNone) continue;
+        uint64_t comp = 0;
+        __builtin_memcpy(&comp, reinterpret_cast<const void*>(lod_table + kAnimLodCompListOff + static_cast<uint64_t>(idx) * 8u), sizeof comp);
+        if (!world_valid_ptr(comp)) continue;
+        uint8_t flags12 = 0;
+        __builtin_memcpy(&flags12, reinterpret_cast<const void*>(comp + kAnimLodCompFlags12Off), sizeof flags12);
+        if (flags12 & kAnimLodCompDeadBit) continue;
+        return comp;
+    }
+    return 0;
+}
+
+inline bool world_ped_force_anim_lod_comp(uint64_t comp,
+                                          uint8_t* prev_e2 = nullptr,
+                                          uint8_t* prev_e8 = nullptr,
+                                          uint8_t* prev_f119 = nullptr,
+                                          uint8_t* prev_cd116 = nullptr) {
+    if (!world_valid_ptr(comp)) return false;
+    uint8_t cd116 = 0;
+    __builtin_memcpy(&cd116, reinterpret_cast<const void*>(comp + kAnimLodSkipCountOff), sizeof cd116);
+    __atomic_store_n(reinterpret_cast<uint8_t*>(comp + kAnimLodTargetOff), uint8_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<uint32_t*>(comp + kAnimLodBlendOff), uint32_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<uint8_t*>(comp + kAnimLodStateOff), uint8_t{0}, __ATOMIC_RELEASE);
+    const uint8_t pe2 = __atomic_fetch_or(reinterpret_cast<uint8_t*>(comp + kAnimLodPendingVisOff), kAnimLodVisBits, __ATOMIC_ACQ_REL);
+    const uint8_t pe8 = __atomic_fetch_or(reinterpret_cast<uint8_t*>(comp + kAnimLodActiveVisOff), kAnimLodVisBits, __ATOMIC_ACQ_REL);
+    const uint8_t pf119 = __atomic_fetch_or(reinterpret_cast<uint8_t*>(comp + kAnimLodFlagsOff), kAnimLodForceFullBit, __ATOMIC_ACQ_REL);
+    if (prev_e2) *prev_e2 = pe2;
+    if (prev_e8) *prev_e8 = pe8;
+    if (prev_f119) *prev_f119 = pf119;
+    if (prev_cd116) *prev_cd116 = cd116;
+    return true;
+}
+
+template <class GetComp6Fn, class GetAnimPartFn, class OrigFn>
 bool world_ped_anim_lod_dispatch(WorldAnimLodHookState* state, uint64_t lod_node,
-                                 GetComp6Fn get_comp6, OrigFn orig) {
+                                 GetComp6Fn get_comp6, GetAnimPartFn get_anim_part,
+                                 uint64_t pool_table_va, uint64_t vis_table_va,
+                                 uint64_t anim_lod_slot_va, OrigFn orig) {
     if (!state) return orig(lod_node);
     __atomic_add_fetch(&state->inflight, 1u, __ATOMIC_ACQ_REL);
     const uint64_t target = __atomic_load_n(&state->target_entity, __ATOMIC_ACQUIRE);
@@ -131,24 +296,118 @@ bool world_ped_anim_lod_dispatch(WorldAnimLodHookState* state, uint64_t lod_node
             uint64_t ent = 0;
             __builtin_memcpy(&ent, reinterpret_cast<const void*>(holder), sizeof ent);
             if (ent == target) {
+                bool touched = false;
+                uint8_t vis_prev = 0;
+                if (world_entity_mark_vis_drawn(ent, pool_table_va, vis_table_va, &vis_prev)) {
+                    touched = true;
+                    __atomic_store_n(&state->vis_last_prev, vis_prev, __ATOMIC_RELAXED);
+                    if (!(vis_prev & 0x1u))
+                        __atomic_add_fetch(&state->vis_reasserted, 1u, __ATOMIC_RELAXED);
+                }
+
                 uint32_t eid = kNobody;
                 __builtin_memcpy(&eid, reinterpret_cast<const void*>(ent + 0x9C), sizeof eid);
                 if (eid != kNobody) {
                     const uint64_t comp6 = get_comp6(eid);
                     if (world_valid_ptr(comp6)) {
+                        touched = true;
                         auto* const flag = reinterpret_cast<uint8_t*>(comp6 + kPedComp6AnimFlagOff);
                         const uint8_t prev = __atomic_fetch_or(flag, kPedComp6AnimKeepBit, __ATOMIC_ACQ_REL);
                         __atomic_store_n(&state->last_prev, prev, __ATOMIC_RELAXED);
-                        __atomic_add_fetch(&state->hits, 1u, __ATOMIC_RELAXED);
                         if (!(prev & kPedComp6AnimKeepBit))
                             __atomic_add_fetch(&state->reasserted, 1u, __ATOMIC_RELAXED);
                     }
+
+                    const uint64_t lod_comp = world_ped_resolve_anim_lod_comp(eid, get_anim_part, anim_lod_slot_va);
+                    uint8_t pe2 = 0, pe8 = 0, pf119 = 0, pcd116 = 0;
+                    if (lod_comp && world_ped_force_anim_lod_comp(lod_comp, &pe2, &pe8, &pf119, &pcd116)) {
+                        touched = true;
+                        __atomic_store_n(&state->lod_comp, lod_comp, __ATOMIC_RELAXED);
+                        __atomic_store_n(&state->lod_e2_prev, pe2, __ATOMIC_RELAXED);
+                        __atomic_store_n(&state->lod_e8_prev, pe8, __ATOMIC_RELAXED);
+                        __atomic_store_n(&state->lod_f119_prev, pf119, __ATOMIC_RELAXED);
+                        __atomic_store_n(&state->lod_cd116_prev, pcd116, __ATOMIC_RELAXED);
+                    }
                 }
+                if (touched) __atomic_add_fetch(&state->hits, 1u, __ATOMIC_RELAXED);
             }
         }
     }
     const bool res = orig(lod_node);
     __atomic_sub_fetch(&state->inflight, 1u, __ATOMIC_ACQ_REL);
+    return res;
+}
+
+template <class GetComp6Fn, class OrigFn>
+bool world_ped_anim_lod_dispatch(WorldAnimLodHookState* state, uint64_t lod_node,
+                                 GetComp6Fn get_comp6, OrigFn orig) {
+    return world_ped_anim_lod_dispatch(
+        state, lod_node, get_comp6, [](uint32_t) -> uint64_t { return 0; }, 0ull, 0ull, 0ull, orig);
+}
+
+inline uint64_t world_resolve_vis_clear_fn_slot(uint64_t vis_graph_ptr_va, uint64_t expected_fn,
+                                                uint64_t alt_fn = 0) {
+    if (!world_valid_ptr(vis_graph_ptr_va) || !world_valid_ptr(expected_fn)) return 0;
+    uint64_t graph = 0;
+    __builtin_memcpy(&graph, reinterpret_cast<const void*>(vis_graph_ptr_va), sizeof graph);
+    if (!world_valid_ptr(graph)) return 0;
+
+    uint32_t count = 0;
+    uint64_t nodes = 0;
+    uint32_t idx = 0;
+    __builtin_memcpy(&count, reinterpret_cast<const void*>(graph + kTaskGraphCountOff), sizeof count);
+    __builtin_memcpy(&nodes, reinterpret_cast<const void*>(graph + kTaskGraphNodesOff), sizeof nodes);
+    __builtin_memcpy(&idx, reinterpret_cast<const void*>(graph + kVisGraphClearTaskIdxOff), sizeof idx);
+    if (count == 0 || count > 0x400u || idx >= count || !world_valid_ptr(nodes)) return 0;
+
+    uint64_t node = 0;
+    __builtin_memcpy(&node, reinterpret_cast<const void*>(nodes + static_cast<uint64_t>(idx) * 8u), sizeof node);
+    if (!world_valid_ptr(node)) return 0;
+
+    uint32_t hash = 0;
+    uint64_t cur_fn = 0;
+    __builtin_memcpy(&hash, reinterpret_cast<const void*>(node + kTaskNodeHashOff), sizeof hash);
+    __builtin_memcpy(&cur_fn, reinterpret_cast<const void*>(node + kTaskNodeFnOff), sizeof cur_fn);
+    if (hash != kVisClearTaskHash) return 0;
+    if (cur_fn != expected_fn && (!alt_fn || cur_fn != alt_fn)) return 0;
+    return node + kTaskNodeFnOff;
+}
+
+template <class GetAnimPartFn, class OrigFn>
+bool world_vis_clear_post_dispatch(WorldAnimLodHookState* state, uint64_t ctx,
+                                   GetAnimPartFn get_anim_part,
+                                   uint64_t pool_table_va, uint64_t vis_table_va,
+                                   uint64_t anim_lod_slot_va, OrigFn orig) {
+    if (!state) return orig(ctx);
+    __atomic_add_fetch(&state->vis_clear_inflight, 1u, __ATOMIC_ACQ_REL);
+    const bool res = orig(ctx);
+    const uint64_t target = __atomic_load_n(&state->target_entity, __ATOMIC_ACQUIRE);
+    if (target && world_valid_ptr(target)) {
+        bool touched = false;
+        uint8_t vis_prev = 0;
+        if (world_entity_mark_vis_drawn(target, pool_table_va, vis_table_va, &vis_prev)) {
+            touched = true;
+            __atomic_store_n(&state->vis_last_prev, vis_prev, __ATOMIC_RELAXED);
+            if (!(vis_prev & 0x1u))
+                __atomic_add_fetch(&state->vis_reasserted, 1u, __ATOMIC_RELAXED);
+        }
+        uint32_t eid = kNobody;
+        __builtin_memcpy(&eid, reinterpret_cast<const void*>(target + 0x9C), sizeof eid);
+        if (eid != kNobody) {
+            const uint64_t lod_comp = world_ped_resolve_anim_lod_comp(eid, get_anim_part, anim_lod_slot_va);
+            uint8_t pe2 = 0, pe8 = 0, pf119 = 0, pcd116 = 0;
+            if (lod_comp && world_ped_force_anim_lod_comp(lod_comp, &pe2, &pe8, &pf119, &pcd116)) {
+                touched = true;
+                __atomic_store_n(&state->lod_comp, lod_comp, __ATOMIC_RELAXED);
+                __atomic_store_n(&state->lod_e2_prev, pe2, __ATOMIC_RELAXED);
+                __atomic_store_n(&state->lod_e8_prev, pe8, __ATOMIC_RELAXED);
+                __atomic_store_n(&state->lod_f119_prev, pf119, __ATOMIC_RELAXED);
+                __atomic_store_n(&state->lod_cd116_prev, pcd116, __ATOMIC_RELAXED);
+            }
+        }
+        if (touched) __atomic_add_fetch(&state->vis_clear_hits, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_sub_fetch(&state->vis_clear_inflight, 1u, __ATOMIC_ACQ_REL);
     return res;
 }
 

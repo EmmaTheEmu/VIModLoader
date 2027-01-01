@@ -95,6 +95,7 @@ struct PerfWindow {
     uint32_t hud_tri_px;
 };
 PerfWindow g_perf{};
+LastFramePerf g_last_perf{};
 
 inline uint64_t rdtsc_now() {
     return __builtin_ia32_rdtsc();
@@ -107,7 +108,7 @@ inline void atomic_barrier(uint32_t& counter, uint32_t nworkers) {
     __atomic_add_fetch(&counter, 1u, __ATOMIC_ACQ_REL);
     uint32_t spins = 0;
     while (__atomic_load_n(&counter, __ATOMIC_ACQUIRE) < nworkers) {
-        if (++spins < 32u) {
+        if (++spins < 512u) {
             __builtin_ia32_pause();
         } else {
             host_os_usleep(50u);
@@ -129,7 +130,7 @@ inline void atomic_barrier_and_merge(uint32_t& counter, uint32_t& rel_flag, uint
     } else {
         uint32_t spins = 0;
         while (__atomic_load_n(&rel_flag, __ATOMIC_ACQUIRE) == 0u) {
-            if (++spins < 32u) {
+            if (++spins < 512u) {
                 __builtin_ia32_pause();
             } else {
                 host_os_usleep(50u);
@@ -408,6 +409,15 @@ void run_frame_lane(uint32_t wid, uint32_t nworkers) {
             g_perf.hud_misses  += hm;
             g_perf.hud_qgen_px += hqg;
             g_perf.hud_tri_px  += htp;
+            g_last_perf = {
+                (t_end > t0) ? (t_end - t0) : 0ull,
+                (tb1 > t0)   ? (tb1 - t0)   : 0ull,
+                (tb2 > tb1)  ? (tb2 - tb1)  : 0ull,
+                __atomic_load_n(&g_cur_suit_ticks, __ATOMIC_RELAXED) / div,
+                __atomic_load_n(&g_cur_hud_ticks, __ATOMIC_RELAXED) / div,
+                __atomic_load_n(&g_cur_bc7_ticks, __ATOMIC_RELAXED) / div,
+                hq, ht, hh, hm, hqg, htp, nworkers
+            };
         }
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     }
@@ -526,6 +536,11 @@ void dispatch_active_packet(bool wait_for_done) {
         return;
     }
 
+    // Acquire GTA VI's live PS5 scene depth surface on caller thread (workers read lock-free)
+    if (pkt.is_main_overlay) {
+        host_scene_depth_begin_frame();
+    }
+
     // Prepare single-threaded storage sizing & deduplication on caller thread (zero malloc in workers!)
     suit_prepare_frame(pkt, eff_workers);
     hud_prepare_frame(pkt, eff_workers);
@@ -600,6 +615,10 @@ void d3d12_run() {
 
 bool present_is_busy() {
     return __atomic_load_n(&g_busy, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void present_get_last_perf(LastFramePerf& out) {
+    out = g_last_perf;
 }
 
 void present_wait_idle() {
@@ -699,7 +718,9 @@ VP_MS int32_t sc_present(SwapChain* self, uint32_t, uint32_t) {
             const double avg_suit = (static_cast<double>(g_perf.suit_ticks)   * ms_per_tick) / cf;
             const double avg_hud  = (static_cast<double>(g_perf.hud_ticks)    * ms_per_tick) / cf;
             const double avg_bc7  = (static_cast<double>(g_perf.bc7_ticks)    * ms_per_tick) / cf;
-            logf("[pe] d3d12: %ux%u frames=%u worker=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) submit=%.2fms suit_draws=%u hud_draws=%u sun_w=%.2f hq=%u ht=%u hhit=%u hmiss=%u qgen=%u tpx=%u workers=%u",
+            char zdiag[160]{};
+            host_scene_depth_diag(zdiag, sizeof(zdiag));
+            logf("[pe] d3d12: %ux%u frames=%u worker=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) submit=%.2fms suit_draws=%u hud_draws=%u sun_w=%.2f hq=%u ht=%u hhit=%u hmiss=%u qgen=%u tpx=%u workers=%u z=[%s]",
                  g_main_swapchain.width, g_main_swapchain.height, g_perf.frames,
                  avg_wrk, avg_skin, avg_bin, avg_suit, avg_hud, avg_bc7,
                  avg_sub, g_perf.suit_draws, g_perf.hud_draws, suit_get_sun_w(),
@@ -709,7 +730,8 @@ VP_MS int32_t sc_present(SwapChain* self, uint32_t, uint32_t) {
                  g_perf.hud_misses / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
                  g_perf.hud_qgen_px / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
                  g_perf.hud_tri_px / (g_perf.completed_frames ? g_perf.completed_frames : 1u),
-                 __atomic_load_n(&g_num_workers, __ATOMIC_RELAXED));
+                 __atomic_load_n(&g_num_workers, __ATOMIC_RELAXED),
+                 zdiag);
             g_perf = {};
             g_perf.start_ms = now_ms;
             g_perf.start_tsc = now_tsc;

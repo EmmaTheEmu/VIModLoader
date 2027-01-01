@@ -151,37 +151,35 @@ inline End nearest_end_sse(__m128 v) {
     const __m128 d1 = _mm_sub_ps(v, _mm_cvtepi32_ps(_mm_add_epi32(_mm_add_epi32(c1, c1), _mm_set1_epi32(1))));
     const float err0 = dot4_ps(d0, d0);
     const float err1 = dot4_ps(d1, d1);
-    alignas(16) float vf[4];
-    _mm_store_ps(vf, v);
-    const int low = (vf[3] >= 254.5f) ? 1 : (vf[3] <= 0.5f) ? 0 : (err1 < err0 ? 1 : 0);
-    alignas(16) int ci[4];
-    _mm_store_si128(reinterpret_cast<__m128i*>(ci), low ? c1 : c0);
-    return End{{ci[0], ci[1], ci[2], ci[3]}, low};
+    const float a_val = _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0xff));
+    const int low = (a_val >= 254.5f) ? 1 : (a_val <= 0.5f) ? 0 : (err1 < err0 ? 1 : 0);
+    const __m128i c = low ? c1 : c0;
+    return End{{_mm_cvtsi128_si32(c), _mm_extract_epi32(c, 1), _mm_extract_epi32(c, 2), _mm_extract_epi32(c, 3)}, low};
 }
 
 template <bool kHasAlpha>
 inline void encode_shaded_sse(__m128 r[4], __m128 g[4], __m128 b[4], __m128 a[4], uint8_t out[16]) {
-    const float mr = hsum_ps(_mm_add_ps(_mm_add_ps(r[0], r[1]), _mm_add_ps(r[2], r[3]))) * 0.0625f;
-    const float mg = hsum_ps(_mm_add_ps(_mm_add_ps(g[0], g[1]), _mm_add_ps(g[2], g[3]))) * 0.0625f;
-    const float mb = hsum_ps(_mm_add_ps(_mm_add_ps(b[0], b[1]), _mm_add_ps(b[2], b[3]))) * 0.0625f;
+    const __m128 r_sum = _mm_add_ps(_mm_add_ps(r[0], r[1]), _mm_add_ps(r[2], r[3]));
+    const __m128 g_sum = _mm_add_ps(_mm_add_ps(g[0], g[1]), _mm_add_ps(g[2], g[3]));
+    const __m128 b_sum = _mm_add_ps(_mm_add_ps(b[0], b[1]), _mm_add_ps(b[2], b[3]));
+    const float mr = hsum_ps(r_sum) * 0.0625f;
+    const float mg = hsum_ps(g_sum) * 0.0625f;
+    const float mb = hsum_ps(b_sum) * 0.0625f;
     const float ma = kHasAlpha ? hsum_ps(_mm_add_ps(_mm_add_ps(a[0], a[1]), _mm_add_ps(a[2], a[3]))) * 0.0625f : 255.0f;
 
-    const __m128 vmr = _mm_set1_ps(mr), vmg = _mm_set1_ps(mg), vmb = _mm_set1_ps(mb), vma = _mm_set1_ps(ma);
-    __m128 dr[4], dg[4], db[4], da[4];
-    for (int k = 0; k < 4; k++) {
-        dr[k] = _mm_sub_ps(r[k], vmr);
-        dg[k] = _mm_sub_ps(g[k], vmg);
-        db[k] = _mm_sub_ps(b[k], vmb);
-        if constexpr (kHasAlpha) da[k] = _mm_sub_ps(a[k], vma);
-    }
-
-    auto span_of = [](const __m128 v[4]) -> float {
+    auto span_minmax = [](const __m128 v[4], float& lo_out, float& hi_out) __attribute__((always_inline)) -> float {
         const __m128 lo = _mm_min_ps(_mm_min_ps(v[0], v[1]), _mm_min_ps(v[2], v[3]));
         const __m128 hi = _mm_max_ps(_mm_max_ps(v[0], v[1]), _mm_max_ps(v[2], v[3]));
-        return hmax_ps(hi) - hmin_ps(lo);
+        lo_out = hmin_ps(lo);
+        hi_out = hmax_ps(hi);
+        return hi_out - lo_out;
     };
-    const float sr = span_of(dr), sg = span_of(dg), sb = span_of(db);
-    const float sa = kHasAlpha ? span_of(da) : 0.0f;
+    float r_lo, r_hi, g_lo, g_hi, b_lo, b_hi, a_lo = 255.0f, a_hi = 255.0f;
+    const float sr = span_minmax(r, r_lo, r_hi);
+    const float sg = span_minmax(g, g_lo, g_hi);
+    const float sb = span_minmax(b, b_lo, b_hi);
+    const float sa = kHasAlpha ? span_minmax(a, a_lo, a_hi) : 0.0f;
+
     float wide = sr;
     int dom = 0;
     if (sg > wide) wide = sg, dom = 1;
@@ -193,49 +191,102 @@ inline void encode_shaded_sse(__m128 r[4], __m128 g[4], __m128 b[4], __m128 a[4]
         return;
     }
 
-    const __m128* init = dom == 0 ? dr : dom == 1 ? dg : dom == 2 ? db : da;
-    __m128 along[4] = {init[0], init[1], init[2], init[3]};
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 v64 = _mm_set1_ps(64.0f);
+    const __m128i v15 = _mm_set1_epi32(15);
+    const __m128i v26 = _mm_set1_epi32(26);
 
-    float wx = 0.0f, wy = 0.0f, wz = 0.0f, ww = 0.0f;
-    auto dot16 = [](const __m128 x[4], const __m128 y[4]) -> float {
+    auto dot16 = [](const __m128 x[4], const __m128 y[4]) __attribute__((always_inline)) -> float {
         const __m128 s0 = _mm_add_ps(_mm_mul_ps(x[0], y[0]), _mm_mul_ps(x[1], y[1]));
         const __m128 s1 = _mm_add_ps(_mm_mul_ps(x[2], y[2]), _mm_mul_ps(x[3], y[3]));
         return hsum_ps(_mm_add_ps(s0, s1));
     };
 
-    for (int turn = 0; turn < 2; turn++) {
-        wx = dot16(along, dr);
-        wy = dot16(along, dg);
-        wz = dot16(along, db);
-        ww = kHasAlpha ? dot16(along, da) : 0.0f;
-        const float norm = (wx < 0 ? -wx : wx) + (wy < 0 ? -wy : wy) + (wz < 0 ? -wz : wz) + (ww < 0 ? -ww : ww);
-        if (norm < 1e-6f) {
-            encode_flat_u8(static_cast<int>(mr + 0.5f), static_cast<int>(mg + 0.5f),
-                           static_cast<int>(mb + 0.5f), static_cast<int>(ma + 0.5f), out);
-            return;
+    // Ultra-fast constant-RGB varying-alpha path (exact optimal for HUD text/lines/glows & flight plumes/cones!):
+    // Checks raw span OR alpha-weighted premultiplied deviation <= 2.0/255 (handles low-alpha unpremult quantization!).
+    if constexpr (kHasAlpha) {
+        bool const_rgb = (sr <= 2.5f && sg <= 2.5f && sb <= 2.5f);
+        float er_c = mr, eg_c = mg, eb_c = mb;
+        if (!const_rgb && sa >= 1.0f && a_lo < 160.0f && ma > 0.25f) {
+            const float inv_wa = 1.0f / (ma * 16.0f);
+            er_c = dot16(r, a) * inv_wa;
+            eg_c = dot16(g, a) * inv_wa;
+            eb_c = dot16(b, a) * inv_wa;
+            const __m128 abs_mask = _mm_set1_ps(-0.0f);
+            const __m128 ver = _mm_set1_ps(er_c), veg = _mm_set1_ps(eg_c), veb = _mm_set1_ps(eb_c);
+            __m128 merr = zero;
+            for (int k = 0; k < 4; k++) {
+                const __m128 er = _mm_andnot_ps(abs_mask, _mm_sub_ps(r[k], ver));
+                const __m128 eg = _mm_andnot_ps(abs_mask, _mm_sub_ps(g[k], veg));
+                const __m128 eb = _mm_andnot_ps(abs_mask, _mm_sub_ps(b[k], veb));
+                const __m128 em = _mm_max_ps(er, _mm_max_ps(eg, eb));
+                merr = _mm_max_ps(merr, _mm_mul_ps(em, a[k]));
+            }
+            const_rgb = (hmax_ps(merr) <= 510.0f); // <= 2.0/255 max premultiplied channel error!
         }
-        const float inv = 1.0f / norm;
-        wx *= inv;
-        wy *= inv;
-        wz *= inv;
-        ww *= inv;
-        const __m128 vwx = _mm_set1_ps(wx), vwy = _mm_set1_ps(wy), vwz = _mm_set1_ps(wz), vww = _mm_set1_ps(ww);
-        for (int k = 0; k < 4; k++) {
-            __m128 p = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dr[k], vwx), _mm_mul_ps(dg[k], vwy)), _mm_mul_ps(db[k], vwz));
-            if constexpr (kHasAlpha) p = _mm_add_ps(p, _mm_mul_ps(da[k], vww));
-            along[k] = p;
+        if (const_rgb) {
+            const End e0 = nearest_end_sse(_mm_setr_ps(er_c, eg_c, eb_c, a_lo));
+            const End e1 = nearest_end_sse(_mm_setr_ps(er_c, eg_c, eb_c, a_hi));
+            const float s0w = static_cast<float>(e0.c[3] * 2 + e0.low);
+            const float dw = static_cast<float>(e1.c[3] * 2 + e1.low) - s0w;
+            uint64_t tones = 0;
+            if (dw > 0.0f || dw < 0.0f) {
+                const __m128 vk = _mm_set1_ps(64.0f / dw);
+                const __m128 vbias = _mm_set1_ps(0.5f - s0w * (64.0f / dw));
+                __m128i idx[4];
+                for (int row = 0; row < 4; row++) {
+                    const __m128 t = _mm_add_ps(_mm_mul_ps(a[row], vk), vbias);
+                    const __m128i w = _mm_cvttps_epi32(_mm_max_ps(_mm_min_ps(t, v64), zero));
+                    idx[row] = _mm_srli_epi32(_mm_add_epi32(_mm_mullo_epi32(w, v15), v26), 6);
+                }
+                const __m128i p01 = _mm_packus_epi32(idx[0], idx[1]);
+                const __m128i p23 = _mm_packus_epi32(idx[2], idx[3]);
+                const __m128i bytes = _mm_packus_epi16(p01, p23);
+                const __m128i nibs16 = _mm_maddubs_epi16(bytes, _mm_set1_epi16(0x1001));
+                const __m128i nibs8 = _mm_packus_epi16(nibs16, nibs16);
+                tones = static_cast<uint64_t>(_mm_cvtsi128_si64(nibs8));
+            }
+            write_mode6(e0, e1, tones, out);
+            return;
         }
     }
 
-    const __m128 lo_a = _mm_min_ps(_mm_min_ps(along[0], along[1]), _mm_min_ps(along[2], along[3]));
-    const __m128 hi_a = _mm_max_ps(_mm_max_ps(along[0], along[1]), _mm_max_ps(along[2], along[3]));
+    const __m128 vmr = _mm_set1_ps(mr), vmg = _mm_set1_ps(mg), vmb = _mm_set1_ps(mb), vma = _mm_set1_ps(ma);
+    __m128 dr[4], dg[4], db[4], da[4];
+    for (int k = 0; k < 4; k++) {
+        dr[k] = _mm_sub_ps(r[k], vmr);
+        dg[k] = _mm_sub_ps(g[k], vmg);
+        db[k] = _mm_sub_ps(b[k], vmb);
+        if constexpr (kHasAlpha) da[k] = _mm_sub_ps(a[k], vma);
+    }
+
+    // 1-step dominant-column covariance PCA (3 dot16s opaque / 4 dot16s alpha vs 6/10 full covariance!)
+    const __m128* const d_dom = (dom == 0) ? dr : (dom == 1) ? dg : (dom == 2) ? db : da;
+    const float wx = dot16(d_dom, dr);
+    const float wy = dot16(d_dom, dg);
+    const float wz = dot16(d_dom, db);
+    const float ww = kHasAlpha ? dot16(d_dom, da) : 0.0f;
+    const float w2 = wx * wx + wy * wy + wz * wz + ww * ww;
+    if (w2 < 1e-6f) {
+        encode_flat_u8(static_cast<int>(mr + 0.5f), static_cast<int>(mg + 0.5f),
+                       static_cast<int>(mb + 0.5f), static_cast<int>(ma + 0.5f), out);
+        return;
+    }
+
+    const __m128 vwx = _mm_set1_ps(wx), vwy = _mm_set1_ps(wy), vwz = _mm_set1_ps(wz), vww = _mm_set1_ps(ww);
+    __m128 lo_a = _mm_set1_ps(1e30f), hi_a = _mm_set1_ps(-1e30f);
+    for (int k = 0; k < 4; k++) {
+        __m128 p = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dr[k], vwx), _mm_mul_ps(dg[k], vwy)), _mm_mul_ps(db[k], vwz));
+        if constexpr (kHasAlpha) p = _mm_add_ps(p, _mm_mul_ps(da[k], vww));
+        lo_a = _mm_min_ps(lo_a, p);
+        hi_a = _mm_max_ps(hi_a, p);
+    }
     const float t_min = hmin_ps(lo_a);
     const float t_max = hmax_ps(hi_a);
-    const float inv_w2 = 1.0f / (wx * wx + wy * wy + wz * wz + ww * ww);
+    const float inv_w2 = 1.0f / w2;
 
     const __m128 mid = _mm_setr_ps(mr, mg, mb, ma);
     const __m128 way = _mm_setr_ps(wx, wy, wz, ww);
-    const __m128 zero = _mm_setzero_ps();
     const __m128 full = _mm_set1_ps(255.0f);
     const __m128 va = _mm_max_ps(_mm_min_ps(_mm_add_ps(mid, _mm_mul_ps(way, _mm_set1_ps(t_min * inv_w2))), full), zero);
     const __m128 vb = _mm_max_ps(_mm_min_ps(_mm_add_ps(mid, _mm_mul_ps(way, _mm_set1_ps(t_max * inv_w2))), full), zero);
@@ -260,9 +311,6 @@ inline void encode_shaded_sse(__m128 r[4], __m128 g[4], __m128 b[4], __m128 a[4]
         const float bias = (mr - s0x) * bx + (mg - s0y) * by + (mb - s0z) * bz + (ma - s0w) * bw + 0.5f;
         const __m128 vbx = _mm_set1_ps(bx), vby = _mm_set1_ps(by), vbz = _mm_set1_ps(bz), vbw = _mm_set1_ps(bw);
         const __m128 vbias = _mm_set1_ps(bias);
-        const __m128 v64 = _mm_set1_ps(64.0f);
-        const __m128i v15 = _mm_set1_epi32(15);
-        const __m128i v26 = _mm_set1_epi32(26);
         __m128i idx[4];
         for (int row = 0; row < 4; row++) {
             __m128 t = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dr[row], vbx), _mm_mul_ps(dg[row], vby)),
@@ -325,6 +373,8 @@ inline void encode_rows_sse(__m128i r0, __m128i r1, __m128i r2, __m128i r3, bool
     }
 
     const __m128 zero = _mm_setzero_ps();
+    const __m128 vone = _mm_set1_ps(1.0f);
+    const __m128 vtwo = _mm_set1_ps(2.0f);
     const __m128 full = _mm_set1_ps(255.0f);
     __m128 min_a_vec = full;
     for (int k = 0; k < 4; k++) {
@@ -332,10 +382,13 @@ inline void encode_rows_sse(__m128i r0, __m128i r1, __m128i r2, __m128i r3, bool
         if (!straight_in) {
             // Effective straight alpha = max(a, max(r, g, b)) so pure additive glow pixels (rgb > a)
             // preserve their emitted brightness under straight-alpha SRC_ALPHA blending without halos.
+            // Pure SSE4.1 255/a via rcp + 1 NR step (eliminates store-forwarding stall on scalar LUT!)
             a = _mm_max_ps(a, _mm_max_ps(rf[k], _mm_max_ps(gf[k], bf[k])));
-            alignas(16) int ai[4];
-            _mm_store_si128(reinterpret_cast<__m128i*>(ai), _mm_cvttps_epi32(a));
-            const __m128 inv = _mm_setr_ps(kInvAlpha.v[ai[0]], kInvAlpha.v[ai[1]], kInvAlpha.v[ai[2]], kInvAlpha.v[ai[3]]);
+            const __m128 nz = _mm_cmpgt_ps(a, zero);
+            const __m128 a_safe = _mm_max_ps(a, vone);
+            const __m128 rcp0 = _mm_rcp_ps(a_safe);
+            const __m128 rcp1 = _mm_mul_ps(rcp0, _mm_sub_ps(vtwo, _mm_mul_ps(a_safe, rcp0)));
+            const __m128 inv = _mm_and_ps(nz, _mm_mul_ps(full, rcp1));
             rf[k] = _mm_min_ps(_mm_mul_ps(rf[k], inv), full);
             gf[k] = _mm_min_ps(_mm_mul_ps(gf[k], inv), full);
             bf[k] = _mm_min_ps(_mm_mul_ps(bf[k], inv), full);

@@ -94,4 +94,16 @@ void host_d3d_overlay_clear_tile(int slot, int tx, int ty);
 void host_d3d_overlay_commit(int slot, bool visible, float opacity = 1.0f);
 void host_d3d_overlay_cancel(int slot);
 void host_d3d_overlay_hide();
+
+// Real PS5 GTA VI scene depth buffer (Reverse-Z, lazy per-64x64-tile untile).
+bool host_scene_depth_begin_frame();
+bool host_scene_depth_available();
+void host_scene_depth_fill_tile(uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                                uint32_t tw, uint32_t th, float out[64 * 64], float z_bias = 0.0f);
+void host_scene_depth_fill_tile_metres(uint32_t sw, uint32_t sh, uint32_t x0, uint32_t y0,
+                                       uint32_t tw, uint32_t th, float out[64 * 64],
+                                       float bias_metres, float lens_x = 0.0f, float lens_y = 0.0f);
+float host_scene_depth_sample_uv(float u, float v);
+float host_scene_depth_hud_vis(float u, float v, float depth_m, float self_m, float behind_keep);
+void host_scene_depth_diag(char* buf, size_t cap);
 }

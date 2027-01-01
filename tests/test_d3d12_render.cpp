@@ -24,6 +24,7 @@
 #include "../port/pe/thread.h"
 #include "../port/pe/win.h"
 #include "../port/pe/win_d3d12.h"
+#include "../port/pe/d3d12/d3d12_internal.h"
 #include "../port/pe/win_gdi.h"
 #include "../port/rt/host_api.h"
 #include "../port/web/font.h"
@@ -112,6 +113,89 @@ void host_d3d_overlay_commit(int slot, bool visible, float opacity) {
 }
 void host_d3d_overlay_cancel(int slot) { ui::d3d_overlay_cancel(slot); }
 void host_d3d_overlay_hide() { ui::d3d_overlay_hide(); }
+
+// Controllable scene depth mock for host D3D12 render tests
+// (real PS5 RDNA2 untiler is verified in tests/test_scene_depth.cpp).
+static bool g_mock_depth_enabled = false;
+static uint32_t g_mock_depth_split_x = 0; // pixels with x < split_x get g_mock_depth_near
+static uint32_t g_mock_depth_ref_w = 1920;
+static float g_mock_depth_near = 0.0f;
+static float g_mock_depth_far = 0.0f;
+static float g_mock_depth_near_plane = 0.05f;
+static float g_mock_depth_far_plane = 5000.0f;
+
+static float mock_apply_metre_bias(float z, float bias_metres, float lens_x, float lens_y) {
+    if (!std::isfinite(z) || z <= 0.0f || !std::isfinite(bias_metres) || bias_metres == 0.0f) return z > 0.0f ? z : 0.0f;
+    const float lx = (std::isfinite(lens_x) && lens_x > 1e-6f) ? lens_x : 0.0500005f;
+    const float ly = (std::isfinite(lens_y) && lens_y >= 0.0f) ? lens_y : 0.0002f;
+    const float lxy = lx * ly;
+    const float t_ly = bias_metres * ly;
+    const float num = z - t_ly * (z + lxy);
+    const float den = (1.0f + t_ly) + (bias_metres / lx) * z;
+    if (den <= 1e-8f) return (bias_metres < 0.0f) ? 1.0f : 0.0f;
+    const float out = num / den;
+    return out <= 0.0f ? 0.0f : (out >= 1.0f ? 1.0f : out);
+}
+
+static float mock_depth_to_metres(float z) {
+    if (!std::isfinite(z) || z <= 0.0f) return g_mock_depth_far_plane;
+    const float inv_n = 1.0f / g_mock_depth_near_plane;
+    const float inv_f = 1.0f / g_mock_depth_far_plane;
+    const float denom = z * (inv_n - inv_f) + inv_f;
+    return denom > 1e-8f ? (1.0f / denom) : g_mock_depth_far_plane;
+}
+
+bool host_scene_depth_begin_frame() { return g_mock_depth_enabled; }
+bool host_scene_depth_available() { return g_mock_depth_enabled; }
+void host_scene_depth_fill_tile(uint32_t, uint32_t, uint32_t x0, uint32_t, uint32_t tw, uint32_t th,
+                                float out[64 * 64], float) {
+    if (!out) return;
+    memset(out, 0, 64 * 64 * sizeof(float));
+    if (!g_mock_depth_enabled) return;
+    for (uint32_t ly = 0; ly < th; ly++) {
+        float* const row = out + ly * 64u;
+        for (uint32_t lx = 0; lx < tw; lx++) {
+            row[lx] = (x0 + lx < g_mock_depth_split_x) ? g_mock_depth_near : g_mock_depth_far;
+        }
+    }
+}
+void host_scene_depth_fill_tile_metres(uint32_t, uint32_t, uint32_t x0, uint32_t, uint32_t tw, uint32_t th,
+                                       float out[64 * 64], float bias_metres, float lens_x, float lens_y) {
+    if (!out) return;
+    memset(out, 0, 64 * 64 * sizeof(float));
+    if (!g_mock_depth_enabled) return;
+    const float near_b = mock_apply_metre_bias(g_mock_depth_near, bias_metres, lens_x, lens_y);
+    const float far_b  = mock_apply_metre_bias(g_mock_depth_far,  bias_metres, lens_x, lens_y);
+    for (uint32_t ly = 0; ly < th; ly++) {
+        float* const row = out + ly * 64u;
+        for (uint32_t lx = 0; lx < tw; lx++) {
+            row[lx] = (x0 + lx < g_mock_depth_split_x) ? near_b : far_b;
+        }
+    }
+}
+float host_scene_depth_sample_uv(float u, float) {
+    if (!g_mock_depth_enabled) return 0.0f;
+    return (u * static_cast<float>(g_mock_depth_ref_w) < static_cast<float>(g_mock_depth_split_x))
+        ? g_mock_depth_near : g_mock_depth_far;
+}
+float host_scene_depth_hud_vis(float u, float, float depth_m, float self_m, float behind_keep) {
+    if (!g_mock_depth_enabled || !std::isfinite(depth_m) || depth_m <= 0.0f) return 1.0f;
+    const float rz = (u * static_cast<float>(g_mock_depth_ref_w) < static_cast<float>(g_mock_depth_split_x))
+        ? g_mock_depth_near : g_mock_depth_far;
+    const float sm = mock_depth_to_metres(rz);
+    const float bias = depth_m * 0.012f + 0.10f;
+    const float soft = depth_m * 0.010f + 0.12f;
+    float t = (depth_m - bias - sm) / soft;
+    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+    const float safe_self = (std::isfinite(self_m) && self_m > 0.0f) ? self_m : 0.0f;
+    float keep = std::isfinite(behind_keep) ? behind_keep : 0.0f;
+    if (keep < 0.0f) keep = 0.0f; else if (keep > 1.0f) keep = 1.0f;
+    const float w_occ = (sm < safe_self) ? 1.0f : (1.0f - keep);
+    return 1.0f - t * w_occ;
+}
+void host_scene_depth_diag(char* buf, size_t cap) {
+    if (buf && cap) snprintf(buf, cap, g_mock_depth_enabled ? "mock" : "stub");
+}
 
 // Legacy surface stubs (should NOT be used by new d3d12 path; fail loudly if called unexpectedly)
 int g_legacy_surface_puts = 0;
@@ -340,7 +424,9 @@ void build_cam_basis(const CameraSpec& cam, float right[3], float up[3], float b
     up[2] = back[0]*right[1] - back[1]*right[0];
 }
 
-void fill_suit_k(SuitK* K, const CameraSpec& cam, int render_w, int render_h, float vp_x = 0.0f, float vp_y = 0.0f) {
+void fill_suit_k(SuitK* K, const CameraSpec& cam, int render_w, int render_h,
+                 float vp_x = 0.0f, float vp_y = 0.0f,
+                 const float* sun_dir_override = nullptr, float sun_reach = 1.0f) {
     std::memset(K, 0, sizeof(*K));
     float R[3], U[3], B[3];
     build_cam_basis(cam, R, U, B);
@@ -361,10 +447,12 @@ void fill_suit_k(SuitK* K, const CameraSpec& cam, int render_w, int render_h, fl
     K->per_dot[0] = 1.0f / K->size[0];
     K->per_dot[1] = 1.0f / K->size[1];
 
-    // Warm key sunlight from upper-front-right
-    const float sx = 0.48f, sy = -0.58f, sz = 0.66f;
+    // Key sunlight direction + VIronMan's sun_reaches_him factor (K.sun.w in [0..1])
+    const float sx = sun_dir_override ? sun_dir_override[0] : 0.48f;
+    const float sy = sun_dir_override ? sun_dir_override[1] : -0.58f;
+    const float sz = sun_dir_override ? sun_dir_override[2] : 0.66f;
     const float sl = std::sqrt(sx*sx + sy*sy + sz*sz);
-    K->sun[0] = sx / sl; K->sun[1] = sy / sl; K->sun[2] = sz / sl; K->sun[3] = 2.6f;
+    K->sun[0] = sx / sl; K->sun[1] = sy / sl; K->sun[2] = sz / sl; K->sun[3] = sun_reach;
 
     // Ortho shadow basis centered on suit (camera-relative origin = -cam.pos)
     // lx/ly/lz: project (P - suit_origin) into [-1, 1] over 1.6m radius
@@ -465,6 +553,11 @@ struct FramePlan {
     bool draw_composite_vfx = false;
     bool draw_hud = false;
     bool hud_upload_atlas = false;
+    bool use_custom_sun = false;
+    float sun_dir[3] = {0.48f, -0.58f, 0.66f};
+    float sun_reach = 1.0f;
+    float depth_tol_m = 0.0f;
+    bool simulate_env_capture_copy = false;
     std::vector<HudVertex> hud_verts;
     HudC hud_c{};
     // Optional explicit SwapChain::ResizeBuffers call inside Present hook
@@ -519,9 +612,10 @@ struct D3dHarness {
     ComObj* tex_comp_uav = nullptr;
     ComObj* tex_shadow = nullptr;
 
-    // Full 1024x10304 R8_UNORM HUD atlas + upload scratch
+    // Full 1024x10304 R8_UNORM HUD atlas + upload scratch + env-capture Tex2D (0x33dc30)
     ComObj* tex_atlas = nullptr;
     ComObj* buf_atlas_up = nullptr;
+    ComObj* tex_env_capture = nullptr;
     bool atlas_inited = false;
 
     FramePlan* active_plan = nullptr;
@@ -738,6 +832,7 @@ struct D3dHarness {
         // Full 1024 x 10304 R8_UNORM HUD font/silhouette atlas!
         tex_atlas = make_tex2d(dev, 1024, 10304, kFmtR8Unorm, 0);
         buf_atlas_up = make_buffer(dev, 1024 * 512); // staging for dirty-rect uploads
+        tex_env_capture = make_tex2d(dev, 1920, 1080, kFmtR8G8B8A8Unorm, 0); // matches VIronMan 0x33dc30!
         CpuHandle srv0 = cpu_start(srv_heap);
         SrvDesc sd{}; sd.fmt = kFmtR8Unorm; sd.dim = 4; sd.map = 0x1688u; sd.tex = {0, 1, 0, 0.f};
         com_call<void>(dev, 18, tex_atlas, &sd, CpuHandle{srv0.ptr + 4ull * inc});
@@ -749,7 +844,7 @@ struct D3dHarness {
             hooked_vtbl = nullptr;
             orig_present = nullptr;
         }
-        com_release(tex_atlas); com_release(buf_atlas_up);
+        com_release(tex_atlas); com_release(buf_atlas_up); com_release(tex_env_capture);
         com_release(tex_suit_col); com_release(tex_suit_mv);
         com_release(tex_suit_dsv); com_release(tex_shell_dsv);
         com_release(tex_comp_uav); com_release(tex_shadow);
@@ -877,12 +972,15 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
 
     // Prepare cbuffer K + camera-relative bones
     SuitK K{};
-    fill_suit_k(&K, plan.cam, plan.render_w, plan.render_h, plan.vp_x, plan.vp_y);
+    fill_suit_k(&K, plan.cam, plan.render_w, plan.render_h, plan.vp_x, plan.vp_y,
+                plan.use_custom_sun ? plan.sun_dir : nullptr, plan.sun_reach);
     if (plan.mode_forming) {
         K.form[0] = plan.form_progress; // wave progress in [0..1]
         K.form[1] = 0.08f;              // rim width
-        K.form[2] = 1.0f;               // active forming flag
+        K.form[2] = 0.25f;              // active forming linear-metre tolerance (0.25m)
         K.from[0] = -plan.cam.pos[0]; K.from[1] = -plan.cam.pos[1]; K.from[2] = 0.35f - plan.cam.pos[2];
+    } else if (plan.depth_tol_m > 0.0f) {
+        K.form[2] = plan.depth_tol_m;
     }
     if (plan.mode_damaged) {
         // 8 heated battle-damage crack impact sites across chest, shoulders, helmet
@@ -980,6 +1078,16 @@ VP_MS int32_t test_present_hook(ComObj* sc, uint32_t sync, uint32_t flags) {
         record_atlas_upload(g_h.cl, sil_alpha.data(), 96, 224, 512, 16, 256 * 1024);
         record_atlas_upload(g_h.cl, sil_ids.data(), 96, 224, 640, 16, 320 * 1024);
         g_h.atlas_inited = true;
+    }
+
+    // Simulate VIronMan dis_suit_draw_finished.asm:636 per-frame CopyTextureRegion(0x33dc30, backbuffer)
+    if (plan.simulate_env_capture_copy && g_h.tex_env_capture) {
+        TexCopyLoc dst_loc{}; dst_loc.res = g_h.tex_env_capture; dst_loc.type = 0; dst_loc.sub = 0;
+        TexCopyLoc src_loc{}; src_loc.res = bb; src_loc.type = 0; src_loc.sub = 0;
+        const uint32_t cw = std::min<uint32_t>(plan.seen_bb_w, 1920u);
+        const uint32_t ch = std::min<uint32_t>(plan.seen_bb_h, 1080u);
+        D3dBox box{0, 0, 0, cw, ch, 1};
+        com_call<void>(g_h.cl, 16, &dst_loc, 0u, 0u, 0u, &src_loc, &box);
     }
 
     // Clear swapchain backbuffer to transparent (0,0,0,0)
@@ -1162,6 +1270,16 @@ void install_d3d12_hook() {
 struct FrameTiming {
     double submit_ms = 0.0;
     double total_worker_ms = 0.0;
+    double skin_ms = 0.0;
+    double bin_ms = 0.0;
+    double suit_ms = 0.0;
+    double hud_ms = 0.0;
+    double bc7_ms = 0.0;
+    uint32_t hud_quads = 0;
+    uint32_t hud_tris = 0;
+    uint32_t hud_hits = 0;
+    uint32_t hud_misses = 0;
+    uint32_t hud_tri_px = 0;
     uint64_t tiles_encoded = 0;
     uint64_t tiles_skipped_empty = 0;
     uint64_t tiles_propagated = 0;
@@ -1181,6 +1299,7 @@ FrameTiming run_frame_and_decode(FramePlan* plan, std::vector<uint32_t>* out_str
     pump_overlay_draws(3);
 
     const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t tsc0 = __builtin_ia32_rdtsc();
     d3d12_present_once();
     const auto t_sub = std::chrono::steady_clock::now();
 
@@ -1191,6 +1310,7 @@ FrameTiming run_frame_and_decode(FramePlan* plan, std::vector<uint32_t>* out_str
         usleep(100);
     }
     const auto t_done = std::chrono::steady_clock::now();
+    const uint64_t tsc1 = __builtin_ia32_rdtsc();
     g_h.active_plan = nullptr;
     T_CHECK_MSG(committed, "Timed out waiting for d3d12 worker commit to d3d_overlay");
 
@@ -1206,6 +1326,21 @@ FrameTiming run_frame_and_decode(FramePlan* plan, std::vector<uint32_t>* out_str
     FrameTiming tm{};
     tm.submit_ms = std::chrono::duration<double, std::milli>(t_sub - t0).count();
     tm.total_worker_ms = std::chrono::duration<double, std::milli>(t_done - t0).count();
+    d3d12::LastFramePerf lp{};
+    d3d12::present_get_last_perf(lp);
+    const double ms_per_tick = (tsc1 > tsc0) ? (tm.total_worker_ms / static_cast<double>(tsc1 - tsc0)) : 0.0;
+    if (lp.worker_ticks > 0 && ms_per_tick > 0.0) {
+        tm.skin_ms = static_cast<double>(lp.skin_ticks) * ms_per_tick;
+        tm.bin_ms  = static_cast<double>(lp.bin_ticks)  * ms_per_tick;
+        tm.suit_ms = static_cast<double>(lp.suit_ticks) * ms_per_tick;
+        tm.hud_ms  = static_cast<double>(lp.hud_ticks)  * ms_per_tick;
+        tm.bc7_ms  = static_cast<double>(lp.bc7_ticks)  * ms_per_tick;
+    }
+    tm.hud_quads  = lp.hud_quads;
+    tm.hud_tris   = lp.hud_tris;
+    tm.hud_hits   = lp.hud_hits;
+    tm.hud_misses = lp.hud_misses;
+    tm.hud_tri_px = lp.hud_tri_px;
     tm.tiles_encoded = after.tiles_encoded - before.tiles_encoded;
     tm.tiles_skipped_empty = after.tiles_skipped_empty - before.tiles_skipped_empty;
     tm.tiles_propagated = after.tiles_propagated - before.tiles_propagated;
@@ -1979,6 +2114,558 @@ void test_bc7_roundtrip_psnr_and_perf_benchmark() {
     T_LT(avg_sub_hud, 15.0);
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: End-to-end Reverse-Z Scene Depth Occlusion (suit + VFX + sparks + reactor)
+// ---------------------------------------------------------------------------
+
+void test_scene_depth_occlusion() {
+    constexpr uint32_t W = 1920, H = 1080;
+    auto count_region = [&](const std::vector<uint32_t>& img, uint32_t x0, uint32_t x1) -> uint32_t {
+        uint32_t n = 0;
+        for (uint32_t y = 0; y < H; y++) {
+            const uint32_t* row = img.data() + static_cast<size_t>(y) * W;
+            for (uint32_t x = x0; x < x1; x++) {
+                if ((row[x] >> 24) != 0u) n++;
+            }
+        }
+        return n;
+    };
+
+    auto make_plan = [&](bool with_vfx) {
+        FramePlan p{};
+        p.render_w = W; p.render_h = H;
+        p.cam = {{0.0f, 2.2f, 0.25f}, {0.0f, 0.0f, 0.05f}, 55.0f, 0.05f, 5000.0f};
+        p.draw_suit = true;
+        p.all_7_groups = false;
+        if (with_vfx) {
+            p.draw_thrusters = true;
+            p.draw_composite_vfx = true;
+            p.draw_sparks = true;
+        }
+        return p;
+    };
+
+    // 1. Unoccluded baseline (suit + jets + sparks + cone)
+    g_mock_depth_enabled = false;
+    std::vector<uint32_t> img_base, img_full_occ, img_half_occ;
+    FramePlan p_base = make_plan(true);
+    run_frame_and_decode(&p_base, &img_base, nullptr, nullptr);
+    const uint32_t base_l = count_region(img_base, 0, W / 2);
+    const uint32_t base_r = count_region(img_base, W / 2, W);
+    T_GT(base_l, 5000u);
+    T_GT(base_r, 5000u);
+
+    // 2. Full-screen near occluder (Reverse-Z 0.99 > suit depth) clips suit, VFX, and sparks completely
+    g_mock_depth_enabled = true;
+    g_mock_depth_split_x = W;
+    g_mock_depth_near = 0.99f;
+    g_mock_depth_far = 0.0f;
+    FramePlan p_full = make_plan(true);
+    run_frame_and_decode(&p_full, &img_full_occ, nullptr, nullptr);
+    const uint32_t full_any = count_region(img_full_occ, 0, W);
+    std::printf("    [scene-depth full occluder] base=(L:%u, R:%u) full_occ=%u\n", base_l, base_r, full_any);
+    T_EQ(full_any, 0u);
+
+    // 3. Left-half occluder clips left half to alpha==0 while preserving right-half suit+VFX pixels
+    g_mock_depth_split_x = W / 2;
+    FramePlan p_half = make_plan(true);
+    run_frame_and_decode(&p_half, &img_half_occ, nullptr, nullptr);
+    const uint32_t half_l = count_region(img_half_occ, 0, W / 2);
+    const uint32_t half_r = count_region(img_half_occ, W / 2, W);
+    std::printf("    [scene-depth half occluder] half_occ=(L:%u, R:%u)\n", half_l, half_r);
+    T_EQ(half_l, 0u);
+    T_EQ(half_r, base_r);
+
+    // 4. Linear-metre bias (#51): scene surface at 2.04m (just ~1cm in front of suit front at ~2.05m):
+    //    With tol_m=0.0m -> clips front chest; with tol_m=0.06m -> front chest stays visible!
+    //    With closer wall at 1.40m (65cm closer) -> tol_m=0.06m STILL 100% clips!
+    auto metres_to_rz = [](float m) -> float {
+        const float lx = (0.05f * 5000.0f) / (5000.0f - 0.05f);
+        const float ly = 1.0f / 5000.0f;
+        return (1.0f - m * ly) * lx / m;
+    };
+    g_mock_depth_split_x = W;
+    g_mock_depth_near = metres_to_rz(1.98f);
+    FramePlan p_nobias = make_plan(false);
+    p_nobias.depth_tol_m = 0.0f;
+    std::vector<uint32_t> img_nb, img_bias, img_close;
+    run_frame_and_decode(&p_nobias, &img_nb, nullptr, nullptr);
+    FramePlan p_bias = make_plan(false);
+    p_bias.depth_tol_m = 0.15f; // pushes 1.98m wall to 2.13m -> reveals front suit!
+    run_frame_and_decode(&p_bias, &img_bias, nullptr, nullptr);
+    g_mock_depth_near = metres_to_rz(1.40f); // far closer than 1.40 + 0.15 = 1.55m < suit (~2.0m)!
+    run_frame_and_decode(&p_bias, &img_close, nullptr, nullptr);
+    const uint32_t cnt_nb = count_region(img_nb, 0, W);
+    const uint32_t cnt_bias = count_region(img_bias, 0, W);
+    const uint32_t cnt_close = count_region(img_close, 0, W);
+    std::printf("    [scene-depth metre bias] wall@1.98m tol=0:%u tol=0.15m:%u wall@1.40m tol=0.15m:%u\n",
+                cnt_nb, cnt_bias, cnt_close);
+    T_GT(cnt_bias, cnt_nb + 10000u);
+    T_EQ(cnt_close, 0u);
+
+    // 5. shader_24 3D HUD Plasma Beam (P.w > 4.5, behind_keep=0) & 3D Scanner Marker (Q.x > 0, Q.y = behind_keep) (#51):
+    //    Wall on left half at 2.0m, open sky on right half.
+    g_mock_depth_split_x = W / 2;
+    g_mock_depth_near = metres_to_rz(2.0f);
+    g_mock_depth_far = 0.0f;
+    FramePlan p_hud3d{};
+    p_hud3d.render_w = W; p_hud3d.render_h = H;
+    p_hud3d.draw_suit = false;
+    p_hud3d.draw_hud = true;
+    p_hud3d.hud_c.size[0] = static_cast<float>(W);
+    p_hud3d.hud_c.size[1] = static_cast<float>(H);
+    p_hud3d.hud_c.opacity = 1.0f;
+    p_hud3d.hud_c.self = 0.5f;
+    p_hud3d.hud_c.half0 = 0.52f;
+    p_hud3d.hud_c.right[0] = 1.0f; p_hud3d.hud_c.up[1] = 1.0f; p_hud3d.hud_c.back[2] = 1.0f; // looking along -Z
+    // 3D Plasma Beam spanning left->right at camera depth z = 5.0m (behind 2.0m left wall, in front of right sky!)
+    {
+        const HudVertex bq[4] = {
+            {{400.f, 440.f}, {-2.0f, 0.0f}, {-5.0f, 2.0f, 0.0f, 5.10f}, {80, 220, 255, 255}, {0.0f, -5.0f}, {0.f, 0.f}},
+            {{1520.f, 440.f}, {-2.0f, 0.0f}, {-5.0f, 2.0f, 0.0f, 5.10f}, {80, 220, 255, 255}, {0.0f, -5.0f}, {0.f, 0.f}},
+            {{1520.f, 640.f}, {-2.0f, 0.0f}, {-5.0f, 2.0f, 0.0f, 5.10f}, {80, 220, 255, 255}, {0.0f, -5.0f}, {0.f, 0.f}},
+            {{400.f, 640.f}, {-2.0f, 0.0f}, {-5.0f, 2.0f, 0.0f, 5.10f}, {80, 220, 255, 255}, {0.0f, -5.0f}, {0.f, 0.f}},
+        };
+        p_hud3d.hud_verts.insert(p_hud3d.hud_verts.end(), bq, bq + 4);
+    }
+    // Two identical 3D scanner markers (Mode 6 solid rect, depth = 10m -> Q.x = 0.1f, behind_keep = Q.y = 0.25f):
+    // Left marker at x=[200..280] (behind 2m wall -> dimmed to ~25%), right marker at x=[1640..1720] (sky -> 100%)
+    auto push_3d_marker = [&](float x0, float y0, float x1, float y1, float inv_d, float keep) {
+        const HudVertex mq[4] = {
+            {{x0, y0}, {0.f, 0.f}, {0.f, 0.f, 0.f, 2.0f}, {80, 230, 255, 240}, {inv_d, keep}, {0.f, 0.f}},
+            {{x1, y0}, {1.f, 0.f}, {0.f, 0.f, 0.f, 2.0f}, {80, 230, 255, 240}, {inv_d, keep}, {0.f, 0.f}},
+            {{x1, y1}, {1.f, 1.f}, {0.f, 0.f, 0.f, 2.0f}, {80, 230, 255, 240}, {inv_d, keep}, {0.f, 0.f}},
+            {{x0, y1}, {0.f, 1.f}, {0.f, 0.f, 0.f, 2.0f}, {80, 230, 255, 240}, {inv_d, keep}, {0.f, 0.f}},
+        };
+        p_hud3d.hud_verts.insert(p_hud3d.hud_verts.end(), mq, mq + 4);
+    };
+    push_3d_marker(200.f, 150.f, 280.f, 230.f, 0.1f, 0.25f);
+    push_3d_marker(1640.f, 150.f, 1720.f, 230.f, 0.1f, 0.25f);
+
+    std::vector<uint32_t> img_hud3d;
+    run_frame_and_decode(&p_hud3d, &img_hud3d, nullptr, nullptr);
+    const PixelBox beam_l = measure_box(img_hud3d, W, H, 400, 440, 920, 640, 16);
+    const PixelBox beam_r = measure_box(img_hud3d, W, H, 1000, 440, 1520, 640, 16);
+    const uint32_t mark_l_a = img_hud3d[190u * W + 240u] >> 24;
+    const uint32_t mark_r_a = img_hud3d[190u * W + 1680u] >> 24;
+    std::printf("    [scene-depth HUD 3D] beam=(L:%d, R:%d) marker_alpha=(behind_wall:%u, sky:%u)\n",
+                beam_l.count, beam_r.count, mark_l_a, mark_r_a);
+    T_EQ(beam_l.count, 0);
+    T_GT(beam_r.count, 2000);
+    T_GT(mark_r_a, 200u);
+    T_GT(mark_l_a, 35u);
+    T_LT(mark_l_a, 90u);
+
+    // 6. 3-frame HUD tile cache stale-hash ghosting regression (2D -> 2D+3D beam/marker -> 2D with scene depth):
+    //    Verifies Frame 2 (3D beam/marker enters tile T) invalidates cacheability so hud_tile_commit_cache()
+    //    NEVER re-commits Frame 1's 2D hash H_2D and causes Frame 3 to falsely hit & freeze the 3D beam/marker!
+    {
+        // 6a. Direct HUD tile cache state machine verification on shared tile (tx=18, ty=8 => x=[1152..1216), y=[512..576))
+        const uint32_t tx = 18u, ty = 8u;
+        const uint32_t tile_idx = ty * ((W + 63u) >> 6) + tx;
+        d3d12::hud_invalidate_tile_cache();
+
+        std::vector<d3d12::HudVertex> hv2d(4), hv3d_beam(8), hv3d_mark(8);
+        std::vector<uint32_t> hi2d = {0, 1, 2, 0, 2, 3};
+        std::vector<uint32_t> hi3d = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+        auto set_q = [](d3d12::HudVertex* dst, float x0, float y0, float x1, float y1,
+                        float pw, float qx, float qy, uint32_t col) {
+            dst[0] = {{x0, y0}, {0.f, 0.f}, {0.f, 0.f, 0.f, pw}, col, {qx, qy}, {0.f, 0.f}};
+            dst[1] = {{x1, y0}, {1.f, 0.f}, {0.f, 0.f, 0.f, pw}, col, {qx, qy}, {0.f, 0.f}};
+            dst[2] = {{x1, y1}, {1.f, 1.f}, {0.f, 0.f, 0.f, pw}, col, {qx, qy}, {0.f, 0.f}};
+            dst[3] = {{x0, y1}, {0.f, 1.f}, {0.f, 0.f, 0.f, pw}, col, {qx, qy}, {0.f, 0.f}};
+        };
+        set_q(hv2d.data(), 1160.f, 520.f, 1200.f, 560.f, 2.0f, 0.f, 0.f, 0xff40d0ffu);
+        std::memcpy(hv3d_beam.data(), hv2d.data(), 4 * sizeof(d3d12::HudVertex));
+        set_q(hv3d_beam.data() + 4, 1152.f, 512.f, 1216.f, 576.f, 5.10f, 0.f, -5.0f, 0xffffe050u);
+        std::memcpy(hv3d_mark.data(), hv2d.data(), 4 * sizeof(d3d12::HudVertex));
+        set_q(hv3d_mark.data() + 4, 1152.f, 512.f, 1216.f, 576.f, 2.0f, 0.1f, 0.25f, 0xffff6060u);
+
+        auto run_cache_step = [&](std::vector<d3d12::HudVertex>& v, std::vector<uint32_t>& idx, bool& out_nonempty) -> bool {
+            d3d12::FramePacket fp{};
+            fp.width = W; fp.height = H; fp.is_main_overlay = true;
+            fp.hud_draw_count = 1u;
+            fp.hud_verts = v.data();
+            fp.hud_vert_count = static_cast<uint32_t>(v.size());
+            fp.hud_indices = idx.data();
+            fp.hud_index_count = static_cast<uint32_t>(idx.size());
+            fp.hud_draws[0].cb.size[0] = static_cast<float>(W);
+            fp.hud_draws[0].cb.size[1] = static_cast<float>(H);
+            fp.hud_draws[0].cb.opacity = 1.0f;
+            fp.hud_draws[0].vb_count = fp.hud_vert_count;
+            fp.hud_draws[0].idx_count = fp.hud_index_count;
+            d3d12::hud_prepare_frame(fp, 1u);
+            d3d12::hud_run_bin_worker(fp, 0u, 1u);
+            const bool hit = d3d12::hud_tile_unchanged(fp, tile_idx, 1u, out_nonempty);
+            if (!hit) d3d12::hud_tile_commit_cache(tile_idx, true);
+            return hit;
+        };
+
+        bool ne = false;
+        // Frame 1: 2D HUD only -> cold miss + commit H_2D; repeated Frame 1b -> cache HIT!
+        T_CHECK(!run_cache_step(hv2d, hi2d, ne));
+        T_CHECK( run_cache_step(hv2d, hi2d, ne));
+        T_CHECK(ne);
+        // Frame 2 (3D beam enters tile while depth active) -> MUST miss & NOT re-commit H_2D!
+        T_CHECK(!run_cache_step(hv3d_beam, hi3d, ne));
+        // Frame 3 (3D beam leaves, back to plain 2D) -> MUST miss (zero ghosting!), then Frame 4 hits cleanly!
+        T_CHECK(!run_cache_step(hv2d, hi2d, ne));
+        T_CHECK( run_cache_step(hv2d, hi2d, ne));
+        // Same 3-frame cycle for 3D scanner marker (Q.x > 0)
+        T_CHECK(!run_cache_step(hv3d_mark, hi3d, ne));
+        T_CHECK(!run_cache_step(hv2d, hi2d, ne));
+        T_CHECK( run_cache_step(hv2d, hi2d, ne));
+        d3d12::hud_invalidate_tile_cache();
+
+        // 6b. Full end-to-end 3-frame BC7 decode: 2D -> 2D+3D beam -> 2D proves pixel-level zero ghosting!
+        FramePlan p2d{};
+        p2d.render_w = W; p2d.render_h = H;
+        p2d.draw_suit = false; p2d.draw_hud = true;
+        p2d.hud_c = p_hud3d.hud_c;
+        push_hud_quad(p2d.hud_verts, 1160.f, 520.f, 1200.f, 560.f, 0.f, 0.f, 1.f, 1.f,
+                      0.f, 0.f, 0.f, 2.0f, 80, 220, 255, 220);
+        std::vector<uint32_t> img_f1, img_f2, img_f3;
+        run_frame_and_decode(&p2d, &img_f1, nullptr, nullptr);
+        run_frame_and_decode(&p_hud3d, &img_f2, nullptr, nullptr);
+        run_frame_and_decode(&p2d, &img_f3, nullptr, nullptr);
+        const PixelBox f2_beam = measure_box(img_f2, W, H, 1260, 440, 1500, 640, 16);
+        const PixelBox f3_ghost = measure_box(img_f3, W, H, 1260, 440, 1500, 640, 16);
+        std::printf("    [scene-depth HUD 3-frame] f2_beam=%d f3_ghost=%d (expect 0)\n", f2_beam.count, f3_ghost.count);
+        T_GT(f2_beam.count, 1000);
+        T_EQ(f3_ghost.count, 0);
+        T_CHECK(img_f1 == img_f3);
+    }
+
+    // Restore default stub state
+    g_mock_depth_enabled = false;
+    g_mock_depth_split_x = 0;
+    g_mock_depth_near = 0.0f;
+    g_mock_depth_far = 0.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Realistic Full-VIronMan Stress Benchmark (Standing + Flying)
+//   Reproduces exact VIronMan tilted/curved/gradient HUD + 269k/449k suit +
+//   shadow + env-capture CopyTextureRegion + flight VFX + scene depth + BC7!
+// ---------------------------------------------------------------------------
+
+void push_hud_tilted_quad(std::vector<HudVertex>& v,
+                          float x0, float y0, float x1, float y1,
+                          float x2, float y2, float x3, float y3,
+                          float u0, float v0, float u1, float v1,
+                          float px, float py, float pz, float pw,
+                          uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                          uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+    const HudVertex q[4] = {
+        {{x0, y0}, {u0, v0}, {px, py, pz, pw}, {r0, g0, b0, a0}, {0.f, 0.f}, {0.f, 0.f}},
+        {{x1, y1}, {u1, v0}, {px, py, pz, pw}, {r0, g0, b0, a0}, {0.f, 0.f}, {0.f, 0.f}},
+        {{x2, y2}, {u1, v1}, {px, py, pz, pw}, {r1, g1, b1, a1}, {0.f, 0.f}, {0.f, 0.f}},
+        {{x3, y3}, {u0, v1}, {px, py, pz, pw}, {r1, g1, b1, a1}, {0.f, 0.f}, {0.f, 0.f}},
+    };
+    v.insert(v.end(), q, q + 4);
+}
+
+void build_realistic_ironman_hud(std::vector<HudVertex>& hv, HudC& hc, float jitter_x, float jitter_y) {
+    hv.clear();
+    hc = {};
+    hc.size[0] = 1920.0f;
+    hc.size[1] = 1080.0f;
+    hc.opacity = 1.0f;
+    hc.time = 3.2f;
+    hc.to_part[0] = 1.0f;
+    hc.to_part[3] = 128.0f;
+    auto rgba8 = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> uint32_t {
+        return uint32_t{r} | (uint32_t{g} << 8) | (uint32_t{b} << 16) | (uint32_t{a} << 24);
+    };
+    hc.part[0] = 0;
+    for (int i = 1; i < 16; i++) hc.part[i] = rgba8(0, 215, 255, 230);
+    constexpr float kAW = 1024.0f, kAH = 10304.0f;
+
+    // 1. Full-edge tilted visor gradient border & corner glows (Mode 6 gradient + Mode 8 glow)
+    push_hud_tilted_quad(hv, 0.f + jitter_x, 0.f + jitter_y, 1920.f + jitter_x, 0.f + jitter_y,
+                         1860.f + jitter_x, 90.f + jitter_y, 60.f + jitter_x, 90.f + jitter_y,
+                         0.f, 0.f, 1.f, 1.f, 0.8f, 0.f, 0.f, 2.0f,
+                         10, 90, 140, 95, 10, 90, 140, 0);
+    push_hud_tilted_quad(hv, 60.f + jitter_x, 990.f + jitter_y, 1860.f + jitter_x, 990.f + jitter_y,
+                         1920.f + jitter_x, 1080.f + jitter_y, 0.f + jitter_x, 1080.f + jitter_y,
+                         0.f, 0.f, 1.f, 1.f, 0.8f, 0.f, 0.f, 2.0f,
+                         10, 90, 140, 0, 10, 90, 140, 95);
+    // 4 tilted corner quadratic glows (Mode 8)
+    for (int c = 0; c < 4; c++) {
+        const float cx = (c & 1) ? 1740.f : 180.f;
+        const float cy = (c & 2) ? 920.f : 160.f;
+        push_hud_tilted_quad(hv, cx - 180.f + jitter_x, cy - 110.f + jitter_y,
+                             cx + 190.f + jitter_x, cy - 95.f + jitter_y,
+                             cx + 175.f + jitter_x, cy + 120.f + jitter_y,
+                             cx - 190.f + jitter_x, cy + 105.f + jitter_y,
+                             -1.f, -1.f, 1.f, 1.f, 1.f, 0.f, 0.f, 4.0f,
+                             40, 210, 255, 130, 40, 210, 255, 130);
+    }
+
+    // 2. Perspective-tilted Top-Left F.R.I.D.A.Y. panel + SDF border + 80 skewed crisp/SDF glyph quads
+    push_hud_tilted_quad(hv, 52.f + jitter_x, 42.f + jitter_y, 560.f + jitter_x, 66.f + jitter_y,
+                         542.f + jitter_x, 265.f + jitter_y, 44.f + jitter_x, 232.f + jitter_y,
+                         -1.f, -1.f, 1.f, 1.f, 18.f, 5.f, 0.f, 0.2f,
+                         30, 200, 255, 170, 30, 200, 255, 170);
+    for (int row = 0; row < 5; row++) {
+        for (int col = 0; col < 16; col++) {
+            const float bx = 72.f + static_cast<float>(col) * 28.f + jitter_x;
+            const float by = 72.f + static_cast<float>(row) * 34.f + static_cast<float>(col) * 1.1f + jitter_y;
+            const float mode = (row == 0) ? 1.0f : -1.0f; // Mode 5 SDF header + Mode 3 crisp glyphs
+            const float p0 = (row == 0) ? 4.0f : 1.0f;
+            const float p1 = (row == 0) ? 0.5f : 0.0f;
+            push_hud_tilted_quad(hv, bx, by, bx + 26.f, by + 1.4f, bx + 25.f, by + 27.4f, bx - 1.f, by + 26.f,
+                                 (16.f + static_cast<float>(col * 18)) / kAW, 16.f / kAH,
+                                 (38.f + static_cast<float>(col * 18)) / kAW, 54.f / kAH,
+                                 p0, p1, 0.f, mode, 170, 242, 255, 245, 170, 242, 255, 245);
+        }
+    }
+
+    // 3. Curved Bottom Compass Arc + Speed/Alt Gauges (90 rotated Mode 4 ticks + 40 tilted text glyphs)
+    for (int i = 0; i < 90; i++) {
+        const float a = -0.9f + static_cast<float>(i) * (1.8f / 89.0f);
+        const float ca = std::cos(a), sa = std::sin(a);
+        const float rx = 960.f + sa * 520.f + jitter_x;
+        const float ry = 1320.f - ca * 420.f + jitter_y;
+        const float len = (i % 5 == 0) ? 24.f : 12.f;
+        const float wid = (i % 5 == 0) ? 3.5f : 2.0f;
+        const float tx = ca * wid, ty = sa * wid;
+        const float nx = sa * len, ny = -ca * len;
+        push_hud_tilted_quad(hv, rx - tx, ry - ty, rx + tx, ry + ty,
+                             rx + nx + tx, ry + ny + ty, rx + nx - tx, ry + ny - ty,
+                             -1.f, 0.f, 1.f, 1.f, 0.4f, 1.5f, 0.f, 0.0f,
+                             80, 230, 255, 210, 80, 230, 255, 210);
+    }
+    for (int i = 0; i < 40; i++) {
+        const float bx = 460.f + static_cast<float>(i) * 25.f + jitter_x;
+        const float by = 928.f + std::sin(static_cast<float>(i) * 0.15f) * 18.f + jitter_y;
+        push_hud_tilted_quad(hv, bx, by, bx + 22.f, by - 1.5f, bx + 23.f, by + 24.5f, bx + 1.f, by + 26.f,
+                             (16.f + static_cast<float>((i & 15) * 20)) / kAW, 9200.f / kAH,
+                             (38.f + static_cast<float>((i & 15) * 20)) / kAW, 9236.f / kAH,
+                             1.f, 0.f, 0.f, -1.0f, 150, 238, 255, 235, 150, 238, 255, 235);
+    }
+
+    // 4. Top-Right Rotated Arc Reactor Dial (Mode 7 radial dot + 24 rotated Mode 4 bars)
+    push_hud_tilted_quad(hv, 1615.f + jitter_x, 75.f + jitter_y, 1825.f + jitter_x, 60.f + jitter_y,
+                         1840.f + jitter_x, 270.f + jitter_y, 1630.f + jitter_x, 285.f + jitter_y,
+                         -1.f, -1.f, 1.f, 1.f, 0.7f, 0.15f, 0.f, 3.0f,
+                         90, 235, 255, 240, 90, 235, 255, 240);
+    for (int i = 0; i < 24; i++) {
+        const float a = static_cast<float>(i) * (6.2831853f / 24.0f);
+        const float ca = std::cos(a), sa = std::sin(a);
+        const float cx = 1727.f + ca * 82.f + jitter_x;
+        const float cy = 172.f + sa * 82.f + jitter_y;
+        const float tx = -sa * 4.0f, ty = ca * 4.0f;
+        const float nx = ca * 22.f, ny = sa * 22.f;
+        push_hud_tilted_quad(hv, cx - tx, cy - ty, cx + tx, cy + ty,
+                             cx + nx + tx, cy + ny + ty, cx + nx - tx, cy + ny - ty,
+                             -1.f, 0.f, 1.f, 1.f, 0.5f, 1.2f, 0.f, 0.0f,
+                             100, 240, 255, 225, 100, 240, 255, 225);
+    }
+
+    // 5. Bottom-Right Tilted Integrity Silhouette (Mode 7b, P.z > 0.5)
+    push_hud_tilted_quad(hv, 1650.f + jitter_x, 670.f + jitter_y, 1790.f + jitter_x, 658.f + jitter_y,
+                         1780.f + jitter_x, 935.f + jitter_y, 1640.f + jitter_x, 947.f + jitter_y,
+                         512.f / kAW, 16.f / kAH, 608.f / kAW, 240.f / kAH,
+                         1.f, 0.f, 1.0f, -1.0f, 0, 0, 0, 255, 0, 0, 0, 255);
+}
+
+void test_realistic_vironman_stress_benchmark() {
+    // Upload HUD atlas once
+    {
+        FramePlan up{};
+        up.render_w = 1920; up.render_h = 1080;
+        up.draw_suit = false; up.draw_hud = true; up.hud_upload_atlas = true;
+        build_realistic_ironman_hud(up.hud_verts, up.hud_c, 0.f, 0.f);
+        run_frame_and_decode(&up, nullptr, nullptr, nullptr);
+    }
+    const auto* atlas_res = reinterpret_cast<const d3d12::Resource*>(g_h.tex_atlas);
+    const uint64_t atlas_gen_before = atlas_res->upload_gen;
+    T_GT(atlas_gen_before, 0ull);
+    const std::string out_dir = vtest::render_out_dir();
+    vtest::ensure_dir(out_dir);
+
+    // Scenario A: STANDING STILL (269,540 tris + shadow + env-capture CopyTextureRegion + full tilted HUD + depth + BC7)
+    g_mock_depth_enabled = true;
+    g_mock_depth_split_x = 1920;
+    g_mock_depth_near = 0.0f; // far background depth (unoccluded, exercises depth tile fill!)
+    g_mock_depth_far = 0.0f;
+
+    double st_tot = 0, st_skin = 0, st_bin = 0, st_suit = 0, st_hud = 0, st_bc7 = 0;
+    uint32_t st_hq = 0, st_ht = 0, st_tpx = 0;
+    constexpr int kN = 8;
+    for (int f = 0; f < kN; f++) {
+        FramePlan p{};
+        p.render_w = 1920; p.render_h = 1080;
+        p.cam = {{0.0f, 2.25f, 0.85f}, {0.0f, 0.0f, -0.10f}, 55.0f, 0.05f, 5000.0f};
+        p.draw_suit = true;
+        p.all_7_groups = false; // 269,540 main tris
+        p.run_shadow = true;
+        p.simulate_env_capture_copy = true;
+        p.draw_hud = true;
+        build_realistic_ironman_hud(p.hud_verts, p.hud_c, 0.0f, 0.0f);
+        std::vector<uint32_t> snap;
+        int sw = 0, sh = 0;
+        const FrameTiming tm = run_frame_and_decode(&p, f == 0 ? &snap : nullptr,
+                                                    f == 0 ? &sw : nullptr, f == 0 ? &sh : nullptr);
+        if (f == 0) {
+            T_CHECK(vtest::write_png_straight_argb_over_bg(out_dir + "/08_realistic_tilted_hud_stress.png",
+                                                           snap.data(), sw, sh, 14, 18, 26));
+        }
+        if (f >= 2) {
+            st_tot  += tm.total_worker_ms;
+            st_skin += tm.skin_ms;
+            st_bin  += tm.bin_ms;
+            st_suit += tm.suit_ms;
+            st_hud  += tm.hud_ms;
+            st_bc7  += tm.bc7_ms;
+            st_hq = tm.hud_quads; st_ht = tm.hud_tris; st_tpx = tm.hud_tri_px;
+        }
+    }
+    // Verify per-frame CopyTextureRegion(env_capture, bb) NEVER invalidates the HUD atlas upload_gen!
+    T_EQ(atlas_res->upload_gen, atlas_gen_before);
+    const double sn = static_cast<double>(kN - 2);
+    std::printf("    [STRESS Standing 269k+HUD] total=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) hq=%u ht=%u tpx=%u\n",
+                st_tot / sn, st_skin / sn, st_bin / sn, st_suit / sn, st_hud / sn, st_bc7 / sn, st_hq, st_ht, st_tpx);
+
+    // Scenario B: FLYING (449,820 tris + shadow + 4 jets + cone + sparks + vibrating tilted HUD 0% cache + depth + BC7)
+    double fl_tot = 0, fl_skin = 0, fl_bin = 0, fl_suit = 0, fl_hud = 0, fl_bc7 = 0;
+    uint32_t fl_hq = 0, fl_ht = 0, fl_tpx = 0;
+    uint64_t fl_enc = 0;
+    for (int f = 0; f < kN; f++) {
+        FramePlan p{};
+        p.render_w = 1920; p.render_h = 1080;
+        const float ang = static_cast<float>(f) * 0.11f;
+        p.cam = {{std::sin(ang) * 2.1f, std::cos(ang) * 2.1f, 0.70f}, {0.0f, 0.0f, 0.05f}, 55.0f, 0.05f, 5000.0f};
+        p.draw_suit = true;
+        p.all_7_groups = true; // 449,820 tris (airbrakes open!)
+        p.run_shadow = true;
+        p.draw_thrusters = true;
+        p.draw_sparks = true;
+        p.draw_composite_vfx = true;
+        p.simulate_env_capture_copy = true;
+        p.draw_hud = true;
+        // Flight vibration shifts entire HUD every frame (forces 100% HUD raster + dirty BC7!)
+        const float jx = std::sin(static_cast<float>(f) * 1.9f) * 1.4f;
+        const float jy = std::cos(static_cast<float>(f) * 2.3f) * 1.4f;
+        build_realistic_ironman_hud(p.hud_verts, p.hud_c, jx, jy);
+        std::vector<uint32_t> snap;
+        int sw = 0, sh = 0;
+        const FrameTiming tm = run_frame_and_decode(&p, f == 0 ? &snap : nullptr,
+                                                    f == 0 ? &sw : nullptr, f == 0 ? &sh : nullptr);
+        if (f == 0) {
+            T_CHECK(vtest::write_png_straight_argb_over_bg(out_dir + "/09_realistic_flying_vfx_hud_stress.png",
+                                                           snap.data(), sw, sh, 14, 18, 26));
+        }
+        if (f >= 2) {
+            fl_tot  += tm.total_worker_ms;
+            fl_skin += tm.skin_ms;
+            fl_bin  += tm.bin_ms;
+            fl_suit += tm.suit_ms;
+            fl_hud  += tm.hud_ms;
+            fl_bc7  += tm.bc7_ms;
+            fl_enc  += tm.tiles_encoded;
+            fl_hq = tm.hud_quads; fl_ht = tm.hud_tris; fl_tpx = tm.hud_tri_px;
+        }
+    }
+    T_EQ(atlas_res->upload_gen, atlas_gen_before);
+    T_EQ(st_tpx, 0u);
+    T_EQ(fl_tpx, 0u);
+    std::printf("    [STRESS Flying 449k+VFX+HUD] total=%.2fms (skin=%.2f bin=%.2f suit=%.2f hud=%.2f bc7=%.2f) enc=%.1f hq=%u ht=%u tpx=%u\n",
+                fl_tot / sn, fl_skin / sn, fl_bin / sn, fl_suit / sn, fl_hud / sn, fl_bc7 / sn,
+                static_cast<double>(fl_enc) / sn, fl_hq, fl_ht, fl_tpx);
+
+    g_mock_depth_enabled = false;
+    T_GT(st_ht, 100u);
+    T_GT(fl_ht, 100u);
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: shader_10 PBR Lighting, Shadow, Indoor & Night Parity Diagnostics
+// ---------------------------------------------------------------------------
+void test_shader10_pbr_lighting_and_contrast_parity() {
+    const std::string out_dir = vtest::render_out_dir();
+    vtest::ensure_dir(out_dir);
+
+    auto measure_suit_luma = [](const std::vector<uint32_t>& img, int w, int h,
+                                double& out_mean_luma, double& out_red_luma, double& out_p10, double& out_p90,
+                                double& out_cyan_luma, int& out_cyan_px) {
+        std::vector<uint8_t> lumas;
+        double sum_l = 0.0, sum_r = 0.0, sum_c = 0.0;
+        int n_r = 0, n_c = 0;
+        for (int i = 0; i < w * h; i++) {
+            const uint32_t px = img[i];
+            if ((px >> 24) < 200u) continue;
+            const uint32_t r = (px >> 16) & 255u;
+            const uint32_t g = (px >> 8) & 255u;
+            const uint32_t b = px & 255u;
+            const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            lumas.push_back(static_cast<uint8_t>(l + 0.5));
+            sum_l += l;
+            if (b > 150u && g > 135u && b >= r + 8u) {
+                sum_c += l;
+                n_c++;
+            } else if (r > g + 20u && r > b + 20u) {
+                sum_r += l;
+                n_r++;
+            }
+        }
+        std::sort(lumas.begin(), lumas.end());
+        out_mean_luma = lumas.empty() ? 0.0 : sum_l / static_cast<double>(lumas.size());
+        out_red_luma  = n_r ? sum_r / static_cast<double>(n_r) : 0.0;
+        out_p10       = lumas.empty() ? 0.0 : lumas[lumas.size() / 10];
+        out_p90       = lumas.empty() ? 0.0 : lumas[(lumas.size() * 9) / 10];
+        out_cyan_luma = n_c ? sum_c / static_cast<double>(n_c) : 0.0;
+        out_cyan_px   = n_c;
+    };
+
+    auto run_lit = [&](const char* tag, float sx, float sy, float sz, float reach, const char* png) {
+        FramePlan p{};
+        p.render_w = 1920; p.render_h = 1080;
+        // Front 3/4 view showing red armor, gold faceplate/abs, Arc Reactor, eyes, and self-shadows
+        p.cam = {{0.0f, -2.15f, 0.55f}, {0.0f, 0.0f, 0.08f}, 55.0f, 0.05f, 5000.0f};
+        p.all_7_groups = false;
+        p.run_shadow = true;
+        p.use_custom_sun = true;
+        p.sun_dir[0] = sx; p.sun_dir[1] = sy; p.sun_dir[2] = sz;
+        p.sun_reach = reach;
+        std::vector<uint32_t> img;
+        int ow = 0, oh = 0;
+        run_frame_and_decode(&p, &img, &ow, &oh);
+        T_CHECK(vtest::write_png_straight_argb_over_bg(out_dir + "/" + png, img.data(), ow, oh, 18, 22, 30));
+        double mean_l = 0, red_l = 0, p10 = 0, p90 = 0, cyan_l = 0;
+        int cyan_px = 0;
+        measure_suit_luma(img, ow, oh, mean_l, red_l, p10, p90, cyan_l, cyan_px);
+        std::printf("    [PBR %-12s] mean=%.1f red=%.1f p10=%.1f p90=%.1f contrast=%.2fx cyan=%.1f (%dpx)\n",
+                    tag, mean_l, red_l, p10, p90, p10 > 1.0 ? (p90 / p10) : p90, cyan_l, cyan_px);
+        return std::make_tuple(mean_l, red_l, p10, p90, cyan_l, cyan_px);
+    };
+
+    // 1. Sunlit outdoor midday (side-front light -> bright sunlit side + dark self-shadowed side!)
+    auto sunlit = run_lit("sunlit-day", 0.72f, -0.35f, 0.60f, 1.0f, "07a_pbr_sunlit_day.png");
+    // 2. Backlit outdoor midday (sun behind suit -> camera sees shadowed front!)
+    auto backlit = run_lit("backlit-day", 0.25f, 0.85f, 0.46f, 1.0f, "07b_pbr_backlit_day.png");
+    // 3. Indoors / building shadow (daytime sun_z > 0, sun_reaches_him == 0.0!)
+    auto shadow = run_lit("indoor-shd", 0.48f, -0.58f, 0.66f, 0.0f, "07c_pbr_indoor_shadow.png");
+    // 4. Night (sun below horizon, sun_reaches_him == 0.0 -> dark armor + glowing Arc Reactor!)
+    auto night = run_lit("night", 0.30f, -0.40f, -0.50f, 0.0f, "07d_pbr_night.png");
+
+    // Strict shader_10 PBR lighting & contrast parity assertions (eliminating full-bright):
+    // 1. Directional sunlit red armor must be dramatically brighter than backlit red armor (>= 1.40x)
+    T_GT(std::get<1>(sunlit), std::get<1>(backlit) * 1.40);
+    // 2. Direct sun outdoor mean must be significantly brighter than indoor shadow (>= 1.60x)
+    T_GT(std::get<0>(sunlit), std::get<0>(shadow) * 1.60);
+    // 3. Indoor/shadow and night armor must stay grounded & dark (no washed-out full bright!)
+    T_LT(std::get<0>(shadow), 45.0);
+    T_LT(std::get<0>(night), 25.0);
+    T_GT(std::get<0>(shadow), std::get<0>(night));
+    // 4. Strong specular/shadow dynamic range on sunlit suit (p90 / p10 > 3.5)
+    T_GT(std::get<3>(sunlit), std::get<2>(sunlit) * 3.5);
+    // 5. Crisp glowing cyan Arc Reactor & eyes clearly visible at night (luma > 6x armor mean)
+    T_GT(std::get<5>(night), 500);
+    T_GT(std::get<4>(night), std::get<0>(night) * 6.0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2002,6 +2689,9 @@ int main(int argc, char** argv) {
     T_RUN(test_vfx_forming_damage_thrusters_sparks_cone);
     T_RUN(test_all_8_hud_modes_and_no_bottom_strip);
     T_RUN(test_bc7_roundtrip_psnr_and_perf_benchmark);
+    T_RUN(test_scene_depth_occlusion);
+    T_RUN(test_realistic_vironman_stress_benchmark);
+    T_RUN(test_shader10_pbr_lighting_and_contrast_parity);
 
     g_h.release_all();
     d3d12_forget(Gone{0, ~0ull});
